@@ -1,0 +1,152 @@
+# mac-secrets requirements
+
+Collected from the project owner's requests, 2026-11-24. Each requirement has
+an ID, its source, and acceptance criteria. Where the owner's wording was
+short and the implementation had to interpret it, that is marked
+**Interpretation**.
+
+Sources: **[R]** original request, **[F1]** first follow-up (Touch ID for
+writes, rename, clipboard, import, Terraform), **[F2]** session injection,
+**[F3]** projects confirmation, **[Rev]** derived from the independent code
+review (not owner-requested, accepted as quality requirements).
+
+## 1. Core: Go rewrite of ks
+
+**REQ-1 Go rewrite with ks command parity** [R]
+Rewrite [loteoo/ks](https://github.com/loteoo/ks) (88-line bash script) in Go
+as the `mac-secrets` CLI, keeping command parity where it makes sense.
+- Commands: `init`, `add <key> [value]`, `update <key> [value]`, `show <key>`,
+  `cp <key>`, `rm <key>`, `ls`, `help` (aliases are fine).
+- Key names: letters, digits, dots, dashes, underscores; same error text as ks
+  ("Specify a key of letters, digits, dots, dashes and underscores.").
+- Value input: argument, else hidden prompt on a TTY, else stdin read byte for byte.
+- `show` prints the exact bytes; adds a trailing newline only when stdout is a TTY.
+- `add` on an existing key fails and keeps the old value; `update` on a missing
+  key fails; `cp` of a missing key leaves the clipboard untouched.
+- `ls` prints names one per line when piped (fzf-friendly).
+- `version` is not a command.
+
+**REQ-2 Random generation** [R]
+Generate random secret values (ks users piped `openssl rand -hex 32`).
+- `add`/`update`/`set` accept a generate option with length and charset (hex,
+  base64, alnum, ascii, numeric); a standalone generator prints a value without storing it.
+
+## 2. Projects and environments
+
+**REQ-3 Projects and environments in SQLite** [R][F3]
+Group secrets by project and environment (e.g. `myapp` / `dev`, `staging`,
+`prod`), replacing ks's multiple keychains.
+- Create, list, remove and switch projects and environments.
+- A saved current context (project + environment) is the default target.
+- Flags override per command (`-p/--project`, `-e/--env`, also `-p project/env`),
+  and environment variables override the saved context.
+- A fresh database works without setup (default project/environment).
+- Removing a project or environment that still holds secrets needs explicit confirmation (`--force`).
+
+## 3. Authentication
+
+**REQ-4 Touch ID / password to reveal** [R]
+Revealing or copying a value requires macOS LocalAuthentication
+`LAPolicyDeviceOwnerAuthentication` (Touch ID, with the account password as fallback).
+- `show`, `cp`, `export`, `run` (and any other path that decrypts a value
+  for output) prompt before decrypting.
+- Listing names, hints, timestamps and history never prompts.
+- A refused or cancelled prompt reveals nothing and exits non-zero with a message.
+- Auth sits behind an interface so tests don't need Touch ID.
+
+**REQ-5 Touch ID for changing or removing secrets** [F1]
+Owner: "update and remove should require Touch ID."
+- `update` and `rm` prompt before changing anything.
+- **Interpretation** (applied consistently): every operation that changes or
+  destroys an existing value prompts once per command: `update`, `set` on an
+  existing key, `rm` (one prompt for several keys), `rename`, `env rm` /
+  `project rm` when secrets would be lost, `import` that overwrites. Adding a
+  brand-new key does not prompt.
+- A refused prompt changes nothing (data and audit log unchanged).
+
+**REQ-6 Hardware-backed Keychain access control deferred** [F1]
+Owner has no Apple Developer ID yet. Keychain items with `SecAccessControl`
+user presence (which need a signed binary with entitlements) are out of scope
+for now; the README must explain the current model (the auth gate is enforced
+by mac-secrets) and the upgrade path.
+
+## 4. Storage, hints and history
+
+**REQ-7 Encrypted storage** [R]
+Secret values are encrypted at rest; the design choice is justified in the README.
+- Chosen design: AES-256-GCM ciphertext in SQLite under a per-database master
+  key stored in the login Keychain. Pure-Go SQLite driver. Migrations.
+- DB at `~/Library/Application Support/mac-secrets/secrets.db`, overridable
+  by environment variable (and flag).
+- Clean layout (`cmd/`, `internal/...`) with unit tests for store and crypto.
+
+**REQ-8 Three-character plaintext hint** [R]
+Store the first 3 characters of each secret in plaintext so `ls` can show e.g.
+`sk-…` without authenticating. The README documents this deliberate leak.
+- **Interpretation** (owner did not object): values shorter than 8 characters
+  get no hint; `--no-hint` disables it per secret.
+
+**REQ-9 Timestamps, soft delete and history** [R]
+- Each secret keeps `created_at`, `updated_at`, `deleted_at` (soft delete).
+- An append-only history/audit table records add, update and remove events
+  (plus reveals and renames).
+- A `history` command shows it; `ls` shows timestamps (and removed secrets on request).
+
+## 5. Follow-up features
+
+**REQ-10 Rename** [F1]
+Rename a secret within its environment. Fails if the old name is missing or
+the new name exists. Keeps the value and created_at. History shows the rename
+under both names.
+
+**REQ-11 Clipboard auto-clear** [F1]
+`cp` clears the clipboard after a delay (default 45 s, configurable, 0
+disables) and only if the clipboard still holds the copied value (nothing
+copied since). The clearing helper never receives the secret.
+Clipboard managers are asked not to record it (concealed marker).
+
+**REQ-12 .env import with modern syntax** [F1]
+Import secrets from `.env` files supporting modern dotenv syntax (export
+prefix, comments, inline comments, single/double/backtick quotes, multiline
+values, escapes, CRLF, BOM). Import is all-or-nothing; existing keys abort
+unless overwrite/skip is chosen; a dry run exists. What `export` writes,
+`import` reads back unchanged.
+
+**REQ-13 Terraform support** [F1]
+Owner: "it can also support Terraform secrets."
+- **Interpretation**: export as `.tfvars` (and JSON), import string values
+  from `.tfvars` / `.tfvars.json`, and pass secrets to Terraform as
+  `TF_VAR_<name>` environment variables (`--prefix`, `--lowercase`, `--tf`).
+
+**REQ-14 Session injection** [F2]
+Owner: inject all secrets of an environment into the session, then run e.g.
+`pnpm dev` or `terraform plan` and "everything continues to work"; "if I close
+that session, it should all go".
+- One Touch ID prompt loads every secret of the selected environment.
+- Later commands in that session see them; closing the session removes them;
+  nothing is written to disk.
+- **Interpretation**: two forms. `mac-secrets shell` opens a subshell (exit or
+  close to unload); `mac-secrets inject` / `eject` work in the current shell via
+  a one-time hook (`eval "$(mac-secrets hook zsh)"`). `--tf` also adds
+  `TF_VAR_` copies. zsh and bash; fish not yet.
+
+## 6. Quality requirements
+
+**REQ-15 Process and verification** [R]
+- `go build`, `go vet`, `go test ./...` pass; sensible commits on `main`; no push.
+- Tests never prompt for Touch ID, never write to the real clipboard, and never
+  touch the user's real database or Keychain (except an opt-in Keychain test).
+- The README states what was and was not verified by hand.
+
+**REQ-16 Robustness** [Rev]
+- Concurrent use of one database never loses or orphans the master key.
+- Writes can't land in the wrong environment if an environment is removed and recreated concurrently.
+- Database paths with URI metacharacters work; database files are owner-only (0600).
+- Exports are safe to `source` in a shell (no command execution or expansion).
+- Output write failures (disk full) are errors, not silent success.
+
+## Out of scope / deferred
+
+- Signed binary and `SecAccessControl`-protected master key (REQ-6).
+- fish shell support for `inject`/`eject`.
+- Sync/sharing between machines.
