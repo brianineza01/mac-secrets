@@ -545,14 +545,63 @@ Migrations are numbered and tracked with `PRAGMA user_version`.
 
 ## Verification status
 
-A work-in-progress real-platform suite can be run with `make e2e`. It builds
-a temporary binary with the `e2e_auth` tag, isolates the database and Keychain
-service, and substitutes a fail-closed test authenticator. The tagged binary
-also disables Keychain user interaction; it fails if Keychain access would
-require a dialog. The normal `make build` and `make install` targets never set
-this tag and retain the real authenticator. The end-to-end suite is incomplete
-and is not yet verified on this machine; its coverage and results must not be
-used as evidence that the scenarios below passed.
+### Prompt-free end-to-end suite (`make e2e`)
+
+`make e2e` runs the real mac-secrets binary against the real platform, with no
+Touch ID, password or Keychain dialog and nothing for you to click. It takes
+under two minutes (two cases wait out a one-minute unlock grant) and needs a
+logged-in GUI session with an unlocked login Keychain.
+
+```sh
+make e2e                 # builds a temporary e2e binary, runs ./e2e/, cleans up
+make e2e-bin             # just builds bin/mac-secrets-e2e (never used by build/install)
+```
+
+The suite builds the binary with the `e2e_auth` tag. In that binary only:
+
+- a fake authenticator answers every authentication request instantly
+  (`MAC_SECRETS_E2E_AUTH=approve|deny`) and appends one JSON line per request
+  to `MAC_SECRETS_E2E_AUTH_LOG`, so tests count prompts and check their
+  reasons exactly. It does not exist in `make build` or `make install`
+  binaries, which always use LocalAuthentication.
+- the binary refuses to run unless `MAC_SECRETS_DB` and
+  `MAC_SECRETS_KEYCHAIN_SERVICE` point away from your real vault (the default
+  database path and the `mac-secrets` service are rejected), so it cannot read
+  or modify real data.
+- Keychain user interaction is switched off, so anything that would have shown
+  a Keychain dialog fails instead.
+
+Every test uses a fresh temporary database, its own auth log and a unique
+`mac-secrets-e2e-<random>` Keychain service, deleted at the end (the suite
+fails if any `mac-secrets-e2e-` item remains). Your clipboard is saved before
+and restored after. What is real: the SQLite file, the login Keychain, the
+macOS pasteboard, zsh and bash, Terraform, the HTTP server and headless Chrome.
+What is faked: only the Touch ID/password sheet. It covers:
+
+- ks parity: byte-exact `add`/`show`/`ls`/`cp`/`update`/`rm`, exact error texts;
+- the prompt matrix: which commands prompt (once, with which reason) and which
+  never do, plus the audit trail (one `secret.reveal` event per revealed secret);
+- Cancel/deny paths: every protected command exits non-zero with
+  "Authentication canceled", prints no value, and leaves the clipboard, data,
+  history, policies and grants unchanged;
+- unlock policies: `timed` (4h), silent reads while unlocked, `lock`,
+  `lock --all`, bounds on `unlock --for`, expiry after the policy, writes still
+  prompting, and database tampering (extended expiry, a grant copied to another
+  environment, a changed policy) not producing or lengthening a grant;
+- the real pasteboard: value, concealed and transient markers, clearing after
+  the delay, a newer copy left alone, `--clear-after 0`, `MAC_SECRETS_CLIP_TIME`,
+  and no secret in the helper's arguments;
+- `shell`, and `inject`/`eject` through the hook, in zsh and bash;
+- dotenv, JSON and tfvars round trips, and exported files that run no code when
+  sourced;
+- `run --tf` with Terraform (skipped if `terraform` is missing);
+- the web UI over HTTP (login, Host/Origin/CSRF checks, headers, CRUD, reveal,
+  copy, export, policy, unlock, lock, deny, idle shutdown) and screenshots in
+  headless Chrome (skipped if Chrome is missing), written to
+  `$TMPDIR/mac-secrets-e2e-artifacts/<timestamp>/` and printed at the end;
+- eight concurrent first runs on a new database creating one Keychain item.
+
+The tamper cases are skipped if `sqlite3` is not installed.
 
 Automated tests (`go test ./...`) cover command behaviour, encryption, the
 SQLite store, dotenv and tfvars import/export, and the zsh and bash hooks.
@@ -583,13 +632,18 @@ service):
   sheet, `ui-*` audit events, idle shutdown.
 - No secret value was found on disk afterwards.
 
-Not yet verified by hand (they need the owner at the keyboard):
-- timed unlocks and policy changes with real Touch ID/Keychain access;
-- pressing Cancel and the password fallback on the Touch ID sheets;
+Not yet verified by hand (they need the owner at the keyboard; `make e2e`
+replaces the sheet with a fake, so it cannot show these):
+- the real Touch ID / password sheet: that it renders for this binary, with the
+  right text, for timed unlocks and policy changes too;
+- the "Use Password..." fallback in that sheet;
 - the Keychain access prompt after a rebuild (and for `security -w`);
-- closing the terminal while a clipboard clear is pending (NSPasteboard
-  helper survival), and clipboard-manager history;
-- fully interactive shell use, and the web UI rendered in a browser.
+- closing the terminal while a clipboard clear is pending, and clipboard-manager
+  history;
+- fully interactive shell use, and interactive use of the web UI in a browser.
+Pressing Cancel is no longer on this list: the deny paths of the CLI and the
+web API are covered by `make e2e` (the sheet's own Cancel button maps to the same
+error, which is the part still checked by hand).
 The manual checklist is section 6 of `docs/ANALYSIS.md`.
 
 ## Development
