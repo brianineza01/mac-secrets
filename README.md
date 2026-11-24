@@ -483,10 +483,31 @@ auditing, inject/eject restore of pre-existing variables, and clipboard
 clearing when the clear helper cannot be started. The tests stand in for
 Touch ID and the Keychain and use a temporary database.
 
-Not yet verified by hand: Touch ID sheets, the Keychain access prompt after
-a rebuild, NSPasteboard concealed markers and clearing, and interactive
-`shell` / `inject` sessions. The manual checklist is section 6 of
-`docs/ANALYSIS.md`.
+End-to-end run on this Mac (2026-11-24, commit `fac3f16`, real binary, real
+Touch ID sheets approved by the owner, temp database and throwaway Keychain
+service):
+
+- Adds, imports of new keys, `ls`, `history`, `status` never prompted; every
+  reveal and change (`show`, `export`, `run`, `update`, `set`, `import
+  --overwrite`, `rename`, multi-key `rm`, `project rm --force`, `cp`, `shell`,
+  `inject`) showed exactly one sheet and behaved as documented.
+- NSPasteboard: copies carry the concealed and transient markers, clear after
+  the delay, a newer copy is not cleared, and `--clear-after 0` keeps the value.
+- `shell` sessions and `inject`/`eject` in zsh and bash (non-interactive
+  shells): values loaded, previous variables restored, `PATH` refused.
+- `run --tf -- terraform plan` (Terraform 1.17) received `TF_VAR_api_key`.
+- Export/import round trips (dotenv, tfvars) matched byte for byte.
+- Web UI over HTTP against the real server: single-use login, Host and Origin
+  rejection, security headers, reveal/copy/update/rename/remove each with one
+  sheet, `ui-*` audit events, idle shutdown.
+- No secret value was found on disk afterwards.
+
+Not yet verified by hand (they need the owner at the keyboard): pressing
+Cancel and the password fallback on the Touch ID sheets, the Keychain access
+prompt after a rebuild or for `security -w`, closing the terminal while a
+clipboard clear is pending (NSPasteboard helper survival), clipboard-manager
+history, fully interactive shell use, and the web UI rendered in a browser.
+The manual checklist is section 6 of `docs/ANALYSIS.md`.
 
 ## Development
 
