@@ -33,7 +33,7 @@ func (a *App) envPolicyCmd() *cobra.Command {
 			_, err = fmt.Fprintln(a.Stdout, store.FormatUnlockPolicy(env.UnlockTTLSeconds))
 			return err
 		}}
-	cmd.Flags().StringVar(&unlock, "unlock", "", "always, or a duration from 1m to 24h")
+	cmd.Flags().StringVar(&unlock, "unlock", "", "always (Touch ID on every read), timed (4h), or a duration from 1m to 24h")
 	return cmd
 }
 

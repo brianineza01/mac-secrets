@@ -150,7 +150,9 @@ Owner: "environments where I want approval every time" vs "unlock for a long
 time ... another command can request unlock, I unlock it and it continues";
 "read-only access for a while, then it automatically locks itself again".
 - Every environment defaults to `always` (one prompt per read command), or
-  permits timed grants from 1 minute to 24 hours. The first read prompts once,
+  permits timed grants from 1 minute to 24 hours.
+- **Owner decision** (2026-11-24): `timed` is a shortcut for the default
+  duration of 4 hours; any custom duration (1m-24h) can be set instead. The first read prompts once,
   continues after approval, and subsequent reads are silent until expiry.
 - Grants are HMAC-SHA256 authenticated with an HKDF-SHA256 subkey of the
   master key, bound to the key ID, grant ID, environment ID and names, and

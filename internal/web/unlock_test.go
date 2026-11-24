@@ -90,8 +90,11 @@ func TestEnvironmentUnlockAPI(t *testing.T) {
 	if len(h.auth.Reasons) != 2 {
 		t.Fatal("manual unlock must prompt even unlocked", h.auth.Reasons)
 	}
+	if res := h.ok("POST", "/api/environments/policy", `{"unlock":"timed"}`); !strings.Contains(res.Body.String(), `"unlock_ttl_seconds":14400`) {
+		t.Fatalf("timed should be 4h: %s", res.Body.String())
+	}
 	h.ok("POST", "/api/environments/policy", `{"unlock":"30m"}`)
-	if len(h.auth.Reasons) != 3 {
+	if len(h.auth.Reasons) != 4 { // two policy changes, each prompting once
 		t.Fatal(h.auth.Reasons)
 	}
 	h.get("/api/environments", &es)

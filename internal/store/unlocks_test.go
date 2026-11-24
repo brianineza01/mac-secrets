@@ -61,7 +61,7 @@ func TestMigration2PreservesV1Data(t *testing.T) {
 }
 
 func TestUnlockPolicyDurations(t *testing.T) {
-	for raw, want := range map[string]string{"always": "always", "60s": "1m", "30m": "30m", "1h": "1h", "90m": "1h30m", "24h": "24h", "61s": "1m1s"} {
+	for raw, want := range map[string]string{"always": "always", "60s": "1m", "30m": "30m", "1h": "1h", "90m": "1h30m", "24h": "24h", "61s": "1m1s", "timed": "4h"} {
 		seconds, err := ParseUnlockPolicy(raw)
 		if err != nil || FormatUnlockPolicy(seconds) != want {
 			t.Fatalf("%s: %d %s %v", raw, seconds, FormatUnlockPolicy(seconds), err)

@@ -85,8 +85,8 @@ environment is used, and if it has several you get an error asking you to pick.
 ### Unlock policies (and letting an AI agent read)
 
 Each environment starts in **always** mode: every read command asks for Touch
-ID or your account password once. A timed policy (from 1 minute to 24 hours)
-lets the first read ask to unlock the environment for reads; the command then
+ID or your account password once. A timed policy (`timed` = 4 hours, or any
+duration from 1 minute to 24 hours, e.g. `90m`) lets the first read ask to unlock the environment for reads; the command then
 continues, and later commands read silently until the grant expires. The
 environment automatically locks again at expiry. Grants persist across CLI
 invocations and the web API.
@@ -95,14 +95,14 @@ For an environment an AI agent can read:
 
 ```sh
 mac-secrets env add ai -p myapp
-mac-secrets -p myapp -e ai env policy --unlock 1h
+mac-secrets -p myapp -e ai env policy --unlock timed   # 4 hours; or --unlock 1h, 90m, ...
 mac-secrets -p myapp -e ai run -- <agent cmd>
 # or let the agent run:
 mac-secrets -p myapp -e ai show API_KEY
 ```
 
 Changing the policy shows an authentication sheet. The first read shows one
-unlock sheet, then reads are silent for the next hour. Set the policy back
+unlock sheet, then reads are silent until the policy duration has passed. Set the policy back
 with `mac-secrets env policy --unlock always`. Without `--unlock`,
 `mac-secrets env policy [env]` prints the current policy without prompting.
 

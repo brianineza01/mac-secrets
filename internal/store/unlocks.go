@@ -12,14 +12,21 @@ import (
 	"github.com/brianineza/mac-secrets/internal/crypto"
 )
 
-// ParseUnlockPolicy accepts always or a whole number of seconds from 1m to 24h.
+// DefaultUnlockSeconds is the duration "timed" stands for (owner decision: 4 hours).
+const DefaultUnlockSeconds = 4 * 60 * 60
+
+// ParseUnlockPolicy accepts always, timed (DefaultUnlockSeconds) or a whole
+// number of seconds from 1m to 24h.
 func ParseUnlockPolicy(raw string) (int, error) {
-	if raw == "always" {
+	switch raw {
+	case "always":
 		return 0, nil
+	case "timed":
+		return DefaultUnlockSeconds, nil
 	}
 	d, err := time.ParseDuration(raw)
 	if err != nil || d < time.Minute || d > 24*time.Hour || d%time.Second != 0 {
-		return 0, errors.New("unlock duration must be between 1m and 24h, in whole seconds")
+		return 0, errors.New("unlock policy must be always, timed (4h), or a duration between 1m and 24h in whole seconds")
 	}
 	return int(d / time.Second), nil
 }

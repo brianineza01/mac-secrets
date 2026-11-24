@@ -82,7 +82,7 @@ func (v *Vault) Unlock(env store.Env, raw string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	if e.UnlockTTLSeconds == 0 {
-		return time.Time{}, fmt.Errorf("%s asks for Touch ID on every read; change it with: mac-secrets env policy --unlock 1h", e.Path())
+		return time.Time{}, fmt.Errorf("%s asks for Touch ID on every read; change it with: mac-secrets env policy --unlock timed", e.Path())
 	}
 	seconds := e.UnlockTTLSeconds
 	if raw != "" {

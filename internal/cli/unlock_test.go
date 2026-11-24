@@ -19,6 +19,10 @@ func TestCLIUnlockReadPathsAndExpiry(t *testing.T) {
 	if out := h.ok("", "env", "policy"); out != "always\n" {
 		t.Fatal(out)
 	}
+	if out := h.ok("", "env", "policy", "--unlock", "timed"); out != "4h\n" {
+		t.Fatal("timed should mean 4h:", out)
+	}
+	h.auth.Reasons = nil
 	if out := h.ok("", "env", "policy", "--unlock", "1h"); out != "1h\n" {
 		t.Fatal(out)
 	}
