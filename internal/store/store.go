@@ -122,6 +122,8 @@ func Open(path string) (*Store, error) {
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(WAL)")
+	// Overwrite freed pages so wiped ciphertext doesn't linger in the file.
+	q.Add("_pragma", "secure_delete(1)")
 	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
 	if err != nil {
 		return nil, err

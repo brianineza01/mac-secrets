@@ -251,3 +251,11 @@ func TestValidName(t *testing.T) {
 		}
 	}
 }
+
+func TestSecureDeleteEnabled(t *testing.T) {
+	s := openTest(t)
+	var on int
+	if err := s.db.QueryRow(`PRAGMA secure_delete`).Scan(&on); err != nil || on != 1 {
+		t.Fatalf("secure_delete = %d, %v", on, err)
+	}
+}

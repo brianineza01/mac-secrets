@@ -1,11 +1,229 @@
 # mac-secrets
 
-A Go rewrite of [loteoo/ks](https://github.com/loteoo/ks) — a macOS Keychain-backed secrets manager.
+A Go rewrite of [loteoo/ks](https://github.com/loteoo/ks), a macOS command-line
+secrets manager, with:
 
-Reference implementation (cloned): `/Users/brianineza/Documents/projects/oss/ks`
+- **Projects and environments** (`myapp` / `dev`, `staging`, `prod`) stored in SQLite,
+  with a saved current context and `-p`/`-e` overrides.
+- **Touch ID or password required to reveal values.** `show`, `cp`, `export` and
+  `run` go through macOS LocalAuthentication first. Listing names, hints and
+  history never prompts.
+- **3-character hints** (`sk-…`) so `ls` tells secrets apart without unlocking anything.
+- **Timestamps and an audit log**: every secret has `created_at`, `updated_at` and
+  `deleted_at`, and every add, update, remove and reveal is written to an
+  append-only history.
 
-## Planned features
-- Projects and environments grouping, managed via SQLite
-- Password / Touch ID required to decrypt secrets
-- Stores the first 3 characters of each secret as a hint
-- Records when each secret was added and removed
+## Install
+
+Requires macOS and Go 1.27+ (see `go.mod`) with cgo (the Xcode command-line tools).
+
+```sh
+make build             # -> bin/mac-secrets
+make install           # go install ./cmd/mac-secrets
+```
+
+## Usage
+
+```sh
+mac-secrets add API_KEY                    # prompts for the value (hidden)
+mac-secrets add API_KEY "$(pbpaste)"       # value as argument
+pbpaste | mac-secrets add TOKEN            # value from stdin, byte for byte
+mac-secrets add DB_PASS -g                 # generate 32 random alphanumerics
+mac-secrets add SESSION_KEY -g -c hex -l 32   # like `openssl rand -hex 32`
+mac-secrets update API_KEY                 # must already exist
+mac-secrets set API_KEY newvalue           # add or update
+mac-secrets show API_KEY                   # Touch ID / password, then prints
+mac-secrets cp API_KEY                     # Touch ID / password, then pbcopy
+mac-secrets ls                             # table on a terminal, names when piped
+mac-secrets ls -a                          # include removed secrets
+mac-secrets rm API_KEY                     # soft delete: value wiped, metadata kept
+mac-secrets history                        # audit log for the current environment
+mac-secrets history API_KEY --action reveal
+mac-secrets generate -l 24 -c ascii        # print a random value, store nothing
+```
+
+`ls` on a terminal:
+
+```
+myapp/dev
+NAME     HINT  CREATED              UPDATED              REMOVED
+API_KEY  sk-…  2026-11-24 11:38:34  2026-11-24 11:38:34  -
+PIN      -     2026-11-24 11:38:34  2026-11-24 11:38:34  2026-11-24 11:40:02
+```
+
+### Projects and environments
+
+A fresh database starts with project `default` and environment `default`
+selected, so the `ks`-style commands above work with no setup.
+
+```sh
+mac-secrets project add myapp -E dev -E staging -E prod
+mac-secrets use myapp dev                  # or: use myapp/dev
+mac-secrets add DATABASE_URL               # -> myapp/dev
+mac-secrets -e prod add DATABASE_URL       # -> myapp/prod
+mac-secrets -p myapp/staging ls
+MAC_SECRETS_ENV=prod mac-secrets show DATABASE_URL
+
+mac-secrets project ls
+mac-secrets env ls [--all]
+mac-secrets env add qa
+mac-secrets env rm qa [--force]            # --force if it still holds secrets
+mac-secrets project rm myapp [--force]
+mac-secrets status                         # db path, context, key, Touch ID availability
+```
+
+The target environment is chosen in this order: `-p`/`-e` flags, then the
+`MAC_SECRETS_PROJECT`/`MAC_SECRETS_ENV` environment variables, then the context
+saved by `use`. If you give only a project, the current environment name is
+used when that project has one with that name; otherwise the project's only
+environment is used, and if it has several you get an error asking you to pick.
+
+### Using secrets in programs
+
+`export` and `run` decrypt every secret in the environment (or the keys you
+name) after a single prompt.
+
+```sh
+mac-secrets -e prod export > .env.prod     # dotenv (default)
+eval "$(mac-secrets export -f shell)"      # export KEY='value' lines
+mac-secrets export -f json API_KEY DB_URL
+mac-secrets -p myapp -e prod run -- ./deploy.sh
+mac-secrets run -k DATABASE_URL -- psql
+```
+
+### Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `MAC_SECRETS_DB` (or `--db`) | `~/Library/Application Support/mac-secrets/secrets.db` | database file |
+| `MAC_SECRETS_PROJECT` / `MAC_SECRETS_ENV` | saved context | per-shell override |
+| `MAC_SECRETS_KEYCHAIN_SERVICE` | `mac-secrets` | Keychain service name of the master key |
+
+Shell completion (including secret, project and environment names, which
+never prompt):
+
+```sh
+mac-secrets completion zsh > "${fpath[1]}/_mac-secrets"
+```
+
+### Coming from ks
+
+| ks | mac-secrets |
+|---|---|
+| `ks init` | `mac-secrets init` (optional; done on first use) |
+| `ks add / update / show / cp / rm / ls` | same names (`get`, `copy`, `remove`, `list` are aliases) |
+| `ks -k ProjectA …` / `KS_KEYCHAIN` | `-p ProjectA` (+ `-e env`) / `MAC_SECRETS_PROJECT` |
+| `openssl rand -hex 32 \| ks add k` | `mac-secrets add k -g -c hex -l 32` (the pipe works too) |
+
+Key names follow the same rule as ks: letters, digits, dots, dashes and
+underscores. Values are read byte for byte from stdin, and `show` adds a
+trailing newline only when writing to a terminal.
+
+To migrate a ks keychain (this unlocks it once per key, through ks):
+
+```sh
+for k in $(ks ls); do ks show "$k" | mac-secrets add "$k"; done
+```
+
+## Design
+
+```
+cmd/mac-secrets      entry point
+internal/cli         cobra commands; all I/O, clipboard, exec, auth and Keychain injected
+internal/vault       master key lifecycle, context resolution, add/update/reveal
+internal/store       SQLite schema, migrations, projects/envs/secrets/events
+internal/crypto      AES-256-GCM, hints, random generation
+internal/auth        LocalAuthentication (cgo), plus a fake for tests
+internal/keychain    Security framework generic-password items (cgo), plus an in-memory fake
+```
+
+### Storage: encrypted SQLite plus one master key in the Keychain
+
+I considered two designs:
+
+1. **One Keychain item per secret**, with SQLite holding only metadata.
+2. **Ciphertext in SQLite, one master key in the Keychain.** ← chosen
+
+I chose option 2 because it keeps all of a project's data in a single file
+with transactional consistency between values, metadata and history.
+`export` and `run` can decrypt a whole environment after one prompt, `ls` and
+`history` never touch the Keychain, and the Keychain holds just one item per
+database instead of hundreds.
+
+- Each database has a random 256-bit master key. It's stored as a
+  generic-password item in your **login Keychain** (service `mac-secrets`,
+  account `master-key-<random id>`, which is recorded in the database). An
+  encrypted check value in the database detects a mismatched key.
+- Values are sealed with **AES-256-GCM** using a random nonce per write. The
+  additional authenticated data is the environment id and key name, so a
+  ciphertext copied into another row fails to decrypt.
+- The database file is created with mode `0600` in a `0700` directory.
+  Removed values are wiped and `PRAGMA secure_delete` zeroes freed pages.
+
+### Authentication
+
+Every reveal calls `LAContext evaluatePolicy:` with
+**`LAPolicyDeviceOwnerAuthentication`**. That shows the system sheet ("mac-secrets
+is trying to reveal secret "API_KEY" from myapp/dev"), which accepts Touch ID
+with a fallback to your account password. Only after it succeeds does
+mac-secrets read the master key and decrypt.
+
+**Why not a Keychain item with `SecAccessControl` user presence?** That would
+make the Keychain itself refuse to release the key without Touch ID. However,
+access-control items only exist in the data-protection Keychain, which requires
+a `keychain-access-groups` entitlement. That entitlement requires an Apple
+Developer signing identity and provisioning profile, and a plain `go build`
+binary gets `errSecMissingEntitlement` (-34018). If this binary is ever
+distributed signed, moving the master key into such an item is the natural
+upgrade, and `internal/keychain` is the only package that would change.
+
+### Security trade-offs, stated plainly
+
+- **The Touch ID gate is enforced by mac-secrets, not by cryptography.** The
+  master key sits in the login Keychain, which is unlocked while you're logged
+  in. That item's access list trusts the binary that created it: any *other*
+  program, including `security find-generic-password -w`, triggers a macOS
+  "allow access" dialog. So the protection against other code running as you
+  is that Keychain dialog, not Touch ID. After you rebuild mac-secrets its code
+  hash changes, and macOS asks once whether the new binary may read the key.
+- **Hints leak data.** The first 3 characters of each value are stored in
+  plaintext so `ls` can show them. Values shorter than 8 characters get no
+  hint, and `--no-hint` disables it per secret. Many secrets share well-known
+  prefixes (`sk-`, `ghp_`, `AKIA`), so a hint usually reveals the kind of
+  credential and very little entropy. For short or human-chosen secrets, use
+  `--no-hint`.
+- **Metadata is plaintext.** Project, environment and key names, timestamps and
+  history are readable by anyone who can read the database file.
+- **The audit log is append-only, not tamper-proof.** SQLite triggers reject
+  `UPDATE` and `DELETE` on `events`, but anyone who can write the file can drop
+  the triggers.
+- **Values you pass as arguments** (`add KEY value`) end up in shell history and
+  are briefly visible in `ps`. Prefer the hidden prompt or stdin. Secrets
+  injected by `run` are visible to that process and its children.
+
+### Data model
+
+- `projects(id, name, created_at)`
+- `environments(id, project_id, name, created_at)`
+- `secrets(id, environment_id, name, ciphertext, hint, created_at, updated_at, deleted_at)`.
+  A unique index covers active names only, so re-adding a removed key creates a
+  new row and the old row stays as a record.
+- `events(id, at, action, project, environment, secret, detail)`. Names are
+  denormalised so history survives removal of a project or environment.
+  Actions: `project.create/remove`, `env.create/remove`,
+  `secret.add/update/remove/reveal`. The detail column records whether a
+  reveal was a `show`, `copy`, `export` or `run`.
+- `meta(key, value)` holds the master key id, the key check value and the
+  saved context.
+
+Migrations are numbered and tracked with `PRAGMA user_version`.
+
+## Development
+
+```sh
+make test     # go vet + go test ./...
+MAC_SECRETS_KEYCHAIN_TEST=1 go test ./internal/keychain/   # also exercise the real login Keychain
+```
+
+Tests never prompt: the CLI and vault tests use `auth.Fake` and
+`keychain.Memory`, and point `MAC_SECRETS_DB` at a temp directory.
