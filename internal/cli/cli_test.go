@@ -31,6 +31,7 @@ type harness struct {
 	clears         int
 	helperCount    int64
 	helperDelay    time.Duration
+	now            time.Time
 	tty            bool
 	env            map[string]string
 	execd          []string // argv + env passed to Exec
@@ -93,7 +94,13 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err 
 			h.clearCalls++
 			return true, nil
 		},
-		Sleep:    func(d time.Duration) { h.helperDelay = d },
+		Sleep: func(d time.Duration) { h.helperDelay = d },
+		Now: func() time.Time {
+			if h.now.IsZero() {
+				return time.Now()
+			}
+			return h.now
+		},
 		LookPath: func(s string) (string, error) { return "/bin/" + s, nil },
 		Exec: func(path string, argv, env []string) error {
 			h.execd = append(append([]string{path}, argv...), env...)

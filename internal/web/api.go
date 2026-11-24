@@ -38,13 +38,21 @@ type projectInfo struct {
 	SecretCount  int       `json:"secret_count"`
 }
 type envInfo struct {
-	Project     string    `json:"project"`
-	Name        string    `json:"name"`
-	CreatedAt   time.Time `json:"created_at"`
-	SecretCount int       `json:"secret_count"`
+	Project          string     `json:"project"`
+	Name             string     `json:"name"`
+	CreatedAt        time.Time  `json:"created_at"`
+	SecretCount      int        `json:"secret_count"`
+	UnlockTTLSeconds int        `json:"unlock_ttl_seconds"`
+	UnlockedUntil    *time.Time `json:"unlocked_until"`
 }
 
-func envMetadata(e store.Env) envInfo { return envInfo{e.Project, e.Name, e.CreatedAt, e.SecretCount} }
+func (s *Server) envMetadata(e store.Env, err error) (envInfo, error) {
+	if err != nil {
+		return envInfo{}, err
+	}
+	until, err := s.vault.UnlockedUntil(e)
+	return envInfo{Project: e.Project, Name: e.Name, CreatedAt: e.CreatedAt, SecretCount: e.SecretCount, UnlockTTLSeconds: e.UnlockTTLSeconds, UnlockedUntil: until}, err
+}
 
 type secretInfo struct {
 	Name      string     `json:"name"`
@@ -124,7 +132,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 			item := projectInfo{Name: p.Name, CreatedAt: p.CreatedAt, Environments: []envInfo{}}
 			for _, e := range es {
-				item.Environments = append(item.Environments, envMetadata(e))
+				metadata, err := s.envMetadata(e, nil)
+				if err != nil {
+					return nil, err
+				}
+				item.Environments = append(item.Environments, metadata)
 				item.SecretCount += e.SecretCount
 			}
 			out = append(out, item)
@@ -167,7 +179,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		out := []envInfo{}
 		for _, e := range es {
-			out = append(out, envMetadata(e))
+			metadata, err := s.envMetadata(e, nil)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, metadata)
 		}
 		return out, nil
 	case "POST /api/environments":
@@ -179,7 +195,64 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, err
 		}
 		e, err := v.Store.CreateEnv(req.Project, req.Name)
-		return envMetadata(e), err
+		return s.envMetadata(e, err)
+	case "POST /api/environments/policy":
+		var req struct {
+			selection
+			Unlock string `json:"unlock"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		e, err = v.SetUnlockPolicy(e, req.Unlock)
+		return s.envMetadata(e, err)
+	case "POST /api/environments/unlock":
+		var req struct {
+			selection
+			For *string `json:"for"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		duration := ""
+		if req.For != nil {
+			duration = *req.For
+			if duration == "" {
+				return nil, bad("for requires a duration")
+			}
+		}
+		until, err := v.Unlock(e, duration)
+		return map[string]any{"unlocked_until": until}, err
+	case "POST /api/environments/lock":
+		var req struct {
+			selection
+			All bool `json:"all"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		var selected *store.Env
+		if req.All {
+			if req.Project != "" || req.Env != "" {
+				return nil, bad("all cannot be combined with project or env")
+			}
+		} else {
+			e, err := s.target(req.selection)
+			if err != nil {
+				return nil, err
+			}
+			selected = &e
+		}
+		locked, err := v.Lock(selected)
+		return map[string]any{"locked": locked}, err
 	case "DELETE /api/environments":
 		var req struct {
 			selection
@@ -206,7 +279,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 			s.config.Project = e.Project
 			s.config.Env = e.Name
 		}
-		return envMetadata(e), err
+		return s.envMetadata(e, err)
 	case "GET /api/secrets":
 		e, err := s.target(querySelection(r))
 		if err != nil {
@@ -393,7 +466,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		for _, a := range strings.Split(q.Get("action"), ",") {
 			if a != "" {
 				if !strings.Contains(a, ".") {
-					a = "secret." + a
+					if a == "unlock" || a == "lock" || a == "policy" {
+						a = "env." + a
+					} else {
+						a = "secret." + a
+					}
 				}
 				actions = append(actions, a)
 			}

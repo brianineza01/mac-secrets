@@ -375,7 +375,11 @@ Events are kept after secrets, environments or projects are removed.`,
 			}
 			for _, act := range actions {
 				if !strings.Contains(act, ".") {
-					act = "secret." + act
+					if act == "unlock" || act == "lock" || act == "policy" {
+						act = "env." + act
+					} else {
+						act = "secret." + act
+					}
 				}
 				f.Actions = append(f.Actions, act)
 			}
@@ -409,7 +413,7 @@ Events are kept after secrets, environments or projects are removed.`,
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "show events for all projects and environments")
 	cmd.Flags().IntVarP(&limit, "limit", "n", 50, "show the N most recent events (0 = all)")
-	cmd.Flags().StringSliceVar(&actions, "action", nil, "only these actions (add, update, remove, rename, reveal, or full names like env.create)")
+	cmd.Flags().StringSliceVar(&actions, "action", nil, "only these actions (add, update, remove, rename, reveal, unlock, lock, policy, or full names like env.create)")
 	return cmd
 }
 

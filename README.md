@@ -6,8 +6,8 @@ secrets manager, with:
 - **Projects and environments** (`myapp` / `dev`, `staging`, `prod`) stored in SQLite,
   with a saved current context and `-p`/`-e` overrides.
 - **Touch ID or password protects secrets.** Revealing, changing or removing
-  existing values requires macOS LocalAuthentication. Listing names, hints and
-  history never prompts.
+  existing values uses macOS LocalAuthentication, with optional timed read
+  unlocks per environment. Listing names, hints and history never prompts.
 - **3-character hints** (`sk-…`) so `ls` tells secrets apart without unlocking anything.
 - **Timestamps and an audit log**: every secret has `created_at`, `updated_at` and
   `deleted_at`, and every add, update, remove and reveal is written to an
@@ -82,6 +82,57 @@ saved by `use`. If you give only a project, the current environment name is
 used when that project has one with that name; otherwise the project's only
 environment is used, and if it has several you get an error asking you to pick.
 
+### Unlock policies (and letting an AI agent read)
+
+Each environment starts in **always** mode: every read command asks for Touch
+ID or your account password once. A timed policy (from 1 minute to 24 hours)
+lets the first read ask to unlock the environment for reads; the command then
+continues, and later commands read silently until the grant expires. The
+environment automatically locks again at expiry. Grants persist across CLI
+invocations and the web API.
+
+For an environment an AI agent can read:
+
+```sh
+mac-secrets env add ai -p myapp
+mac-secrets -p myapp -e ai env policy --unlock 1h
+mac-secrets -p myapp -e ai run -- <agent cmd>
+# or let the agent run:
+mac-secrets -p myapp -e ai show API_KEY
+```
+
+Changing the policy shows an authentication sheet. The first read shows one
+unlock sheet, then reads are silent for the next hour. Set the policy back
+with `mac-secrets env policy --unlock always`. Without `--unlock`,
+`mac-secrets env policy [env]` prints the current policy without prompting.
+
+```sh
+mac-secrets unlock              # authenticate now for the policy duration
+mac-secrets unlock --for 30m    # a shorter grant, never longer than the policy
+mac-secrets lock                # revoke the selected environment, no prompt
+mac-secrets lock --all          # revoke every environment, no prompt
+mac-secrets env ls              # policy and current unlock on a terminal
+mac-secrets status              # selected environment's policy and unlock
+mac-secrets history --action unlock,lock,policy
+```
+
+Explicit unlock always asks for authentication and replaces any earlier
+grant. Changing a policy always prompts and revokes the environment's grants.
+Writes that change or remove existing values always prompt, even while
+unlocked. New values still follow the usual no-prompt behavior. `always`
+environments cannot be manually unlocked.
+
+**Security trade-off:** while an environment is unlocked, any process running
+as your user can read it through mac-secrets. Keep sensitive environments in
+`always` mode and use short grants for automation. Grants are HMAC-bound to a
+subkey derived from the Keychain master key, including the database's key ID,
+grant ID, environment identity and timestamps; database edits cannot create a
+valid grant without the master key. A clock rollback to before the grant's
+start invalidates it. Shortening a policy invalidates grants longer than the
+current policy, and lock/revocation applies to future reads. Secrets already
+injected into a process or shell remain there until that process exits or the
+variables are removed; locking cannot retract plaintext already read.
+
 ### Copying secrets
 
 `cp` marks the clipboard content as concealed and transient so compatible
@@ -131,8 +182,9 @@ at a time so authentication sheets never overlap.
 
 **Touch ID / password sheets appear on the Mac running mac-secrets.** The UI
 uses the same vault authentication rules as the CLI: reveal, copy, export and
-changes or removal of existing values prompt once. New values, metadata,
-history and dry runs do not prompt. Canceling a sheet changes nothing and
+changes or removal of existing values follow the CLI policies. Reads prompt
+once unless a timed unlock is still valid; existing-value writes always prompt.
+New values, metadata, history and dry runs do not prompt. Canceling a sheet changes nothing and
 shows `authentication canceled`. UI reveals are recorded as `ui-show`,
 `ui-copy` or `ui-export`. Values are returned only by POST requests, never in
 GET URLs, and are not logged by the web server.
@@ -396,8 +448,8 @@ I considered two designs:
 
 I chose option 2 because it keeps all of a project's data in a single file
 with transactional consistency between values, metadata and history.
-`export` and `run` can decrypt a whole environment after one prompt, `ls` and
-`history` never touch the Keychain, and the Keychain holds just one item per
+`export` and `run` can decrypt a whole environment after one prompt (or use a
+valid timed grant), and the Keychain holds just one item per
 database instead of hundreds.
 
 - Each database has a random 256-bit master key. It's stored as a
@@ -412,15 +464,17 @@ database instead of hundreds.
 
 ### Authentication
 
-Every reveal and every change or removal of an existing secret calls
-`LAContext evaluatePolicy:` with
+Every reveal in an `always` environment, every new timed unlock, and every
+change or removal of an existing secret calls `LAContext evaluatePolicy:` with
 **`LAPolicyDeviceOwnerAuthentication`**. That shows the system sheet ("mac-secrets
 is trying to reveal secret "API_KEY" from myapp/dev"), which accepts Touch ID
 with a fallback to your account password. Only after it succeeds does
 mac-secrets carry out the protected operation. `update`, `set` of an existing
 key, `rm`, `rename` (or `mv`), and removal of a project or environment that
 contains secrets each prompt once per command. Adding a new key, `set` of a
-new key, and removal of an empty project or environment do not prompt.
+new key, and removal of an empty project or environment do not prompt. Reads
+covered by a valid timed grant do not call LocalAuthentication. Policy changes
+always prompt and revoke existing grants.
 
 **Why not a Keychain item with `SecAccessControl` user presence?** That would
 make the Keychain itself refuse to release the key without Touch ID. However,
@@ -438,7 +492,8 @@ upgrade, and `internal/keychain` is the only package that would change.
   in. That item's access list trusts the binary that created it: any *other*
   program, including `security find-generic-password -w`, triggers a macOS
   "allow access" dialog. So the protection against other code running as you
-  is that Keychain dialog, not Touch ID. After you rebuild mac-secrets its code
+  is that Keychain dialog, not Touch ID. During a timed unlock, other processes
+  can ask mac-secrets itself to read that environment without a sheet. After you rebuild mac-secrets its code
   hash changes, and macOS asks once whether the new binary may read the key.
 - **Hints leak data.** The first 3 characters of each value are stored in
   plaintext so `ls` can show them. Values shorter than 8 characters get no
@@ -475,6 +530,9 @@ upgrade, and `internal/keychain` is the only package that would change.
   reveal was a `show`, `copy`, `export`, `run`, `shell`, `inject`, `ui-show`,
   `ui-copy` or `ui-export`. The reveal audit is fail-closed: the value is
   returned only after those rows are written.
+- `unlocks` holds per-environment grant IDs, grant/expiry/revocation timestamps,
+  request reasons and HMACs. `environments.unlock_ttl_seconds` is the current
+  read policy (0 means always authenticate).
 - `meta(key, value)` holds the master key id, the key check value and the
   saved context.
 
@@ -487,7 +545,10 @@ SQLite store, dotenv and tfvars import/export, and the zsh and bash hooks.
 They include concurrent first opens of a new database, fail-closed reveal
 auditing, inject/eject restore of pre-existing variables, and clipboard
 clearing when the clear helper cannot be started. The tests stand in for
-Touch ID and the Keychain and use a temporary database.
+Touch ID and the Keychain and use a temporary database. Unlock-policy tests
+use an injected clock and cover expiry, rollback, forged grants, migration
+from a v1 database, concurrent reads, mutation authentication, cancellation,
+atomic audit writes, CLI commands and the web API security middleware.
 
 End-to-end run on this Mac (2026-11-24, commit `fac3f16`, real binary, real
 Touch ID sheets approved by the owner, temp database and throwaway Keychain
@@ -509,6 +570,7 @@ service):
 - No secret value was found on disk afterwards.
 
 Not yet verified by hand (they need the owner at the keyboard):
+- timed unlocks and policy changes with real Touch ID/Keychain access;
 - pressing Cancel and the password fallback on the Touch ID sheets;
 - the Keychain access prompt after a rebuild (and for `security -w`);
 - closing the terminal while a clipboard clear is pending (NSPasteboard

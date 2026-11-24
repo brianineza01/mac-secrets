@@ -49,6 +49,7 @@ type App struct {
 	ClearClipboard       func(int64) (bool, error)
 	LaunchClipboardClear func(int64, time.Duration) error
 	Sleep                func(time.Duration)
+	Now                  func() time.Time // optional clock for unlocks and audit timestamps
 	LookPath             func(string) (string, error)
 	Exec                 func(path string, argv, env []string) error
 	OpenBrowser          func(string) error
@@ -122,6 +123,9 @@ func (a *App) Vault() (*vault.Vault, error) {
 	s, err := store.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	if a.Now != nil {
+		s.Now = a.Now
 	}
 	a.vault = &vault.Vault{Store: s, Keys: a.Keys, Auth: a.Auth, Service: a.Getenv(EnvService)}
 	return a.vault, nil

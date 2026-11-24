@@ -27,6 +27,9 @@ const (
 	ActionProjectRemove = "project.remove"
 	ActionEnvCreate     = "env.create"
 	ActionEnvRemove     = "env.remove"
+	ActionEnvPolicy     = "env.policy"
+	ActionEnvUnlock     = "env.unlock"
+	ActionEnvLock       = "env.lock"
 	ActionSecretAdd     = "secret.add"
 	ActionSecretUpdate  = "secret.update"
 	ActionSecretRemove  = "secret.remove"
@@ -69,12 +72,13 @@ type Project struct {
 }
 
 type Env struct {
-	ID          int64
-	ProjectID   int64
-	Project     string
-	Name        string
-	CreatedAt   time.Time
-	SecretCount int // active secrets; filled by ListEnvs
+	ID               int64
+	ProjectID        int64
+	Project          string
+	Name             string
+	CreatedAt        time.Time
+	SecretCount      int // active secrets; filled by ListEnvs
+	UnlockTTLSeconds int
 }
 
 // Path renders the environment as "project/env".
@@ -550,14 +554,14 @@ func (s *Store) CreateEnv(project, name string) (Env, error) {
 	return e, err
 }
 
-const envSelect = `SELECT e.id, e.project_id, p.name, e.name, e.created_at,
+const envSelect = `SELECT e.id, e.project_id, p.name, e.name, e.created_at, e.unlock_ttl_seconds,
 	(SELECT COUNT(*) FROM secrets s WHERE s.environment_id = e.id AND s.deleted_at IS NULL)
 	FROM environments e JOIN projects p ON p.id = e.project_id`
 
 func scanEnv(sc interface{ Scan(...any) error }) (Env, error) {
 	var e Env
 	var at string
-	err := sc.Scan(&e.ID, &e.ProjectID, &e.Project, &e.Name, &at, &e.SecretCount)
+	err := sc.Scan(&e.ID, &e.ProjectID, &e.Project, &e.Name, &at, &e.UnlockTTLSeconds, &e.SecretCount)
 	e.CreatedAt = parseTime(at)
 	return e, err
 }

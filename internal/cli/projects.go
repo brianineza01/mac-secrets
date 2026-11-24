@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 	"text/tabwriter"
+	"time"
+
+	"github.com/brianineza/mac-secrets/internal/store"
 
 	"github.com/spf13/cobra"
 )
@@ -198,13 +201,21 @@ func (a *App) envCmd() *cobra.Command {
 			}
 			cur, _ := v.Current()
 			tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "\tENVIRONMENT\tSECRETS\tCREATED")
+			fmt.Fprintln(tw, "\tENVIRONMENT\tSECRETS\tCREATED\tPOLICY\tUNLOCKED")
 			for _, e := range envs {
 				mark := ""
 				if e.Project == cur.Project && e.Name == cur.Env {
 					mark = "*"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%d\t%s\n", mark, e.Path(), e.SecretCount, fmtTime(e.CreatedAt))
+				until, err := v.UnlockedUntil(e)
+				if err != nil {
+					return err
+				}
+				unlocked := "-"
+				if until != nil {
+					unlocked = "until " + until.Local().Format("15:04:05")
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n", mark, e.Path(), e.SecretCount, fmtTime(e.CreatedAt), store.FormatUnlockPolicy(e.UnlockTTLSeconds), unlocked)
 			}
 			return tw.Flush()
 		},
@@ -239,7 +250,7 @@ func (a *App) envCmd() *cobra.Command {
 	}
 	rm.Flags().BoolVarP(&force, "force", "f", false, "remove even if it still holds secrets")
 
-	cmd.AddCommand(add, ls, rm)
+	cmd.AddCommand(add, ls, rm, a.envPolicyCmd())
 	return cmd
 }
 
@@ -310,6 +321,16 @@ func (a *App) statusCmd() *cobra.Command {
 				fmt.Fprintf(tw, "Active:\t%s\n", err)
 			} else {
 				fmt.Fprintf(tw, "Active:\t%s (%d secret(s))\n", env.Path(), env.SecretCount)
+				fmt.Fprintf(tw, "Unlock policy:\t%s\n", store.FormatUnlockPolicy(env.UnlockTTLSeconds))
+				until, err := v.UnlockedUntil(env)
+				if err != nil {
+					return err
+				}
+				unlocked := "-"
+				if until != nil {
+					unlocked = until.Local().Format(time.RFC3339)
+				}
+				fmt.Fprintf(tw, "Unlocked until:\t%s\n", unlocked)
 			}
 
 			if session := a.Getenv(EnvSession); session != "" {

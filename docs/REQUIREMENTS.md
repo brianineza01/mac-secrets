@@ -7,8 +7,8 @@ short and the implementation had to interpret it, that is marked
 
 Sources: **[R]** original request, **[F1]** first follow-up (Touch ID for
 writes, rename, clipboard, import, Terraform), **[F2]** session injection,
-**[F3]** projects confirmation, **[F4]** web UI, **[Rev]** derived from the independent code
-review (not owner-requested, accepted as quality requirements).
+**[F3]** projects confirmation, **[F4]** web UI, **[F5]** per-environment unlock
+policies, **[Rev]** derived from the independent code review (not owner-requested, accepted as quality requirements).
 
 ## 1. Core: Go rewrite of ks
 
@@ -49,7 +49,7 @@ Group secrets by project and environment (e.g. `myapp` / `dev`, `staging`,
 Revealing or copying a value requires macOS LocalAuthentication
 `LAPolicyDeviceOwnerAuthentication` (Touch ID, with the account password as fallback).
 - `show`, `cp`, `export`, `run` (and any other path that decrypts a value
-  for output) prompt before decrypting.
+  for output) prompt before decrypting unless a timed read grant is valid (REQ-18).
 - Listing names, hints, timestamps and history never prompts.
 - A refused or cancelled prompt reveals nothing and exits non-zero with a message.
 - Auth sits behind an interface so tests don't need Touch ID.
@@ -144,6 +144,30 @@ secrets, history), including copying a secret to send or share it.
 - Sharing: copy via the concealed, auto-clearing clipboard; reveal in the page
   (auto-hides); optional browser-clipboard copy (not auto-cleared); export
   download.
+
+**REQ-18 Per-environment read unlock policies** [F5]
+Owner: "environments where I want approval every time" vs "unlock for a long
+time ... another command can request unlock, I unlock it and it continues";
+"read-only access for a while, then it automatically locks itself again".
+- Every environment defaults to `always` (one prompt per read command), or
+  permits timed grants from 1 minute to 24 hours. The first read prompts once,
+  continues after approval, and subsequent reads are silent until expiry.
+- Grants are HMAC-SHA256 authenticated with an HKDF-SHA256 subkey of the
+  master key, bound to the key ID, grant ID, environment ID and names, and
+  timestamps. Forgery, timestamp edits, cross-environment/database copies and
+  clock rollback before the grant start cannot bypass authentication.
+- Every use verifies the current policy, expiry and revocation. A shorter
+  policy invalidates grants exceeding it. New grants and reveal audit events
+  commit atomically; a refused prompt or audit failure reveals nothing.
+- Policy changes and mutations of existing values always prompt. Policy
+  changes revoke previous grants. Explicit `unlock [--for duration]` prompts
+  even if already unlocked; it cannot exceed the policy. `lock [--all]`
+  revokes grants without prompting. CLI and web JSON API share these rules.
+- Environment tables and status show policy and verified unlock expiry;
+  piped environment listings retain their existing format. History records
+  `env.policy`, `env.unlock`, `env.lock`, and marks silent reads as unlocked.
+- While unlocked, any process running as the user can read that environment
+  through mac-secrets. README explains this trade-off and an AI agent flow.
 
 ## 6. Quality requirements
 

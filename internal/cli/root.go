@@ -16,7 +16,8 @@ func NewRootCmd(app *App) *cobra.Command {
 		Short: "Secrets manager for macOS, unlocked with Touch ID",
 		Long: `mac-secrets stores secrets per project and environment in an encrypted
 SQLite database. The encryption key lives in your login Keychain, and every
-command that reveals a value asks for Touch ID or your password first.
+environment defaults to Touch ID or your password on every read. Timed unlock
+policies can allow reads without another prompt until the grant expires.
 
 Listing names, hints and history never prompts.`,
 		Example: `  mac-secrets add API_KEY                 # prompts for the value
@@ -56,7 +57,7 @@ Listing names, hints and history never prompts.`,
 		c.GroupID = "secrets"
 		root.AddCommand(c)
 	}
-	for _, c := range []*cobra.Command{app.projectCmd(), app.envCmd(), app.useCmd(), app.statusCmd(), app.initCmd()} {
+	for _, c := range []*cobra.Command{app.projectCmd(), app.envCmd(), app.useCmd(), app.statusCmd(), app.initCmd(), app.unlockCmd(), app.lockCmd()} {
 		c.GroupID = "context"
 		root.AddCommand(c)
 	}

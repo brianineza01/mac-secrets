@@ -394,10 +394,15 @@ func (v *Vault) RemoveProject(name string) error {
 	return v.ForgetIfCurrent(name, "")
 }
 
-// Reveal authenticates the owner once and decrypts the named secrets (all
+// Reveal authenticates once or verifies a timed unlock, then decrypts secrets (all
 // active secrets of env when names is empty). purpose is recorded in the
 // audit log and shown in the prompt (e.g. "show", "copy", "export").
 func (v *Vault) Reveal(env store.Env, names []string, purpose string) (map[string][]byte, error) {
+	var err error
+	env, err = v.currentEnv(env)
+	if err != nil {
+		return nil, err
+	}
 	var secrets []store.Secret
 	if len(names) == 0 {
 		all, err := v.Store.ListSecrets(env, false)
@@ -421,12 +426,41 @@ func (v *Vault) Reveal(env store.Env, names []string, purpose string) (map[strin
 		return map[string][]byte{}, nil
 	}
 
-	if err := v.Auth.Authenticate(revealReason(env, secrets, purpose)); err != nil {
-		return nil, err
+	var key []byte
+	var access store.UnlockAuth
+	authenticated := false
+	grantSeconds := 0
+	if env.UnlockTTLSeconds == 0 {
+		if err := v.Auth.Authenticate(revealReason(env, secrets, purpose)); err != nil {
+			return nil, err
+		}
+		authenticated = true
+	} else {
+		key, err = v.masterKey(false) // Keychain reads do not open an auth sheet.
+		if err != nil {
+			return nil, err
+		}
+		access, err = v.unlockAuthForKey(key)
+		if err != nil {
+			return nil, err
+		}
+		until, err := v.Store.UnlockedUntil(env, access)
+		if err != nil {
+			return nil, err
+		}
+		if until == nil {
+			if err := v.Auth.Authenticate(unlockReason(env, env.UnlockTTLSeconds)); err != nil {
+				return nil, err
+			}
+			authenticated = true
+			grantSeconds = env.UnlockTTLSeconds
+		}
 	}
-	key, err := v.masterKey(false)
-	if err != nil {
-		return nil, err
+	if key == nil {
+		key, err = v.masterKey(false)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := make(map[string][]byte, len(secrets))
 	revealed := make([]string, len(secrets))
@@ -439,7 +473,7 @@ func (v *Vault) Reveal(env store.Env, names []string, purpose string) (map[strin
 		revealed[i] = s.Name
 	}
 	// Fail closed: plaintext is returned only after every reveal is recorded.
-	if err := v.Store.LogEvents(store.ActionSecretReveal, env, revealed, purpose); err != nil {
+	if err := v.Store.RecordReveal(env, access, revealed, purpose, authenticated, grantSeconds); err != nil {
 		return nil, err
 	}
 	return out, nil

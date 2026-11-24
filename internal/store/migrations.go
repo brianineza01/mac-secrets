@@ -62,6 +62,20 @@ BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER events_no_delete BEFORE DELETE ON events
 BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 `,
+	// 2: per-environment read policies and authenticated unlock grants
+	`
+ALTER TABLE environments ADD COLUMN unlock_ttl_seconds INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE unlocks (
+	id INTEGER PRIMARY KEY,
+	environment_id INTEGER NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+	granted_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	revoked_at TEXT,
+	reason TEXT NOT NULL DEFAULT '',
+	mac BLOB NOT NULL
+);
+CREATE INDEX unlocks_environment ON unlocks(environment_id);
+`,
 }
 
 func migrate(db *sql.DB) error {
