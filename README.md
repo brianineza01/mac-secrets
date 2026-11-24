@@ -90,6 +90,84 @@ if the clipboard has not changed in the meantime. Use `--clear-after 2m` to
 change the delay, or `--clear-after 0` to disable clearing. The
 `MAC_SECRETS_CLIP_TIME` environment variable sets the default; the flag wins.
 
+### Web UI
+
+```sh
+mac-secrets ui                              # opens your browser
+mac-secrets -p myapp/dev ui --no-open        # print the login link instead
+mac-secrets ui --port 8080 --idle-timeout 30m
+```
+
+The UI is embedded in the same binary: no Node, npm, CDN or separate server
+installation is needed. It manages projects, environments, saved context,
+secrets (including generated values, rename and multi-select removal),
+imports with a dry-run preview, exports, history and standalone generation.
+Global `--db`, `-p` and `-e` flags and their environment variables set the
+initial selection. Selecting an environment in the page changes the UI's
+target; **Save as default** also updates the context used by later CLI commands.
+Shell sessions and process injection still run in your terminal with `shell`,
+`inject` or `run`.
+
+The server binds **127.0.0.1 only**, on a random port unless `--port` is given.
+The terminal prints a login URL containing a random 256-bit token. Opening it
+exchanges the token once for an HttpOnly, SameSite=Strict session cookie,
+then redirects to `/` to remove the token from the address bar. Treat that
+initial link as a credential. If it was already used and the browser lost its
+cookie, restart the command for a fresh link. Cookies have Path=/ and omit
+Secure because the connection uses HTTP on loopback.
+
+Every route except login requires the cookie. Exact loopback Host checks
+protect against DNS rebinding. Changes and reveals require JSON, the page's
+exact Origin and a per-session CSRF token; the server enables no CORS access.
+A strict Content Security Policy allows only embedded scripts and styles,
+blocks framing, and disables base URLs. Responses use no-store caching,
+no-referrer, nosniff and X-Frame-Options: DENY. Request bodies are limited to
+1 MiB (5 MiB for imports), and HTTP timeouts are set. Vault operations run one
+at a time so authentication sheets never overlap.
+
+**Touch ID / password sheets appear on the Mac running mac-secrets.** The UI
+uses the same vault authentication rules as the CLI: reveal, copy, export and
+changes or removal of existing values prompt once. New values, metadata,
+history and dry runs do not prompt. Canceling a sheet changes nothing and
+shows `authentication canceled`. UI reveals are recorded as `ui-show`,
+`ui-copy` or `ui-export`. Values are returned only by POST requests, never in
+GET URLs, and are not logged by the web server.
+
+Revealed values and exports hide after 30 seconds, when you navigate or hide
+the tab, or when you select **Hide now**. **Copy on Mac** uses the concealed
+clipboard and the CLI's detached auto-clear helper (45 seconds by default;
+`MAC_SECRETS_CLIP_TIME` changes the default, and the page accepts a delay or
+`0` to disable clearing). It clears only if the clipboard has not changed.
+The separate **Copy to browser clipboard (not auto-cleared)** option uses
+`navigator.clipboard` and is **not auto-cleared or marked concealed**.
+Downloaded exports are plaintext files created in the browser, so treat them
+like `.env` files. Import expansion uses earlier input keys, then the server
+process's environment, just as the CLI does.
+
+Stop with Ctrl-C or SIGTERM. The default idle timeout is 15 minutes without
+requests; `--idle-timeout 0` disables it. Leaving a tab open does not poll or
+keep the server alive. An active operation, including an authentication
+sheet, prevents idle shutdown until the request finishes.
+
+For an isolated manual trial, build the binary, then run:
+
+```sh
+MAC_SECRETS_DB="$(mktemp -d)/secrets.db" \
+MAC_SECRETS_KEYCHAIN_SERVICE=mac-secrets-webui \
+  ./bin/mac-secrets ui --no-open --idle-timeout 15m
+```
+
+Open the printed link, create a project/environment, and add a new key (no
+Touch ID prompt). Reveal, copy, export, update, rename and remove it to try
+the corresponding Mac authentication sheets. Cancel an update and confirm
+the original value and history remain unchanged. Try an import preview (no
+prompt), then an overwrite (one prompt), and verify reveal hiding and the
+two clipboard options. Stop the server and delete the trial Keychain item
+with `security delete-generic-password -s mac-secrets-webui` when finished.
+Automated web tests use fake authentication, an in-memory Keychain and fake
+clipboard helpers; real browser rendering, Touch ID sheets and NSPasteboard
+behavior have not been manually verified for the UI.
+
 ### Sessions
 
 Open a new shell containing the selected environment's secrets:
@@ -292,6 +370,7 @@ for k in $(ks ls); do ks show "$k" | mac-secrets add "$k"; done
 ```
 cmd/mac-secrets      entry point
 internal/cli         cobra commands; all I/O, clipboard, exec, auth and Keychain injected
+internal/web         loopback HTTP API, session/CSRF checks and embedded vanilla UI
 internal/dotenv      dotenv parser and the canonical export format
 internal/tfvars      Terraform .tfvars and .tfvars.json
 internal/vault       master key lifecycle, context resolution, add/update/reveal
@@ -386,8 +465,9 @@ upgrade, and `internal/keychain` is the only package that would change.
   denormalised so history survives removal of a project or environment.
   Actions: `project.create/remove`, `env.create/remove`,
   `secret.add/update/remove/rename/reveal`. The detail column records whether a
-  reveal was a `show`, `copy`, `export`, `run`, `shell` or `inject`. The reveal
-  audit is fail-closed: the value is returned only after those rows are written.
+  reveal was a `show`, `copy`, `export`, `run`, `shell`, `inject`, `ui-show`,
+  `ui-copy` or `ui-export`. The reveal audit is fail-closed: the value is
+  returned only after those rows are written.
 - `meta(key, value)` holds the master key id, the key check value and the
   saved context.
 

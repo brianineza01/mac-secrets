@@ -1,0 +1,464 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/brianineza/mac-secrets/internal/crypto"
+	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/vault"
+)
+
+type selection struct {
+	Project string `json:"project"`
+	Env     string `json:"env"`
+}
+
+func (s *Server) target(sel selection) (store.Env, error) {
+	if sel.Project == "" {
+		sel.Project = s.config.Project
+	}
+	if sel.Env == "" {
+		sel.Env = s.config.Env
+	}
+	return s.vault.Resolve(sel.Project, sel.Env)
+}
+func querySelection(r *http.Request) selection {
+	return selection{r.URL.Query().Get("project"), r.URL.Query().Get("env")}
+}
+
+type projectInfo struct {
+	Name         string    `json:"name"`
+	CreatedAt    time.Time `json:"created_at"`
+	Environments []envInfo `json:"environments"`
+	SecretCount  int       `json:"secret_count"`
+}
+type envInfo struct {
+	Project     string    `json:"project"`
+	Name        string    `json:"name"`
+	CreatedAt   time.Time `json:"created_at"`
+	SecretCount int       `json:"secret_count"`
+}
+
+func envMetadata(e store.Env) envInfo { return envInfo{e.Project, e.Name, e.CreatedAt, e.SecretCount} }
+
+type secretInfo struct {
+	Name      string     `json:"name"`
+	Hint      string     `json:"hint"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	RemovedAt *time.Time `json:"removed_at"`
+}
+type valueRequest struct {
+	selection
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Generate bool   `json:"generate"`
+	Length   int    `json:"length"`
+	Charset  string `json:"charset"`
+	NoHint   bool   `json:"no_hint"`
+}
+
+func generated(charset string, length int) (string, error) {
+	if charset == "" {
+		charset = "alnum"
+	}
+	if length == 0 {
+		length = 32
+	}
+	return crypto.Random(charset, length)
+}
+
+// api is always called while holding vaultMu; no endpoint may access the
+// vault, Auth fake, Keychain or clipboard outside that critical section.
+func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
+	v := s.vault
+	switch r.Method + " " + r.URL.Path {
+	case "GET /api/session":
+		return map[string]any{"csrf_token": s.csrf, "clear_after": s.config.ClearAfter.String()}, nil
+	case "GET /api/status":
+		cur, err := v.Current()
+		if err != nil {
+			return nil, err
+		}
+		id, err := v.KeyID()
+		if err != nil {
+			return nil, err
+		}
+		st, err := v.Auth.Status()
+		if err != nil {
+			return nil, err
+		}
+		count, err := v.Store.CountSecrets()
+		if err != nil {
+			return nil, err
+		}
+		selected, selErr := s.target(selection{})
+		active := selection{selected.Project, selected.Name}
+		detail := ""
+		if selErr != nil {
+			detail = selErr.Error()
+		}
+		return map[string]any{"db_path": s.config.DBPath, "saved_context": selection{cur.Project, cur.Env}, "selection": active, "selection_error": detail, "master_key_present": id != "", "auth": st, "secret_count": count}, nil
+	case "POST /api/init":
+		var req struct{}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		_, created, err := v.Init()
+		return map[string]bool{"created": created}, err
+	case "GET /api/projects":
+		ps, err := v.Store.ListProjects()
+		if err != nil {
+			return nil, err
+		}
+		out := []projectInfo{}
+		for _, p := range ps {
+			es, err := v.Store.ListEnvs(p.Name)
+			if err != nil {
+				return nil, err
+			}
+			item := projectInfo{Name: p.Name, CreatedAt: p.CreatedAt, Environments: []envInfo{}}
+			for _, e := range es {
+				item.Environments = append(item.Environments, envMetadata(e))
+				item.SecretCount += e.SecretCount
+			}
+			out = append(out, item)
+		}
+		return out, nil
+	case "POST /api/projects":
+		var req struct {
+			Name         string   `json:"name"`
+			Environments []string `json:"environments"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		p, err := v.Store.CreateProject(req.Name, req.Environments)
+		return map[string]string{"name": p.Name}, err
+	case "DELETE /api/projects":
+		var req struct {
+			Name  string `json:"name"`
+			Force bool   `json:"force"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		es, err := v.Store.ListEnvs(req.Name)
+		if err != nil {
+			return nil, err
+		}
+		count := 0
+		for _, e := range es {
+			count += e.SecretCount
+		}
+		if count > 0 && !req.Force {
+			return nil, &httpError{409, "project still holds secrets; enable force to remove them too"}
+		}
+		return map[string]bool{"ok": true}, v.RemoveProject(req.Name)
+	case "GET /api/environments":
+		es, err := v.Store.ListEnvs(r.URL.Query().Get("project"))
+		if err != nil {
+			return nil, err
+		}
+		out := []envInfo{}
+		for _, e := range es {
+			out = append(out, envMetadata(e))
+		}
+		return out, nil
+	case "POST /api/environments":
+		var req struct {
+			Project string `json:"project"`
+			Name    string `json:"name"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := v.Store.CreateEnv(req.Project, req.Name)
+		return envMetadata(e), err
+	case "DELETE /api/environments":
+		var req struct {
+			selection
+			Force bool `json:"force"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		if e.SecretCount > 0 && !req.Force {
+			return nil, &httpError{409, "environment still holds secrets; enable force to remove them too"}
+		}
+		return map[string]bool{"ok": true}, v.RemoveEnv(e.Project, e.Name)
+	case "POST /api/context":
+		var req selection
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := v.Use(req.Project, req.Env)
+		if err == nil {
+			s.config.Project = e.Project
+			s.config.Env = e.Name
+		}
+		return envMetadata(e), err
+	case "GET /api/secrets":
+		e, err := s.target(querySelection(r))
+		if err != nil {
+			return nil, err
+		}
+		secrets, err := v.Store.ListSecrets(e, r.URL.Query().Get("removed") == "true")
+		if err != nil {
+			return nil, err
+		}
+		out := []secretInfo{}
+		for _, sec := range secrets {
+			out = append(out, secretInfo{sec.Name, sec.Hint, sec.CreatedAt, sec.UpdatedAt, sec.DeletedAt})
+		}
+		return out, nil
+	case "POST /api/secrets", "PUT /api/secrets", "POST /api/secrets/set":
+		var req valueRequest
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		if req.Generate {
+			req.Value, err = generated(req.Charset, req.Length)
+			if err != nil {
+				return nil, err
+			}
+		}
+		opt := vault.Options{NoHint: req.NoHint}
+		created := r.Method == "POST"
+		switch {
+		case r.URL.Path == "/api/secrets/set":
+			created, err = v.Set(e, req.Name, []byte(req.Value), opt)
+		case r.Method == "PUT":
+			err = v.Update(e, req.Name, []byte(req.Value), opt)
+		default:
+			err = v.Add(e, req.Name, []byte(req.Value), opt)
+		}
+		return map[string]bool{"created": created}, err
+	case "POST /api/secrets/rename":
+		var req struct {
+			selection
+			Name    string `json:"name"`
+			NewName string `json:"new_name"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, v.Rename(e, req.Name, req.NewName)
+	case "POST /api/secrets/remove":
+		var req struct {
+			selection
+			Names []string `json:"names"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, v.Remove(e, req.Names...)
+	case "POST /api/reveal":
+		var req struct {
+			selection
+			Names []string `json:"names"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		vals, err := v.Reveal(e, req.Names, "ui-show")
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]string{}
+		for k, val := range vals {
+			out[k] = string(val)
+		}
+		return out, nil
+	case "POST /api/copy":
+		var req struct {
+			selection
+			Name       string  `json:"name"`
+			ClearAfter *string `json:"clear_after"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		if !store.ValidName(req.Name) {
+			return nil, bad("invalid secret name")
+		}
+		delay, err := s.copyDelay(req.ClearAfter)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.canCopy(delay); err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		vals, err := v.Reveal(e, []string{req.Name}, "ui-copy")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"clear_after": delay.String()}, s.copy(vals[req.Name], delay)
+	case "POST /api/export":
+		var req exportRequest
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		if !validFormat(req.Format) {
+			return nil, bad("unknown export format")
+		}
+		delay, err := s.copyDelay(req.ClearAfter)
+		if err != nil {
+			return nil, err
+		}
+		if req.Clipboard {
+			if err := s.canCopy(delay); err != nil {
+				return nil, err
+			}
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		vals, err := v.Reveal(e, req.Names, "ui-export")
+		if err != nil {
+			return nil, err
+		}
+		text, warnings, err := formatExport(vals, req)
+		if err != nil {
+			return nil, err
+		}
+		if req.Clipboard {
+			return map[string]any{"warnings": warnings, "clear_after": delay.String()}, s.copy([]byte(text), delay)
+		}
+		return map[string]any{"text": text, "warnings": warnings}, nil
+	case "POST /api/import":
+		var req importRequest
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		entries, warnings, err := s.parseImport(req)
+		if err != nil {
+			return nil, err
+		}
+		e, err := s.target(req.selection)
+		if err != nil {
+			return nil, err
+		}
+		result, err := v.Import(e, entries, vault.ImportOptions{Overwrite: req.Overwrite, SkipExisting: req.SkipExisting, NoHint: req.NoHint, DryRun: req.DryRun})
+		return map[string]any{"added": nonnull(result.Added), "updated": nonnull(result.Updated), "skipped": nonnull(result.Skipped), "warnings": warnings, "dry_run": req.DryRun}, err
+	case "GET /api/history":
+		q := r.URL.Query()
+		limit := 50
+		if raw := q.Get("limit"); raw != "" {
+			var err error
+			limit, err = strconv.Atoi(raw)
+			if err != nil || limit < 0 {
+				return nil, bad("limit must be a non-negative integer")
+			}
+		}
+		sel := querySelection(r)
+		if q.Get("all") != "true" && sel.Project == "" && sel.Env == "" {
+			e, err := s.target(sel)
+			if err != nil {
+				return nil, err
+			}
+			sel = selection{e.Project, e.Name}
+		}
+		actions := []string{}
+		for _, a := range strings.Split(q.Get("action"), ",") {
+			if a != "" {
+				if !strings.Contains(a, ".") {
+					a = "secret." + a
+				}
+				actions = append(actions, a)
+			}
+		}
+		events, err := v.Store.ListEvents(store.EventFilter{Project: sel.Project, Env: sel.Env, Secret: q.Get("secret"), Actions: actions, Limit: limit})
+		if err != nil {
+			return nil, err
+		}
+		out := []map[string]any{}
+		for _, e := range events {
+			out = append(out, map[string]any{"at": e.At, "action": e.Action, "project": e.Project, "env": e.Env, "secret": e.Secret, "detail": e.Detail})
+		}
+		return out, nil
+	case "POST /api/generate":
+		var req struct {
+			Length  int    `json:"length"`
+			Charset string `json:"charset"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		value, err := generated(req.Charset, req.Length)
+		return map[string]string{"value": value}, err
+	}
+	// A sensitive route cannot accidentally fall through to a GET handler.
+	return nil, &httpError{http.StatusMethodNotAllowed, "unknown endpoint or method"}
+}
+func nonnull(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+func (s *Server) copyDelay(raw *string) (time.Duration, error) {
+	delay := s.config.ClearAfter
+	if raw != nil {
+		var err error
+		delay, err = time.ParseDuration(*raw)
+		if err != nil {
+			return 0, bad("invalid clear_after duration")
+		}
+	}
+	if delay < 0 {
+		return 0, bad("clear_after must not be negative")
+	}
+	return delay, nil
+}
+func (s *Server) canCopy(delay time.Duration) error {
+	if s.config.Clipboard == nil {
+		return errors.New("clipboard is unavailable")
+	}
+	if delay > 0 && s.config.LaunchClipboardClear == nil {
+		return errors.New("clipboard clear helper is unavailable")
+	}
+	return nil
+}
+func (s *Server) copy(value []byte, delay time.Duration) error {
+	count, err := s.config.Clipboard(value)
+	if err != nil {
+		return fmt.Errorf("copy to clipboard: %w", err)
+	}
+	if delay > 0 {
+		if err := s.config.LaunchClipboardClear(count, delay); err != nil {
+			return fmt.Errorf("schedule clipboard clearing: %w", err)
+		}
+	}
+	return nil
+}
