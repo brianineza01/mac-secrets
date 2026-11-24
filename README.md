@@ -99,12 +99,15 @@ mac-secrets ui --port 8080 --idle-timeout 30m
 ```
 
 The UI is embedded in the same binary: no Node, npm, CDN or separate server
-installation is needed. It manages projects, environments, saved context,
-secrets (including generated values, rename and multi-select removal),
-imports with a dry-run preview, exports, history and standalone generation.
+is needed to run it. It is a dashboard with a sidebar listing your projects and
+their environments, and pages for **Secrets** (add, generate, replace, rename,
+reveal, copy, multi-select removal), **Import & export** (with a dry-run plan
+you review before applying), **Activity** (history), a **Generator** and
+**Vault** (status, clipboard delay, project and environment management).
 Global `--db`, `-p` and `-e` flags and their environment variables set the
-initial selection. Selecting an environment in the page changes the UI's
-target; **Save as default** also updates the context used by later CLI commands.
+initial selection. Selecting an environment in the sidebar changes the UI's
+target; **Make default for the CLI** (in the environment's ⋯ menu, or on the
+Vault page) also updates the context used by later CLI commands.
 Shell sessions and process injection still run in your terminal with `shell`,
 `inject` or `run`.
 
@@ -120,7 +123,8 @@ Every route except login requires the cookie. Exact loopback Host checks
 protect against DNS rebinding. Changes and reveals require JSON, the page's
 exact Origin and a per-session CSRF token; the server enables no CORS access.
 A strict Content Security Policy allows only embedded scripts and styles,
-blocks framing, and disables base URLs. Responses use no-store caching,
+blocks framing, and disables base URLs; the component library adds its own
+CSS as constructed style sheets, so no `'unsafe-inline'` is needed. Responses use no-store caching,
 no-referrer, nosniff and X-Frame-Options: DENY. Request bodies are limited to
 1 MiB (5 MiB for imports), and HTTP timeouts are set. Vault operations run one
 at a time so authentication sheets never overlap.
@@ -133,13 +137,14 @@ shows `authentication canceled`. UI reveals are recorded as `ui-show`,
 `ui-copy` or `ui-export`. Values are returned only by POST requests, never in
 GET URLs, and are not logged by the web server.
 
-Revealed values and exports hide after 30 seconds, when you navigate or hide
-the tab, or when you select **Hide now**. **Copy on Mac** uses the concealed
+Revealed values and exports open in a window that hides after 30 seconds
+(a bar shows the time left), when you navigate or hide the tab, or when you
+close it (**Hide now**). **Copy on Mac** uses the concealed
 clipboard and the CLI's detached auto-clear helper (45 seconds by default;
 `MAC_SECRETS_CLIP_TIME` changes the default, and the page accepts a delay or
 `0` to disable clearing). It clears only if the clipboard has not changed.
-The separate **Copy to browser clipboard (not auto-cleared)** option uses
-`navigator.clipboard` and is **not auto-cleared or marked concealed**.
+The separate **Browser copy** option uses `navigator.clipboard` and is
+**not auto-cleared or marked concealed**; the page warns when you use it.
 Downloaded exports are plaintext files created in the browser, so treat them
 like `.env` files. Import expansion uses earlier input keys, then the server
 process's environment, just as the CLI does.
@@ -370,7 +375,8 @@ for k in $(ks ls); do ks show "$k" | mac-secrets add "$k"; done
 ```
 cmd/mac-secrets      entry point
 internal/cli         cobra commands; all I/O, clipboard, exec, auth and Keychain injected
-internal/web         loopback HTTP API, session/CSRF checks and embedded vanilla UI
+internal/web         loopback HTTP API, session/CSRF checks; embeds the built UI (dist/)
+ui                   React + Vite + ui-sdk source for the web UI (make ui rebuilds dist/)
 internal/dotenv      dotenv parser and the canonical export format
 internal/tfvars      Terraform .tfvars and .tfvars.json
 internal/vault       master key lifecycle, context resolution, add/update/reveal
@@ -515,7 +521,14 @@ The manual checklist is section 6 of `docs/ANALYSIS.md`.
 ```sh
 make test     # go vet + go test ./...
 MAC_SECRETS_KEYCHAIN_TEST=1 go test ./internal/keychain/   # also exercise the real login Keychain
+make ui       # npm ci + build ui/ into internal/web/dist (Node 20+)
 ```
+
+The web UI source lives in `ui/` (React 19, Vite, [ui-sdk](https://ui-sdk.dev)).
+Its build output in `internal/web/dist` is committed, so `make build` and
+`go install` work without Node. After changing anything in `ui/`, run
+`make ui` and commit the rebuilt `dist/` with the source. The page runs under
+the server's strict CSP, so it must not use inline scripts or `<style>` tags.
 
 Tests never prompt: the CLI and vault tests use `auth.Fake` and
 `keychain.Memory`, and point `MAC_SECRETS_DB` at a temp directory.

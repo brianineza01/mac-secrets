@@ -1,0 +1,97 @@
+export type Selection = { project: string; env: string }
+
+export type Env = {
+  project: string
+  name: string
+  created_at: string
+  secret_count: number
+}
+
+export type Project = {
+  name: string
+  created_at: string
+  environments: Env[]
+  secret_count: number
+}
+
+export type Secret = {
+  name: string
+  hint: string
+  created_at: string
+  updated_at: string
+  removed_at: string | null
+}
+
+export type Status = {
+  db_path: string
+  saved_context: Selection
+  selection: Selection
+  selection_error: string
+  master_key_present: boolean
+  auth: { Available: boolean; Biometry?: string; Detail?: string }
+  secret_count: number
+}
+
+export type HistoryEvent = {
+  at: string
+  action: string
+  project: string
+  env: string
+  secret: string
+  detail: string
+}
+
+export type ImportResult = {
+  added: string[]
+  updated: string[]
+  skipped: string[]
+  warnings: string[]
+  dry_run: boolean
+}
+
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+let csrf = ''
+
+export function setCsrf(token: string) {
+  csrf = token
+}
+
+export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  const init: RequestInit = { method, credentials: 'same-origin', cache: 'no-store' }
+  if (method !== 'GET') {
+    init.headers = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }
+    init.body = JSON.stringify(body ?? {})
+  }
+  const response = await fetch('/api/' + path, init)
+  const result = await response.json().catch(() => ({}))
+  if (!response.ok) throw new ApiError(result.error || `Request failed (${response.status})`, response.status)
+  return result as T
+}
+
+export const query = (params: Record<string, string | boolean | number>) =>
+  new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString()
+
+export const formatDate = (text: string | null | undefined) =>
+  text ? new Date(text).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—'
+
+export function relativeTime(text: string | null | undefined) {
+  if (!text) return '—'
+  const seconds = (Date.now() - new Date(text).getTime()) / 1000
+  const units: [Intl.RelativeTimeFormatUnit, number][] = [
+    ['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60],
+  ]
+  const format = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+  for (const [unit, size] of units) {
+    if (Math.abs(seconds) >= size) return format.format(-Math.round(seconds / size), unit)
+  }
+  return 'just now'
+}
+
+export const splitList = (text: string) => text.split(',').map((x) => x.trim()).filter(Boolean)

@@ -2,6 +2,9 @@ module github.com/brianineza/mac-secrets
 
 go 1.27.4
 
+// Some npm packages ship .go files; keep them out of ./... patterns.
+ignore ./ui/node_modules
+
 require (
 	github.com/hashicorp/hcl/v2 v2.25.0
 	github.com/spf13/cobra v1.10.2

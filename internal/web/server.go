@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +28,10 @@ import (
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
-//go:embed assets/*
+// dist is the Vite build of ../../ui (make ui). It is committed so that a
+// plain go build or go install embeds the UI without Node.
+//
+//go:embed dist
 var assets embed.FS
 
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -191,25 +195,48 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 405, "method not allowed")
 		return
 	}
-	name, media := "", ""
-	switch r.URL.Path {
-	case "/":
-		name, media = "index.html", "text/html; charset=utf-8"
-	case "/app.js":
-		name, media = "app.js", "text/javascript; charset=utf-8"
-	case "/style.css":
-		name, media = "style.css", "text/css; charset=utf-8"
-	default:
+	name, media, ok := assetFor(r.URL.Path)
+	if !ok {
 		fail(w, 404, "not found")
 		return
 	}
-	data, err := assets.ReadFile("assets/" + name)
+	data, err := assets.ReadFile("dist/" + name)
 	if err != nil {
-		fail(w, 500, "asset unavailable")
+		fail(w, 404, "not found")
 		return
 	}
 	h.Set("Content-Type", media)
 	w.Write(data)
+}
+
+// assetFor maps a request path to an embedded build file. Only the page, the
+// favicon and Vite's flat assets directory are served.
+func assetFor(urlPath string) (name, media string, ok bool) {
+	if urlPath == "/" {
+		return "index.html", "text/html; charset=utf-8", true
+	}
+	if urlPath == "/favicon.svg" {
+		return "favicon.svg", "image/svg+xml", true
+	}
+	rest, found := strings.CutPrefix(urlPath, "/assets/")
+	if !found || rest == "" || strings.ContainsAny(rest, "/\\") || strings.HasPrefix(rest, ".") {
+		return "", "", false
+	}
+	switch path.Ext(rest) {
+	case ".js":
+		media = "text/javascript; charset=utf-8"
+	case ".css":
+		media = "text/css; charset=utf-8"
+	case ".svg":
+		media = "image/svg+xml"
+	case ".woff2":
+		media = "font/woff2"
+	case ".png":
+		media = "image/png"
+	default:
+		return "", "", false
+	}
+	return "assets/" + rest, media, true
 }
 
 func respond(w http.ResponseWriter, status int, value any) {

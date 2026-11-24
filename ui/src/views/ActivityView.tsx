@@ -1,0 +1,109 @@
+import { Button } from '@ui-sdk/react/button'
+import { Field, FieldLabel } from '@ui-sdk/react/field'
+import { Input } from '@ui-sdk/react/input'
+import { NumberInput, NumberInputControl, NumberInputGroup } from '@ui-sdk/react/number-input'
+import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
+import { toast } from '@ui-sdk/react/toast'
+import { useCallback, useEffect, useState } from 'react'
+import { api, formatDate, query, relativeTime, type HistoryEvent } from '../api'
+import { Empty, PageHeader, Panel } from '../components/Page'
+import { ActivityIcon, FolderIcon, LayersIcon, RefreshIcon } from '../icons'
+import { errorMessage, useVault } from '../vault'
+
+function tone(action: string) {
+  if (/reveal|copy|export|show|inject|run|shell/.test(action)) return 'access'
+  if (/remove|delete|eject/.test(action)) return 'danger'
+  if (/add|create|update|set|import|rename|init|use/.test(action)) return 'write'
+  return ''
+}
+
+export function ActivityView() {
+  const { selection } = useVault()
+  const [events, setEvents] = useState<HistoryEvent[]>([])
+  const [secret, setSecret] = useState('')
+  const [action, setAction] = useState('')
+  const [limit, setLimit] = useState(100)
+  const [all, setAll] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [applied, setApplied] = useState({ secret: '', action: '', limit: 100 })
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const params: Record<string, string | number | boolean> = { ...applied, all }
+      if (!all) Object.assign(params, selection)
+      setEvents(await api<HistoryEvent[]>('history?' + query(params)))
+    } catch (error) {
+      toast.error(errorMessage(error))
+    } finally {
+      setLoading(false)
+    }
+  }, [selection, all, applied])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  return (
+    <div className="page">
+      <PageHeader
+        eyebrow={all ? <>All projects</> : <><FolderIcon />{selection.project || '—'}<span className="sep">/</span><LayersIcon />{selection.env || '—'}</>}
+        title="Activity"
+        description="Every reveal, copy, export and change is recorded. Values never appear in history."
+        actions={<Button onClick={load}><RefreshIcon />Refresh</Button>}
+      />
+      <Panel className="table-panel">
+        <form
+          className="filters"
+          onSubmit={(event) => {
+            event.preventDefault()
+            setApplied({ secret: secret.trim(), action: action.trim(), limit })
+          }}
+        >
+          <Field>
+            <FieldLabel>Secret</FieldLabel>
+            <Input value={secret} onValueChange={setSecret} spellCheck={false} className="mono" placeholder="Any" />
+          </Field>
+          <Field>
+            <FieldLabel>Actions</FieldLabel>
+            <Input value={action} onValueChange={setAction} spellCheck={false} placeholder="reveal, update, env.create" />
+          </Field>
+          <Field className="narrow">
+            <FieldLabel>Limit</FieldLabel>
+            <NumberInput value={limit} min={0} onValueChange={(v) => setLimit(v ?? 0)}>
+              <NumberInputGroup><NumberInputControl /></NumberInputGroup>
+            </NumberInput>
+          </Field>
+          <label className="inline-switch">
+            <Switch checked={all} onCheckedChange={setAll}><SwitchThumb /></Switch>
+            All contexts
+          </label>
+          <Button type="submit" data-variant="solid">Apply filters</Button>
+        </form>
+
+        {events.length === 0 ? (
+          <Empty icon={<ActivityIcon />} title={loading ? 'Loading…' : 'No activity matches'} />
+        ) : (
+          <div className="table-scroll">
+            <table className="table">
+              <thead>
+                <tr><th>When</th><th>Action</th><th>Context</th><th>Secret</th><th>Detail</th></tr>
+              </thead>
+              <tbody>
+                {events.map((e, i) => (
+                  <tr key={`${e.at}-${e.action}-${e.secret}-${i}`}>
+                    <td title={formatDate(e.at)} className="nowrap">{relativeTime(e.at)}</td>
+                    <td><span className={`badge ${tone(e.action)}`}>{e.action.replace(/^secret\./, '')}</span></td>
+                    <td className="muted nowrap">{e.project}/{e.env}</td>
+                    <td className="mono">{e.secret || <span className="muted">—</span>}</td>
+                    <td className="muted">{e.detail || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+    </div>
+  )
+}

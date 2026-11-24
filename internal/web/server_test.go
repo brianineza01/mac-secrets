@@ -152,7 +152,7 @@ func TestLoginAndSession(t *testing.T) {
 
 func TestSecurityBoundary(t *testing.T) {
 	h := newHarness(t)
-	for _, path := range []string{"/api/session", "/api/status", "/", "/app.js", "/style.css"} {
+	for _, path := range append([]string{"/api/session", "/api/status", "/"}, uiAssets(t)...) {
 		res := h.request("GET", path, "", false, nil)
 		if res.Code != 401 {
 			t.Errorf("anonymous %s: %d", path, res.Code)
@@ -230,7 +230,7 @@ func assertHeaders(t *testing.T, res *httptest.ResponseRecorder) {
 }
 func TestHeadersAndEmbeddedAssets(t *testing.T) {
 	h := newHarness(t)
-	for _, path := range []string{"/", "/app.js", "/style.css", "/api/status", "/missing", "/login?token=invalid"} {
+	for _, path := range append([]string{"/", "/api/status", "/missing", "/assets/../index.html", "/assets/", "/index.html", "/login?token=invalid"}, uiAssets(t)...) {
 		res := h.request("GET", path, "", true, map[string]string{"Origin": "https://evil.test"})
 		assertHeaders(t, res)
 	}
@@ -239,7 +239,7 @@ func TestHeadersAndEmbeddedAssets(t *testing.T) {
 	}
 	assertHeaders(t, h.request("GET", "/", "", true, map[string]string{"Host": "evil.test"}))
 	assertHeaders(t, h.request("OPTIONS", "/api/secrets", "", true, map[string]string{"Origin": "https://evil.test"}))
-	html, err := assets.ReadFile("assets/index.html")
+	html, err := assets.ReadFile("dist/index.html")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,8 +247,22 @@ func TestHeadersAndEmbeddedAssets(t *testing.T) {
 		t.Fatal("inline style or event handler")
 	}
 	scripts := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`).FindAllSubmatch(html, -1)
-	if len(scripts) != 1 || !bytes.Contains(scripts[0][1], []byte(`src="/app.js"`)) || len(bytes.TrimSpace(scripts[0][2])) != 0 {
+	if len(scripts) != 1 || !regexp.MustCompile(`\ssrc="/assets/[^"/]+\.js"`).Match(scripts[0][1]) || len(bytes.TrimSpace(scripts[0][2])) != 0 {
 		t.Fatal("expected one external module script, no inline scripts")
+	}
+	if !bytes.Contains(html, []byte(`<meta property="csp-nonce"`)) {
+		t.Fatal("ui-sdk needs the csp-nonce meta tag to use constructed style sheets under the CSP")
+	}
+	for _, path := range uiAssets(t) {
+		res := h.request("GET", path, "", true, nil)
+		if res.Code != 200 || res.Body.Len() == 0 {
+			t.Errorf("asset %s: %d", path, res.Code)
+		}
+	}
+	for _, path := range []string{"/index.html", "/assets/", "/assets/../index.html", "/assets/x.map", "/dist/index.html"} {
+		if res := h.request("GET", path, "", true, nil); res.Code != 404 {
+			t.Errorf("%s: %d, want 404", path, res.Code)
+		}
 	}
 }
 
@@ -370,7 +384,7 @@ func TestNoRevealedValuesInGETs(t *testing.T) {
 	h := newHarness(t)
 	h.add("A", "sentinel-secret-12345")
 	h.ok("POST", "/api/reveal", `{"names":["A"]}`)
-	for _, path := range []string{"/", "/app.js", "/style.css", "/api/status", "/api/session", "/api/projects", "/api/environments", "/api/secrets", "/api/secrets?removed=true", "/api/history?all=true", "/api/reveal?names=A", "/api/copy?name=A", "/api/export?format=json", "/api/generate", "/api/secrets/set", "/api/import"} {
+	for _, path := range append(uiAssets(t), "/", "/api/status", "/api/session", "/api/projects", "/api/environments", "/api/secrets", "/api/secrets?removed=true", "/api/history?all=true", "/api/reveal?names=A", "/api/copy?name=A", "/api/export?format=json", "/api/generate", "/api/secrets/set", "/api/import") {
 		res := h.request("GET", path, "", true, nil)
 		if strings.Contains(res.Body.String(), "sentinel-secret-12345") || strings.Contains(res.Body.String(), "ciphertext") {
 			t.Fatalf("GET %s returned secret material", path)
@@ -636,4 +650,21 @@ func TestConcurrentLoginSingleUse(t *testing.T) {
 	if successes != 1 {
 		t.Fatalf("single-use token accepted %d times", successes)
 	}
+}
+
+// uiAssets lists the files the built index.html references.
+func uiAssets(t *testing.T) []string {
+	t.Helper()
+	html, err := assets.ReadFile("dist/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, m := range regexp.MustCompile(`(?:src|href)="(/[^"]+)"`).FindAllSubmatch(html, -1) {
+		out = append(out, string(m[1]))
+	}
+	if len(out) < 3 {
+		t.Fatalf("expected script, stylesheet and icon references, got %v", out)
+	}
+	return out
 }
