@@ -224,6 +224,13 @@ func TestPromptedAndGeneratedValues(t *testing.T) {
 	if got := h.ok("", "show", "GEN"); len(got) != 32 || strings.Trim(got, "0123456789abcdef") != "" {
 		t.Fatalf("generated = %q", got)
 	}
+	// generated values never get a hint, also when they replace a typed one
+	h.ok("", "update", "TYPED", "-g")
+	for _, line := range strings.Split(h.ok("", "ls", "--long"), "\n") {
+		if f := strings.Fields(line); len(f) > 1 && (f[0] == "GEN" || f[0] == "TYPED") && f[1] != "-" {
+			t.Errorf("generated value has a hint: %q", line)
+		}
+	}
 	h.fail("not both", "add", "X", "value", "-g")
 	if got := h.ok("", "generate", "-l", "12", "-c", "numeric"); len(got) != 12 {
 		t.Fatalf("generate cmd = %q", got)

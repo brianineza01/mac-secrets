@@ -85,6 +85,8 @@ Store the first 3 characters of each secret in plaintext so `ls` can show e.g.
 `sk-…` without authenticating. The README documents this deliberate leak.
 - **Interpretation** (owner did not object): values shorter than 8 characters
   get no hint; `--no-hint` disables it per secret.
+- **Owner decision** (2026-11-24): generated values (CLI `-g`, web UI
+  Generate) never get a hint; typed, pasted and imported values keep it.
 
 **REQ-9 Timestamps, soft delete and history** [R]
 - Each secret keeps `created_at`, `updated_at`, `deleted_at` (soft delete).

@@ -82,8 +82,8 @@ func TestSecretLifecycleAndGeneration(t *testing.T) {
 	h.ok("POST", "/api/secrets", `{"name":"GEN","generate":true,"charset":"numeric","length":20}`)
 	var secrets []secretInfo
 	h.get("/api/secrets", &secrets)
-	if len(secrets) != 3 || secrets[0].Hint != "abc" || secrets[0].CreatedAt.IsZero() || secrets[0].UpdatedAt.IsZero() || secrets[0].RemovedAt != nil || secrets[1].Hint != "" {
-		t.Fatalf("metadata: %+v", secrets)
+	if len(secrets) != 3 || secrets[0].Hint != "abc" || secrets[0].CreatedAt.IsZero() || secrets[0].UpdatedAt.IsZero() || secrets[0].RemovedAt != nil || secrets[1].Hint != "" || secrets[2].Hint != "" {
+		t.Fatalf("metadata (generated GEN must have no hint): %+v", secrets)
 	}
 	if len(h.auth.Reasons) != 0 {
 		t.Fatal("new keys prompted")

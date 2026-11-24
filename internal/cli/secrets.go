@@ -95,7 +95,9 @@ func (a *App) valueCmd(use, short string, aliases []string, fn storeFn) *cobra.C
 			if err != nil {
 				return err
 			}
-			verb, err := fn(v, env, name, value, vault.Options{NoHint: f.noHint})
+			// Generated values never get a plaintext hint: the owner never typed
+			// them, so the hint would only leak entropy.
+			verb, err := fn(v, env, name, value, vault.Options{NoHint: f.noHint || generated})
 			if err != nil {
 				return err
 			}

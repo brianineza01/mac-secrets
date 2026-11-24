@@ -236,7 +236,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 				return nil, err
 			}
 		}
-		opt := vault.Options{NoHint: req.NoHint}
+		opt := vault.Options{NoHint: req.NoHint || req.Generate} // generated values never get a hint
 		created := r.Method == "POST"
 		switch {
 		case r.URL.Path == "/api/secrets/set":

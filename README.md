@@ -436,7 +436,8 @@ upgrade, and `internal/keychain` is the only package that would change.
   hash changes, and macOS asks once whether the new binary may read the key.
 - **Hints leak data.** The first 3 characters of each value are stored in
   plaintext so `ls` can show them. Values shorter than 8 characters get no
-  hint, and `--no-hint` disables it per secret. Many secrets share well-known
+  hint, generated values (`-g`, or Generate in the web UI) never get one, and
+  `--no-hint` disables it per secret. Many secrets share well-known
   prefixes (`sk-`, `ghp_`, `AKIA`), so a hint usually reveals the kind of
   credential and very little entropy. For short or human-chosen secrets, use
   `--no-hint`.
