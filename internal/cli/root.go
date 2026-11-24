@@ -1,0 +1,126 @@
+package cli
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/brianineza/mac-secrets/internal/store"
+)
+
+// NewRootCmd builds the command tree bound to app.
+func NewRootCmd(app *App) *cobra.Command {
+	root := &cobra.Command{
+		Use:   "mac-secrets",
+		Short: "Secrets manager for macOS, unlocked with Touch ID",
+		Long: `mac-secrets stores secrets per project and environment in an encrypted
+SQLite database. The encryption key lives in your login Keychain, and every
+command that reveals a value asks for Touch ID or your password first.
+
+Listing names, hints and history never prompts.`,
+		Example: `  mac-secrets add API_KEY                 # prompts for the value
+  pbpaste | mac-secrets add TOKEN         # value from stdin
+  mac-secrets add DB_PASS -g -l 40        # generate a random value
+  mac-secrets show API_KEY
+  mac-secrets cp API_KEY
+  mac-secrets ls
+  mac-secrets project add myapp -E dev -E staging -E prod
+  mac-secrets use myapp dev
+  mac-secrets -e prod run -- ./server     # inject secrets as env vars`,
+		Version:           Version,
+		SilenceUsage:      true,
+		SilenceErrors:     true,
+		CompletionOptions: cobra.CompletionOptions{HiddenDefaultCmd: false},
+	}
+	root.SetIn(app.Stdin)
+	root.SetOut(app.Stdout)
+	root.SetErr(app.Stderr)
+
+	pf := root.PersistentFlags()
+	pf.StringVarP(&app.project, "project", "p", "", "project to use (or project/env; env: "+EnvProject+")")
+	pf.StringVarP(&app.env, "env", "e", "", "environment to use (env: "+EnvEnv+")")
+	pf.StringVar(&app.dbPath, "db", "", "database path (env: "+EnvDB+")")
+	root.RegisterFlagCompletionFunc("project", app.completeProjects)
+	root.RegisterFlagCompletionFunc("env", app.completeEnvs)
+
+	root.AddGroup(
+		&cobra.Group{ID: "secrets", Title: "Secrets:"},
+		&cobra.Group{ID: "context", Title: "Projects and environments:"},
+	)
+	for _, c := range []*cobra.Command{
+		app.addCmd(), app.updateCmd(), app.setCmd(), app.showCmd(), app.cpCmd(),
+		app.rmCmd(), app.lsCmd(), app.historyCmd(), app.exportCmd(), app.runCmd(),
+		app.generateCmd(),
+	} {
+		c.GroupID = "secrets"
+		root.AddCommand(c)
+	}
+	for _, c := range []*cobra.Command{app.projectCmd(), app.envCmd(), app.useCmd(), app.statusCmd(), app.initCmd()} {
+		c.GroupID = "context"
+		root.AddCommand(c)
+	}
+	return root
+}
+
+// FormatError turns internal errors into CLI messages.
+func FormatError(err error) string {
+	msg := capitalize(err.Error())
+	if errors.Is(err, store.ErrExists) || errors.Is(err, store.ErrNotFound) {
+		msg += "."
+	}
+	return msg
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// ---- completion ----
+
+func (a *App) completeSecrets(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	_, env, err := a.target()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	secs, _ := a.vault.Store.ListSecrets(env, false)
+	var out []string
+	for _, s := range secs {
+		out = append(out, s.Name)
+	}
+	return out, cobra.ShellCompDirectiveNoFileComp
+}
+
+func (a *App) completeProjects(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	v, err := a.Vault()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	ps, _ := v.Store.ListProjects()
+	var out []string
+	for _, p := range ps {
+		out = append(out, p.Name)
+	}
+	return out, cobra.ShellCompDirectiveNoFileComp
+}
+
+func (a *App) completeEnvs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	v, err := a.Vault()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	p, _ := a.selection()
+	if p == "" {
+		cur, _ := v.Current()
+		p = cur.Project
+	}
+	envs, _ := v.Store.ListEnvs(p)
+	var out []string
+	for _, e := range envs {
+		out = append(out, e.Name)
+	}
+	return out, cobra.ShellCompDirectiveNoFileComp
+}
