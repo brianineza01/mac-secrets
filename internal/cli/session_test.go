@@ -155,19 +155,24 @@ func TestShellHooks(t *testing.T) {
 			h := newHarness(t)
 			hook := h.ok("", "hook", shell)
 			dir := t.TempDir()
+			const unsetInjected = `for _mac_secrets_name in ${MAC_SECRETS_INJECTED-}; do
+  case $_mac_secrets_name in ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;; esac
+  unset "$_mac_secrets_name"
+done
+`
 			stub := `#!/bin/sh
 printf '%s\0' "$@" >> "$STUB_LOG"
 if [ "$1" = __inject-script ]; then
   case "$2" in
     one) cat <<'SCRIPT'
-` + cleanupScript + `export FIRST='first value'
+` + unsetInjected + `export FIRST='first value'
 export EXTRA='extra'
 export MAC_SECRETS_INJECTED='FIRST EXTRA'
 export MAC_SECRETS_SESSION='one/env'
 SCRIPT
       ;;
     two) cat <<'SCRIPT'
-` + cleanupScript + `export SECOND='second value'
+` + unsetInjected + `export SECOND='second value'
 export EXTRA2='extra2'
 export MAC_SECRETS_INJECTED='SECOND EXTRA2'
 export MAC_SECRETS_SESSION='two/env'
@@ -217,6 +222,218 @@ mac-secrets status 'a b' '' 'c*d'
 			got := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
 			if !slices.Equal(got, want) {
 				t.Fatalf("args = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestDeniedShellNames(t *testing.T) {
+	names := []string{
+		"PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "PWD", "OLDPWD",
+		"IFS", "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT_COMMAND", "RPROMPT",
+		"ENV", "BASH_ENV", "ZDOTDIR", "CDPATH", "FPATH", "TERM",
+		"LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "MAC_SECRETS_FOO", "_MAC_SECRETS_PREV_X",
+	}
+	h := newHarness(t)
+	for _, name := range names {
+		h.ok("", "add", name, "secret-"+name)
+	}
+	h.ok("", "add", "API_KEY", "kept")
+	for _, command := range []string{"shell", "__inject-script"} {
+		stdout, stderr, err := h.run("", command)
+		if err != nil {
+			t.Fatalf("%s: %v %s", command, err, stderr)
+		}
+		for _, name := range names {
+			if !strings.Contains(stderr, fmt.Sprintf("skipping %q", name)) {
+				t.Errorf("%s did not warn for %s:\n%s", command, name, stderr)
+			}
+			if strings.Contains(stdout, shellQuote("secret-"+name)) || strings.Contains(strings.Join(h.execd, "\n"), name+"=secret-"+name) {
+				t.Errorf("%s passed %s", command, name)
+			}
+		}
+		if command == "shell" && !slices.Contains(h.execd, "API_KEY=kept") {
+			t.Fatalf("shell dropped API_KEY: %q", h.execd)
+		}
+		if command == "__inject-script" && !strings.Contains(stdout, "export API_KEY=") {
+			t.Fatalf("script:\n%s", stdout)
+		}
+	}
+	h.execd = nil
+	_, stderr, err := h.run("", "run", "-k", "PATH", "--", "cmd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr, "skipping") || !slices.Contains(h.execd, "PATH=secret-PATH") {
+		t.Fatalf("run PATH: %q %s", h.execd, stderr)
+	}
+}
+
+func TestHookFlagPosition(t *testing.T) {
+	for _, shell := range []string{"zsh", "bash"} {
+		t.Run(shell, func(t *testing.T) {
+			bin := "/bin/" + shell
+			if _, err := os.Stat(bin); err != nil {
+				t.Skip(err)
+			}
+			h := newHarness(t)
+			hook := h.ok("", "hook", shell)
+			dir := t.TempDir()
+			stub := `#!/bin/sh
+printf '%s\0' "$@" >> "$STUB_LOG"
+if [ "$1" = __inject-script ]; then
+  printf ':\n'
+  exit 0
+fi
+exit 37
+`
+			if err := os.WriteFile(filepath.Join(dir, "mac-secrets"), []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := hook + `
+mac-secrets -p myapp -e dev inject -k A || exit 1
+mac-secrets --db x eject || exit 2
+`
+			args := []string{"-f", "-c", script}
+			if shell == "bash" {
+				args = []string{"--norc", "--noprofile", "-c", script}
+			}
+			log := filepath.Join(dir, "args")
+			cmd := exec.Command(bin, args...)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":/usr/bin:/bin", "STUB_LOG="+log)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("shell: %v: %s", err, out)
+			}
+			if !strings.Contains(string(out), "Nothing injected") {
+				t.Fatalf("eject: %s", out)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+			want := []string{"__inject-script", "-p", "myapp", "-e", "dev", "-k", "A"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("args = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
+func TestInjectRestoresShellState(t *testing.T) {
+	tricky := "a b 'c' $(touch PWNED) `date` \"q\"\nline2\n"
+	for _, shell := range []string{"zsh", "bash"} {
+		t.Run(shell, func(t *testing.T) {
+			bin := "/bin/" + shell
+			if _, err := os.Stat(bin); err != nil {
+				t.Skip(err)
+			}
+			h := newHarness(t)
+			h.ok("", "add", "EDITOR", "secret-editor")
+			h.ok("", "add", "API_KEY", "secret-key")
+			h.ok("", "add", "PATH", "/evil/bin")
+			h.ok("", "add", "WEIRD", "secret-weird")
+			both, _, err := h.run("", "__inject-script", "-k", "EDITOR", "-k", "API_KEY")
+			if err != nil {
+				t.Fatal(err)
+			}
+			onlyKey, _, err := h.run("", "__inject-script", "-k", "API_KEY")
+			if err != nil {
+				t.Fatal(err)
+			}
+			editor, _, err := h.run("", "__inject-script", "-k", "EDITOR")
+			if err != nil {
+				t.Fatal(err)
+			}
+			weird, _, err := h.run("", "__inject-script", "-k", "WEIRD")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pathScript, stderr, err := h.run("", "__inject-script", "-k", "PATH", "-k", "API_KEY")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(stderr, `skipping "PATH"`) || strings.Contains(pathScript, "export PATH=") {
+				t.Fatalf("PATH deny: %s\n%s", stderr, pathScript)
+			}
+			hook := h.ok("", "hook", shell)
+			dir := t.TempDir()
+			for name, body := range map[string]string{
+				"both": both, "onlykey": onlyKey, "editor": editor, "weird": weird, "pathset": pathScript,
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dir, "tricky"), []byte(tricky), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stub := `#!/bin/sh
+if [ "$1" = __inject-script ]; then
+  cat "$SCRIPT_DIR/$2"
+  exit 0
+fi
+exit 37
+`
+			if err := os.WriteFile(filepath.Join(dir, "mac-secrets"), []byte(stub), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := hook + `
+export EDITOR=vim
+unset API_KEY || true
+mac-secrets inject both || exit 1
+[ "$EDITOR" = secret-editor ] && [ "$API_KEY" = secret-key ] || exit 2
+mac-secrets eject || exit 3
+[ "$EDITOR" = vim ] && [ -z "${API_KEY+x}" ] || exit 4
+[ -z "${MAC_SECRETS_INJECTED+x}" ] && [ -z "${MAC_SECRETS_SESSION+x}" ] || exit 5
+[ -z "${_MAC_SECRETS_HAD_EDITOR+x}" ] && [ -z "${_MAC_SECRETS_PREV_EDITOR+x}" ] || exit 6
+
+export EDITOR=vim
+unset API_KEY || true
+mac-secrets inject both || exit 7
+mac-secrets inject onlykey || exit 8
+[ "$EDITOR" = vim ] && [ "$API_KEY" = secret-key ] || exit 9
+mac-secrets eject || exit 10
+[ "$EDITOR" = vim ] && [ -z "${API_KEY+x}" ] || exit 11
+
+export EDITOR=vim
+mac-secrets inject editor || exit 12
+mac-secrets inject editor || exit 13
+mac-secrets eject || exit 14
+[ "$EDITOR" = vim ] || exit 15
+
+tricky=$(printf x; cat "$TRICKY"; printf x)
+tricky=${tricky#x}
+tricky=${tricky%x}
+export WEIRD="$tricky"
+mac-secrets inject weird || exit 16
+[ "$WEIRD" = secret-weird ] || exit 17
+mac-secrets eject || exit 18
+printf '%s' "$WEIRD" > "$DIR/got"
+printf '%s' "$tricky" > "$DIR/want"
+cmp -s "$DIR/got" "$DIR/want" || exit 19
+[ ! -e "$DIR/PWNED" ] || exit 20
+
+saved=$PATH
+mac-secrets inject pathset || exit 21
+[ "$PATH" = "$saved" ] || exit 22
+`
+			args := []string{"-f", "-c", script}
+			if shell == "bash" {
+				args = []string{"--norc", "--noprofile", "-c", script}
+			}
+			cmd := exec.Command(bin, args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"PATH="+dir+":/usr/bin:/bin",
+				"SCRIPT_DIR="+dir,
+				"TRICKY="+filepath.Join(dir, "tricky"),
+				"DIR="+dir,
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("shell: %v\n%s", err, out)
 			}
 		})
 	}

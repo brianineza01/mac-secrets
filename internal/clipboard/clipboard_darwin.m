@@ -7,7 +7,8 @@ int clipboard_write(const void *bytes, long length, int64_t *count) {
             NSString *value = [[NSString alloc] initWithBytes:(bytes ?: "") length:(NSUInteger)length encoding:NSUTF8StringEncoding];
             if (!value) return 0;
             NSPasteboard *board = [NSPasteboard generalPasteboard];
-            [board clearContents];
+            NSArray *types = @[NSPasteboardTypeString, @"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType"];
+            if ([board declareTypes:types owner:nil] == 0) return 0;
             BOOL ok = [board setString:value forType:NSPasteboardTypeString];
             ok = [board setData:[NSData data] forType:@"org.nspasteboard.ConcealedType"] && ok;
             ok = [board setData:[NSData data] forType:@"org.nspasteboard.TransientType"] && ok;

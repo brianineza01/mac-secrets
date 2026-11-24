@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,20 +21,34 @@ import (
 
 // harness runs commands against one database, like separate CLI invocations.
 type harness struct {
-	t           *testing.T
-	db          string
-	keys        *keychain.Memory
-	auth        *auth.Fake
-	clipboard   []byte
-	clearCount  int64
-	clearAfter  time.Duration
-	clears      int
-	helperCount int64
-	helperDelay time.Duration
-	tty         bool
-	env         map[string]string
-	execd       []string // argv + env passed to Exec
-	password    string   // returned by the hidden prompt
+	t              *testing.T
+	db             string
+	keys           *keychain.Memory
+	auth           *auth.Fake
+	clipboard      []byte
+	clearCount     int64
+	clearAfter     time.Duration
+	clears         int
+	helperCount    int64
+	helperDelay    time.Duration
+	tty            bool
+	env            map[string]string
+	execd          []string // argv + env passed to Exec
+	password       string   // returned by the hidden prompt
+	passwordReads  int
+	stdinReads     int
+	launchClearErr error
+	clearCalls     int
+}
+
+type countReader struct {
+	r io.Reader
+	n *int
+}
+
+func (c countReader) Read(p []byte) (int, error) {
+	*c.n++
+	return c.r.Read(p)
 }
 
 func newHarness(t *testing.T) *harness {
@@ -51,14 +66,17 @@ func newHarness(t *testing.T) *harness {
 }
 
 func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err error) {
+	h.stdinReads = 0
+	h.passwordReads = 0
 	var out, errb bytes.Buffer
 	app := &App{
-		Stdin:     strings.NewReader(stdin),
+		Stdin:     countReader{strings.NewReader(stdin), &h.stdinReads},
 		Stdout:    &out,
 		Stderr:    &errb,
 		StdinTTY:  h.tty,
 		StdoutTTY: h.tty,
 		ReadPassword: func(prompt string) ([]byte, error) {
+			h.passwordReads++
 			return []byte(h.password), nil
 		},
 		Getenv:    func(k string) string { return h.env[k] },
@@ -68,11 +86,15 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err 
 			h.clearCount = count
 			h.clearAfter = after
 			h.clears++
-			return nil
+			return h.launchClearErr
 		},
-		ClearClipboard: func(count int64) (bool, error) { h.helperCount = count; return true, nil },
-		Sleep:          func(d time.Duration) { h.helperDelay = d },
-		LookPath:       func(s string) (string, error) { return "/bin/" + s, nil },
+		ClearClipboard: func(count int64) (bool, error) {
+			h.helperCount = count
+			h.clearCalls++
+			return true, nil
+		},
+		Sleep:    func(d time.Duration) { h.helperDelay = d },
+		LookPath: func(s string) (string, error) { return "/bin/" + s, nil },
 		Exec: func(path string, argv, env []string) error {
 			h.execd = append(append([]string{path}, argv...), env...)
 			return nil
@@ -130,7 +152,13 @@ func TestKsParity(t *testing.T) {
 	if string(h.clipboard) != "initial secret" {
 		t.Fatal("missing-key cp changed clipboard")
 	}
-	h.fail("Specify a key of letters, digits, dots, dashes and underscores", "show", "bad key")
+	_, _, err := h.run("", "show", "bad key")
+	if err == nil {
+		t.Fatal("bad key succeeded")
+	}
+	if msg := FormatError(err); msg != "Specify a key of letters, digits, dots, dashes and underscores." {
+		t.Fatalf("key rule = %q", msg)
+	}
 
 	// multiline value from stdin round-trips byte for byte
 	h.ok("updated\nvalue\n", "update", "example")
@@ -823,4 +851,99 @@ func TestPrefixAndLowercase(t *testing.T) {
 	h.ok("", "add", "A", "1")
 	h.ok("", "add", "a", "2")
 	h.fail("both map", "export", "--lowercase")
+}
+
+func TestValueCheckedBeforeRead(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "K", "original")
+
+	h.tty = true
+	h.password = "should-not-be-used"
+	h.fail("already exists", "add", "K")
+	if h.passwordReads != 0 {
+		t.Fatalf("add existing prompted (%d)", h.passwordReads)
+	}
+	h.fail("not found", "update", "missing")
+	if h.passwordReads != 0 {
+		t.Fatalf("update missing prompted (%d)", h.passwordReads)
+	}
+	_, _, err := h.run("", "add", "bad key")
+	if err == nil || FormatError(err) != "Specify a key of letters, digits, dots, dashes and underscores." {
+		t.Fatalf("key rule: %v", err)
+	}
+	if h.passwordReads != 0 {
+		t.Fatal("invalid key prompted")
+	}
+
+	h.tty = false
+	h.fail("already exists", "add", "K")
+	if h.stdinReads != 0 {
+		t.Fatalf("add existing read stdin (%d)", h.stdinReads)
+	}
+	h.fail("not found", "update", "missing")
+	if h.stdinReads != 0 {
+		t.Fatalf("update missing read stdin (%d)", h.stdinReads)
+	}
+	h.ok("from-stdin", "add", "FRESH")
+	if h.stdinReads == 0 {
+		t.Fatal("stdin add did not read")
+	}
+	if got := h.ok("", "show", "FRESH"); got != "from-stdin" {
+		t.Fatalf("FRESH = %q", got)
+	}
+	h.ok("next", "set", "K")
+	if h.stdinReads == 0 {
+		t.Fatal("set did not read")
+	}
+	if got := h.ok("", "show", "K"); got != "next" {
+		t.Fatalf("K = %q", got)
+	}
+}
+
+func TestExportTFRejectsTfvars(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "K", "v")
+	h.auth.Reasons = nil
+	for _, format := range []string{"tfvars", "tfvars-json"} {
+		h.fail("--tf is for environment variables; use -f tfvars for Terraform variable files", "export", "--tf", "-f", format)
+	}
+	if len(h.auth.Reasons) != 0 {
+		t.Fatalf("doomed export prompted: %v", h.auth.Reasons)
+	}
+	out := h.ok("", "export", "--tf")
+	if !strings.Contains(out, "TF_VAR_k=") && !strings.Contains(out, "TF_VAR_k:") && !strings.Contains(out, "TF_VAR_k") {
+		t.Fatalf("dotenv --tf: %s", out)
+	}
+}
+
+func TestRunPassesAnyNameWithoutPrefix(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "my-key", "dash")
+	h.ok("", "add", "a.b", "dot")
+	_, stderr, err := h.run("", "run", "--", "cmd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr, "skipping") {
+		t.Fatalf("run warned: %s", stderr)
+	}
+	if !slices.Contains(h.execd, "my-key=dash") || !slices.Contains(h.execd, "a.b=dot") {
+		t.Fatalf("exec %q", h.execd)
+	}
+}
+
+func TestClipboardClearLaunchFailure(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "K", "secret-value")
+	h.launchClearErr = errors.New("fork failed")
+	_, _, err := h.run("", "cp", "K")
+	if err == nil || !strings.Contains(err.Error(), "schedule clipboard clearing") || !strings.Contains(err.Error(), "fork failed") {
+		t.Fatalf("err = %v", err)
+	}
+	if h.clearCalls != 1 || h.helperCount != 42 {
+		t.Fatalf("clear calls=%d count=%d", h.clearCalls, h.helperCount)
+	}
+	if string(h.clipboard) != "secret-value" {
+		t.Fatalf("copy did not happen: %q", h.clipboard)
+	}
 }

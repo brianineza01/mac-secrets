@@ -11,7 +11,8 @@ secrets manager, with:
 - **3-character hints** (`sk-…`) so `ls` tells secrets apart without unlocking anything.
 - **Timestamps and an audit log**: every secret has `created_at`, `updated_at` and
   `deleted_at`, and every add, update, remove and reveal is written to an
-  append-only history.
+  append-only history. A reveal is fail-closed: if the audit write fails,
+  no plaintext is returned.
 
 ## Install
 
@@ -117,9 +118,18 @@ mac-secrets eject
 ```
 
 Both session commands accept `-k KEY`, `--prefix` and `--lowercase`; use
-`-p` and `-e` to select a project and environment. Re-injecting removes the
-previously injected names. A nested `shell` also inherits the outer session's
-variables. Fish is not yet supported for in-place injection.
+`-p` and `-e` to select a project and environment. Those flags may come
+before `inject` or `eject` (`mac-secrets -p myapp -e dev inject`). `inject`
+saves each name's previous value and `eject` restores it, or unsets the name
+if it was unset. Re-injecting restores names that dropped out of the set and
+keeps the original saved value for names that stay. Names on a deny-list are
+skipped with a warning and left untouched: `PATH`, `HOME`, `SHELL`, `USER`,
+`LOGNAME`, `TMPDIR`, `PWD`, `OLDPWD`, `IFS`, `PS1`, `PS2`, `PS3`, `PS4`,
+`PROMPT`, `PROMPT_COMMAND`, `RPROMPT`, `ENV`, `BASH_ENV`, `ZDOTDIR`,
+`CDPATH`, `FPATH`, `TERM`, and any name starting with `LD_`, `DYLD_`,
+`MAC_SECRETS_` or `_MAC_SECRETS_`. `eject` does not affect a `shell`
+session; exit that shell to unload it. A nested `shell` also inherits the
+outer session's variables. Fish is not yet supported for in-place injection.
 
 `MAC_SECRETS_SESSION` contains the active `project/env` and can be shown in
 your prompt, for example with zsh `RPROMPT='${MAC_SECRETS_SESSION}'` or a
@@ -149,12 +159,15 @@ mac-secrets run --prefix TF_VAR_ --lowercase -- terraform apply
 `--tf` also adds a `TF_VAR_` copy using the lowercase original secret name.
 `--prefix` is prepended to each output name. `--lowercase` lowercases the
 secret's own name first, so `DB_PASSWORD` becomes `TF_VAR_db_password`. A
-result that is not valid for the format is skipped with a warning: shell and
-`run` names must match `^[A-Za-z_][A-Za-z0-9_]*$`, Terraform names
-`^[A-Za-z_][A-Za-z0-9_-]*$`, and dotenv names the same rule as secret keys.
-`tfvars-json` is JSON restricted to Terraform names. Two secrets that map to
-the same name are an error. `run` replaces any inherited variable of the
-mapped name.
+result that is not valid for the format is skipped with a warning. Shell
+names must match `^[A-Za-z_][A-Za-z0-9_]*$`. `run` passes any name when
+`--prefix` and `--lowercase` are not set; with either flag, `run` uses that
+same shell-name rule. Terraform names match `^[A-Za-z_][A-Za-z0-9_-]*$`, and
+dotenv names the same rule as secret keys. `tfvars-json` is JSON restricted
+to Terraform names. Two secrets that map to the same name are an error.
+`run` replaces any inherited variable of the mapped name. `--tf` is for
+environment variables; `export --tf -f tfvars` and `-f tfvars-json` are
+errors.
 
 #### Dotenv
 
@@ -349,7 +362,10 @@ upgrade, and `internal/keychain` is the only package that would change.
   credential and very little entropy. For short or human-chosen secrets, use
   `--no-hint`.
 - **Metadata is plaintext.** Project, environment and key names, timestamps and
-  history are readable by anyone who can read the database file.
+  history are readable by anyone who can read the database file. Ciphertext
+  length reveals the value length. The `meta` table stores the key id, the
+  key check and the saved context in the clear. Soft-deleted rows keep their
+  names and timestamps. Files you export or import are plaintext.
 - **The audit log is append-only, not tamper-proof.** SQLite triggers reject
   `UPDATE` and `DELETE` on `events`, but anyone who can write the file can drop
   the triggers.
@@ -363,16 +379,33 @@ upgrade, and `internal/keychain` is the only package that would change.
 - `environments(id, project_id, name, created_at)`
 - `secrets(id, environment_id, name, ciphertext, hint, created_at, updated_at, deleted_at)`.
   A unique index covers active names only, so re-adding a removed key creates a
-  new row and the old row stays as a record.
+  new row and the old row stays as a record. Removing an environment or project
+  hard-deletes its secret rows, including soft-deleted ones. The audit events
+  remain.
 - `events(id, at, action, project, environment, secret, detail)`. Names are
   denormalised so history survives removal of a project or environment.
   Actions: `project.create/remove`, `env.create/remove`,
   `secret.add/update/remove/rename/reveal`. The detail column records whether a
-  reveal was a `show`, `copy`, `export`, `run`, `shell` or `inject`.
+  reveal was a `show`, `copy`, `export`, `run`, `shell` or `inject`. The reveal
+  audit is fail-closed: the value is returned only after those rows are written.
 - `meta(key, value)` holds the master key id, the key check value and the
   saved context.
 
 Migrations are numbered and tracked with `PRAGMA user_version`.
+
+## Verification status
+
+Automated tests (`go test ./...`) cover command behaviour, encryption, the
+SQLite store, dotenv and tfvars import/export, and the zsh and bash hooks.
+They include concurrent first opens of a new database, fail-closed reveal
+auditing, inject/eject restore of pre-existing variables, and clipboard
+clearing when the clear helper cannot be started. The tests stand in for
+Touch ID and the Keychain and use a temporary database.
+
+Not yet verified by hand: Touch ID sheets, the Keychain access prompt after
+a rebuild, NSPasteboard concealed markers and clearing, and interactive
+`shell` / `inject` sessions. The manual checklist is section 6 of
+`docs/ANALYSIS.md`.
 
 ## Development
 

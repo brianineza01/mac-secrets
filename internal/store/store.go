@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 var (
@@ -129,15 +129,39 @@ func Open(path string) (*Store, error) {
 		}
 	}
 
+	// Switching to WAL takes a lock. busy_timeout has to be in effect before
+	// that, or a second process creating this file fails immediately with
+	// SQLITE_BUSY. The driver applies _busy_timeout before any _pragma, and
+	// also sorts a busy_timeout pragma ahead of the rest; journal_mode stays
+	// after it here so the order is obvious.
+	var last error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond) // 100+200+300+400ms
+		}
+		s, err := openDB(path)
+		if err == nil {
+			return s, nil
+		}
+		last = err
+		if !isSQLiteBusy(err) {
+			return nil, err
+		}
+	}
+	return nil, last
+}
+
+func openDB(path string) (*Store, error) {
 	q := url.Values{}
-	q.Add("_pragma", "foreign_keys(1)")
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "journal_mode(WAL)")
-	// Overwrite freed pages so wiped ciphertext doesn't linger in the file.
-	q.Add("_pragma", "secure_delete(1)")
+	q.Set("_busy_timeout", "5000")
 	// Every transaction here writes; take the write lock at BEGIN so
 	// check-then-write sequences are serialized across processes.
 	q.Set("_txlock", "immediate")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	// Overwrite freed pages so wiped ciphertext doesn't linger in the file.
+	q.Add("_pragma", "secure_delete(1)")
 	// Escape the path so '?', '#' and '%' in file names can't be read as
 	// URI syntax (which would open a different file and drop the pragmas).
 	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String()
@@ -156,6 +180,16 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// isSQLiteBusy reports driver SQLITE_BUSY (extended codes included), the
+// error Open retries while two processes create one database.
+func isSQLiteBusy(err error) bool {
+	var se *sqlite.Error
+	if errors.As(err, &se) && se.Code()&0xff == 5 {
+		return true
+	}
+	return strings.Contains(err.Error(), "database is locked")
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -184,8 +218,22 @@ func (s *Store) bootstrap() error {
 		return err
 	}
 	return s.tx(func(tx *sql.Tx) error {
-		for k, v := range map[string]string{metaBootstrapped: "1", MetaCurrentProject: DefaultName, MetaCurrentEnv: DefaultName} {
-			if err := setMeta(tx, k, v); err != nil {
+		var v string
+		err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, metaBootstrapped).Scan(&v)
+		if err == nil {
+			return nil // a concurrent Open already finished bootstrap
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		// Insert-if-absent: repeating bootstrap, or overlapping with the
+		// winner, must not overwrite context the other process just saved.
+		for _, kv := range [][2]string{
+			{metaBootstrapped, "1"},
+			{MetaCurrentProject, DefaultName},
+			{MetaCurrentEnv, DefaultName},
+		} {
+			if _, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING`, kv[0], kv[1]); err != nil {
 				return err
 			}
 		}
@@ -257,6 +305,19 @@ func (s *Store) logEvent(x execer, action, project, env, secret, detail string) 
 // LogEvent appends an event outside of any other change (e.g. a reveal).
 func (s *Store) LogEvent(action string, env Env, secret, detail string) error {
 	return s.logEvent(s.db, action, env.Project, env.Name, secret, detail)
+}
+
+// LogEvents appends one event per name in a single transaction. If any insert
+// fails, none of them are kept.
+func (s *Store) LogEvents(action string, env Env, names []string, detail string) error {
+	return s.tx(func(tx *sql.Tx) error {
+		for _, name := range names {
+			if err := s.logEvent(tx, action, env.Project, env.Name, name, detail); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // EventFilter narrows ListEvents; empty fields match everything.

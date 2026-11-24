@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 
@@ -430,18 +429,18 @@ func (v *Vault) Reveal(env store.Env, names []string, purpose string) (map[strin
 		return nil, err
 	}
 	out := make(map[string][]byte, len(secrets))
-	for _, s := range secrets {
+	revealed := make([]string, len(secrets))
+	for i, s := range secrets {
 		pt, err := crypto.Open(key, s.Ciphertext, aad(env, s.Name))
 		if err != nil {
 			return nil, fmt.Errorf("secret %q in %s: %w", s.Name, env.Path(), err)
 		}
 		out[s.Name] = pt
+		revealed[i] = s.Name
 	}
-	detail := purpose
-	for _, s := range secrets {
-		if err := v.Store.LogEvent(store.ActionSecretReveal, env, s.Name, detail); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not record audit event: %v\n", err)
-		}
+	// Fail closed: plaintext is returned only after every reveal is recorded.
+	if err := v.Store.LogEvents(store.ActionSecretReveal, env, revealed, purpose); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

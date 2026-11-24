@@ -97,12 +97,33 @@ func (a *App) sessionSecrets(f sessionFlags, purpose string) ([]outputPair, stri
 	if err != nil {
 		return nil, "", err
 	}
+	kept := make([]outputPair, 0, len(pairs))
+	for _, p := range pairs {
+		if deniedShellName(p.name) {
+			a.note("skipping %q: refusing to override a protected shell variable", p.name)
+			continue
+		}
+		kept = append(kept, p)
+	}
+	pairs = kept
 	for _, p := range pairs {
 		if p.name == EnvSession || p.name == EnvInjected || (purpose == "inject" && (p.name == "_mac_secrets_name" || p.name == "_mac_secrets_script" || p.name == "_mac_secrets_count")) {
 			return nil, "", fmt.Errorf("secret maps to reserved session variable %q", p.name)
 		}
 	}
 	return pairs, env.Path(), nil
+}
+
+// deniedShellName is the shell and inject deny-list. run and export do not use it.
+func deniedShellName(name string) bool {
+	switch name {
+	case "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "PWD", "OLDPWD",
+		"IFS", "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT_COMMAND", "RPROMPT",
+		"ENV", "BASH_ENV", "ZDOTDIR", "CDPATH", "FPATH", "TERM":
+		return true
+	}
+	return strings.HasPrefix(name, "LD_") || strings.HasPrefix(name, "DYLD_") ||
+		strings.HasPrefix(name, "MAC_SECRETS_") || strings.HasPrefix(name, "_MAC_SECRETS_")
 }
 
 func secretCount(pairs []outputPair) int {
@@ -148,11 +169,57 @@ func (a *App) shellCmd() *cobra.Command {
 	return cmd
 }
 
-const cleanupScript = `for _mac_secrets_name in ${MAC_SECRETS_INJECTED-}; do
-  case $_mac_secrets_name in ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;; esac
-  unset "$_mac_secrets_name"
-done
+// shellRestoreFn puts a name back the way the first inject found it.
+// The saved value is copied with a quoted expansion, never re-parsed.
+const shellRestoreFn = `_mac_secrets_restore() {
+  local _mac_secrets_ref _mac_secrets_had _mac_secrets_val
+  _mac_secrets_ref="_MAC_SECRETS_HAD_$1"
+  if [ -n "${ZSH_VERSION-}" ]; then
+    eval '_mac_secrets_had="${(P)_mac_secrets_ref}"'
+  else
+    eval '_mac_secrets_had="${!_mac_secrets_ref}"'
+  fi
+  if [ "${_mac_secrets_had-}" = 1 ]; then
+    _mac_secrets_ref="_MAC_SECRETS_PREV_$1"
+    if [ -n "${ZSH_VERSION-}" ]; then
+      eval '_mac_secrets_val="${(P)_mac_secrets_ref}"'
+    else
+      eval '_mac_secrets_val="${!_mac_secrets_ref}"'
+    fi
+    export "$1=$_mac_secrets_val"
+  else
+    unset "$1"
+  fi
+  unset "_MAC_SECRETS_PREV_$1" "_MAC_SECRETS_HAD_$1"
+}
 `
+
+func writeInjectScript(b *bytes.Buffer, pairs []outputPair, target string) {
+	names := make([]string, len(pairs))
+	for i, p := range pairs {
+		names[i] = p.name
+	}
+	b.WriteString(shellRestoreFn)
+	// Names injected before but absent from this set go back to the user's value.
+	b.WriteString("for _mac_secrets_name in ${MAC_SECRETS_INJECTED-}; do\n")
+	b.WriteString("  case \"$_mac_secrets_name\" in ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;; esac\n")
+	if len(names) > 0 {
+		fmt.Fprintf(b, "  case \" %s \" in *\" $_mac_secrets_name \"*) continue ;; esac\n", strings.Join(names, " "))
+	}
+	b.WriteString("  _mac_secrets_restore \"$_mac_secrets_name\"\ndone\nunset -f _mac_secrets_restore\n")
+	for _, p := range pairs {
+		// The first inject saves the original. A later inject of the same name keeps it.
+		fmt.Fprintf(b, "case \" ${MAC_SECRETS_INJECTED-} \" in\n*\" %s \"*) ;;\n*)\n", p.name)
+		fmt.Fprintf(b, "  if [ -n \"${%s+x}\" ]; then\n", p.name)
+		fmt.Fprintf(b, "    _MAC_SECRETS_PREV_%s=\"${%s}\"\n", p.name, p.name)
+		fmt.Fprintf(b, "    _MAC_SECRETS_HAD_%s=1\n", p.name)
+		b.WriteString("  else\n")
+		fmt.Fprintf(b, "    _MAC_SECRETS_HAD_%s=0\n", p.name)
+		b.WriteString("  fi\n;;\nesac\n")
+		fmt.Fprintf(b, "export %s=%s\n", p.name, shellQuote(p.val))
+	}
+	fmt.Fprintf(b, "export %s=%s\nexport %s=%s\n", EnvInjected, shellQuote(strings.Join(names, " ")), EnvSession, shellQuote(target))
+}
 
 func (a *App) injectScriptCmd() *cobra.Command {
 	var f sessionFlags
@@ -163,13 +230,7 @@ func (a *App) injectScriptCmd() *cobra.Command {
 				return err
 			}
 			var b bytes.Buffer
-			b.WriteString(cleanupScript)
-			names := make([]string, 0, len(pairs))
-			for _, p := range pairs {
-				fmt.Fprintf(&b, "export %s=%s\n", p.name, shellQuote(p.val))
-				names = append(names, p.name)
-			}
-			fmt.Fprintf(&b, "export %s=%s\nexport %s=%s\n", EnvInjected, shellQuote(strings.Join(names, " ")), EnvSession, shellQuote(target))
+			writeInjectScript(&b, pairs, target)
 			n, err := a.Stdout.Write(b.Bytes())
 			if err != nil {
 				return err
@@ -184,30 +245,66 @@ func (a *App) injectScriptCmd() *cobra.Command {
 	return cmd
 }
 
+// hookBody is shell text. @SHELL_OPTION@ is ":" or zsh's shwordsplit option.
+// Global flags may precede inject/eject; everything else is forwarded unchanged.
 const hookBody = `mac-secrets() {
-  %s
-  case ${1-} in
+  @SHELL_OPTION@
+  local _mac_secrets_script _mac_secrets_name _mac_secrets_count
+  local _mac_secrets_arg _mac_secrets_skip=0 _mac_secrets_cmd= _mac_secrets_scanning=1
+  local -a _mac_secrets_kept
+  for _mac_secrets_arg in "$@"; do
+    if [ "$_mac_secrets_scanning" -eq 1 ]; then
+      if [ "$_mac_secrets_skip" -eq 1 ]; then
+        _mac_secrets_skip=0
+        _mac_secrets_kept+=("$_mac_secrets_arg")
+        continue
+      fi
+      case "$_mac_secrets_arg" in
+        inject|eject)
+          _mac_secrets_cmd=$_mac_secrets_arg
+          _mac_secrets_scanning=0
+          continue
+          ;;
+        -p|-e|--project|--env|--db)
+          _mac_secrets_skip=1
+          _mac_secrets_kept+=("$_mac_secrets_arg")
+          continue
+          ;;
+        --project=*|--env=*|--db=*)
+          _mac_secrets_kept+=("$_mac_secrets_arg")
+          continue
+          ;;
+        -p?*|-e?*)
+          _mac_secrets_kept+=("$_mac_secrets_arg")
+          continue
+          ;;
+      esac
+      _mac_secrets_scanning=0
+      _mac_secrets_cmd=
+    fi
+    _mac_secrets_kept+=("$_mac_secrets_arg")
+  done
+  case "$_mac_secrets_cmd" in
     inject)
-      shift
-      local _mac_secrets_script _mac_secrets_name
-      if _mac_secrets_script=$(command mac-secrets __inject-script "$@"); then
+      if _mac_secrets_script=$(command mac-secrets __inject-script "${_mac_secrets_kept[@]}"); then
         eval "$_mac_secrets_script"
       else
         return $?
       fi
       ;;
     eject)
-      local _mac_secrets_name _mac_secrets_count=0
+` + shellRestoreFn + `      _mac_secrets_count=0
       for _mac_secrets_name in ${MAC_SECRETS_INJECTED-}; do
-        case $_mac_secrets_name in ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;; esac
-        unset "$_mac_secrets_name"
+        case "$_mac_secrets_name" in ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;; esac
+        _mac_secrets_restore "$_mac_secrets_name"
         _mac_secrets_count=$((_mac_secrets_count + 1))
       done
+      unset -f _mac_secrets_restore
       unset MAC_SECRETS_INJECTED MAC_SECRETS_SESSION
       if [ "$_mac_secrets_count" -eq 0 ]; then
         printf 'Nothing injected\n' >&2
       else
-        printf 'Ejected %%s secrets\n' "$_mac_secrets_count" >&2
+        printf 'Ejected %s secrets\n' "$_mac_secrets_count" >&2
       fi
       ;;
     *) command mac-secrets "$@" ;;
@@ -222,7 +319,7 @@ func (a *App) hookCmd() *cobra.Command {
 			if args[0] == "zsh" {
 				option = "setopt localoptions shwordsplit"
 			}
-			_, err := fmt.Fprintf(a.Stdout, hookBody, option)
+			_, err := io.WriteString(a.Stdout, strings.ReplaceAll(hookBody, "@SHELL_OPTION@", option))
 			return err
 		}}
 }

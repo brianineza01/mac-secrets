@@ -2,10 +2,13 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -409,5 +412,86 @@ func TestInstallMasterKeyOnce(t *testing.T) {
 	}
 	if v, _, _ := s.GetMeta(MetaKeyCheck); v != "c1" {
 		t.Fatalf("key check overwritten: %q", v)
+	}
+}
+
+func TestConcurrentFirstOpen(t *testing.T) {
+	if os.Getenv("MAC_SECRETS_OPEN_RACE") == "1" {
+		s, err := Open(os.Getenv("MAC_SECRETS_OPEN_PATH"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		return
+	}
+	path := filepath.Join(t.TempDir(), "secrets.db")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	record := func(err error) {
+		if err != nil {
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+		}
+	}
+	start := make(chan struct{})
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s, err := Open(path)
+			if err != nil {
+				record(err)
+				return
+			}
+			s.Close()
+		}()
+	}
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			cmd := exec.Command(os.Args[0], "-test.run=^TestConcurrentFirstOpen$", "-test.count=1")
+			cmd.Env = append(os.Environ(), "MAC_SECRETS_OPEN_RACE=1", "MAC_SECRETS_OPEN_PATH="+path)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				record(fmt.Errorf("%w: %s", err, out))
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for _, err := range errs {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("schema version %d, err %v", version, err)
+	}
+	ps, err := s.ListProjects()
+	if err != nil || len(ps) != 1 || ps[0].Name != DefaultName {
+		t.Fatalf("projects %+v %v", ps, err)
+	}
+	envs, err := s.ListEnvs(DefaultName)
+	if err != nil || len(envs) != 1 || envs[0].Name != DefaultName {
+		t.Fatalf("envs %+v %v", envs, err)
+	}
+	if v, ok, err := s.GetMeta(metaBootstrapped); err != nil || !ok || v != "1" {
+		t.Fatalf("bootstrapped %q ok=%v %v", v, ok, err)
+	}
+	evs, err := s.ListEvents(EventFilter{Actions: []string{ActionProjectCreate}})
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("project.create events %+v %v", evs, err)
 	}
 }

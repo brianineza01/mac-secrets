@@ -1,8 +1,10 @@
 package vault
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -11,6 +13,8 @@ import (
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/keychain"
 	"github.com/brianineza/mac-secrets/internal/store"
+
+	_ "modernc.org/sqlite"
 )
 
 func newTest(t *testing.T) (*Vault, *auth.Fake, *keychain.Memory) {
@@ -461,5 +465,51 @@ func TestRenameRebindsAndRecordsHistory(t *testing.T) {
 	}
 	if _, err := v.Reveal(e, []string{"NEW"}, "show"); err == nil {
 		t.Fatal("old ciphertext decrypted under new name")
+	}
+}
+
+func TestRevealAuditFailClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	v := &Vault{Store: s, Keys: keychain.NewMemory(), Auth: &auth.Fake{}, Service: "test"}
+	env, err := v.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Add(env, "A", []byte("alpha"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Add(env, "B", []byte("beta"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: "_busy_timeout=5000"}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TRIGGER block_reveal BEFORE INSERT ON events
+		WHEN NEW.action = 'secret.reveal'
+		BEGIN SELECT RAISE(ABORT, 'reveal blocked'); END`)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := v.Reveal(env, []string{"A", "B"}, "show")
+	if err == nil || got != nil {
+		t.Fatalf("blocked reveal returned %q, %v", got, err)
+	}
+	if !strings.Contains(err.Error(), "reveal blocked") {
+		t.Fatalf("err = %v", err)
+	}
+	evs, lerr := v.Store.ListEvents(store.EventFilter{Actions: []string{store.ActionSecretReveal}})
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("reveal events kept: %+v", evs)
 	}
 }

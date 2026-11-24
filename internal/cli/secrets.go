@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -72,7 +73,23 @@ func (a *App) valueCmd(use, short string, aliases []string, fn storeFn) *cobra.C
 			}
 			name := args[0]
 			if !store.ValidName(name) {
-				return fmt.Errorf("specify a key of letters, digits, dots, dashes and underscores")
+				return invalidKeyError()
+			}
+			switch use {
+			case "add":
+				if _, err := v.Store.GetSecret(env, name); err == nil {
+					return fmt.Errorf("secret %q in %s: %w", name, env.Path(), store.ErrExists)
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+			case "update":
+				if _, err := v.Store.GetSecret(env, name); err != nil {
+					return err
+				}
+			case "set":
+				if _, err := v.Store.GetSecret(env, name); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
 			}
 			value, generated, err := a.readValue(name, args, &f)
 			if err != nil {
@@ -92,6 +109,10 @@ func (a *App) valueCmd(use, short string, aliases []string, fn storeFn) *cobra.C
 	}
 	f.register(cmd)
 	return cmd
+}
+
+func invalidKeyError() error {
+	return errors.New("specify a key of letters, digits, dots, dashes and underscores.")
 }
 
 func (a *App) addCmd() *cobra.Command {
@@ -132,7 +153,7 @@ func (a *App) reveal(name, purpose string) ([]byte, error) {
 		return nil, err
 	}
 	if !store.ValidName(name) {
-		return nil, fmt.Errorf("specify a key of letters, digits, dots, dashes and underscores")
+		return nil, invalidKeyError()
 	}
 	vals, err := v.Reveal(env, []string{name}, purpose)
 	if err != nil {
@@ -190,6 +211,9 @@ func (a *App) cpCmd() *cobra.Command {
 			}
 			if duration > 0 {
 				if err := a.LaunchClipboardClear(count, duration); err != nil {
+					if _, cerr := a.ClearClipboard(count); cerr != nil {
+						return fmt.Errorf("schedule clipboard clearing: %w; clear clipboard: %v", err, cerr)
+					}
 					return fmt.Errorf("schedule clipboard clearing: %w", err)
 				}
 				a.note("Copied %q to the clipboard; clearing in %s", args[0], duration)
@@ -217,7 +241,7 @@ func (a *App) rmCmd() *cobra.Command {
 			}
 			for _, name := range args {
 				if !store.ValidName(name) {
-					return fmt.Errorf("specify a key of letters, digits, dots, dashes and underscores")
+					return invalidKeyError()
 				}
 			}
 			if err := v.Remove(env, args...); err != nil {
@@ -442,6 +466,9 @@ func (a *App) exportCmd() *cobra.Command {
 			case "dotenv", "shell", "json", "tfvars", "tfvars-json":
 			default:
 				return fmt.Errorf("unknown format %q (dotenv, shell, json, tfvars, tfvars-json)", format)
+			}
+			if tf && (format == "tfvars" || format == "tfvars-json") {
+				return errors.New("--tf is for environment variables; use -f tfvars for Terraform variable files")
 			}
 			v, env, err := a.target()
 			if err != nil {
