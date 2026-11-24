@@ -108,15 +108,25 @@ type Store struct {
 // Open opens (creating if needed) the database at path, applies migrations
 // and creates the default project on first use.
 func Open(path string) (*Store, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	// Create the file up front so it is never world-readable.
+	// Create the file up front so it is never world-readable, and tighten an
+	// existing one: SQLite gives the -wal/-shm sidecars the database's mode.
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	f.Close()
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("restrict permissions of %s: %w", p, err)
+		}
+	}
 
 	q := url.Values{}
 	q.Add("_pragma", "foreign_keys(1)")
@@ -124,7 +134,13 @@ func Open(path string) (*Store, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	// Overwrite freed pages so wiped ciphertext doesn't linger in the file.
 	q.Add("_pragma", "secure_delete(1)")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	// Every transaction here writes; take the write lock at BEGIN so
+	// check-then-write sequences are serialized across processes.
+	q.Set("_txlock", "immediate")
+	// Escape the path so '?', '#' and '%' in file names can't be read as
+	// URI syntax (which would open a different file and drop the pragmas).
+	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +213,25 @@ func (s *Store) GetMeta(key string) (string, bool, error) {
 }
 
 func (s *Store) SetMeta(key, value string) error { return setMeta(s.db, key, value) }
+
+// InstallMasterKey records the master key id and check value unless another
+// process already did. It returns the id in effect afterwards and whether
+// ours was installed; on false the caller must discard its key.
+func (s *Store) InstallMasterKey(id, check string) (string, bool, error) {
+	installed := false
+	err := s.tx(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING`, MetaKeyID, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, MetaKeyID).Scan(&id)
+		}
+		installed = true
+		return setMeta(tx, MetaKeyCheck, check)
+	})
+	return id, installed, err
+}
 
 // SetMetas sets several meta keys atomically.
 func (s *Store) SetMetas(kv map[string]string) error {
@@ -545,14 +580,35 @@ func (s *Store) ListSecrets(env Env, includeDeleted bool) ([]Secret, error) {
 	return out, rows.Err()
 }
 
+// checkEnv verifies inside a write transaction that env still exists under
+// the same id, name and project. Row ids can be reused after a removal, so a
+// command that resolved env earlier must not write into a newer namesake.
+func checkEnv(tx *sql.Tx, env Env) error {
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM environments e JOIN projects p ON p.id = e.project_id
+		WHERE e.id = ? AND e.project_id = ? AND e.name = ? AND p.name = ?`,
+		env.ID, env.ProjectID, env.Name, env.Project).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("environment %q: %w", env.Path(), ErrNotFound)
+	}
+	return nil
+}
+
 // InsertSecret stores a new secret; ErrExists if an active one has the name.
 func (s *Store) InsertSecret(env Env, name string, ciphertext []byte, hint string) error {
 	if !ValidName(name) {
 		return fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", name)
 	}
 	return s.tx(func(tx *sql.Tx) error {
+		if err := checkEnv(tx, env); err != nil {
+			return err
+		}
 		var n int
-		tx.QueryRow(`SELECT COUNT(*) FROM secrets WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`, env.ID, name).Scan(&n)
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM secrets WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`, env.ID, name).Scan(&n); err != nil {
+			return err
+		}
 		if n > 0 {
 			return fmt.Errorf("secret %q in %s: %w", name, env.Path(), ErrExists)
 		}
@@ -568,6 +624,9 @@ func (s *Store) InsertSecret(env Env, name string, ciphertext []byte, hint strin
 // UpdateSecret replaces an active secret's value; ErrNotFound if missing.
 func (s *Store) UpdateSecret(env Env, name string, ciphertext []byte, hint string) error {
 	return s.tx(func(tx *sql.Tx) error {
+		if err := checkEnv(tx, env); err != nil {
+			return err
+		}
 		res, err := tx.Exec(`UPDATE secrets SET ciphertext = ?, hint = ?, updated_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`,
 			ciphertext, hint, s.now(), env.ID, name)
 		if err != nil {
@@ -584,6 +643,9 @@ func (s *Store) UpdateSecret(env Env, name string, ciphertext []byte, hint strin
 // the ciphertext and hint.
 func (s *Store) RemoveSecret(env Env, name string) error {
 	return s.tx(func(tx *sql.Tx) error {
+		if err := checkEnv(tx, env); err != nil {
+			return err
+		}
 		now := s.now()
 		res, err := tx.Exec(`UPDATE secrets SET ciphertext = NULL, hint = '', updated_at = ?, deleted_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`,
 			now, now, env.ID, name)

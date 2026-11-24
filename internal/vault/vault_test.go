@@ -2,6 +2,7 @@ package vault
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -177,5 +178,60 @@ func TestResolveAndUse(t *testing.T) {
 	v.ForgetIfCurrent("solo", "")
 	if _, err := v.Resolve("", ""); err == nil || !strings.Contains(err.Error(), "no project selected") {
 		t.Errorf("after removing current project: %v", err)
+	}
+}
+
+// gatedKeys blocks each Add until released, so two "processes" can both
+// decide to create a master key before either records it.
+type gatedKeys struct {
+	*keychain.Memory
+	added   chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedKeys) Add(service, account, label string, data []byte) error {
+	if err := g.Memory.Add(service, account, label, data); err != nil {
+		return err
+	}
+	g.added <- struct{}{}
+	<-g.release
+	return nil
+}
+
+func TestConcurrentFirstUseKeepsOneKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.db")
+	keys := &gatedKeys{Memory: keychain.NewMemory(), added: make(chan struct{}, 2), release: make(chan struct{})}
+	var vs []*Vault
+	for range 2 {
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		vs = append(vs, &Vault{Store: s, Keys: keys, Auth: &auth.Fake{}, Service: "test"})
+	}
+	env, _ := vs[0].Resolve("", "")
+	errs := make(chan error, 2)
+	for i, v := range vs {
+		go func() { errs <- v.Add(env, fmt.Sprintf("K%d", i), []byte("value"), Options{}) }()
+	}
+	<-keys.added
+	<-keys.added // both created a key before either was recorded
+	close(keys.release)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := vs[0].Reveal(env, nil, "export")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("both secrets must decrypt with the surviving key: %v %v", got, err)
+	}
+	id, _ := vs[0].KeyID()
+	if _, err := keys.Get("test", id); err != nil {
+		t.Fatalf("winning key missing: %v", err)
+	}
+	if n := keys.Len(); n != 1 {
+		t.Fatalf("keychain holds %d keys, want 1 (loser not cleaned up)", n)
 	}
 }

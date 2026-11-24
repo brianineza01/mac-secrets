@@ -50,6 +50,13 @@ func (m *Memory) Add(service, account, _ string, data []byte) error {
 	return nil
 }
 
+// Len reports how many items are stored.
+func (m *Memory) Len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.items)
+}
+
 func (m *Memory) Delete(service, account string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

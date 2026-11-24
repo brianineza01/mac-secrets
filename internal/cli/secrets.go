@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -149,11 +150,11 @@ func (a *App) showCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			a.Stdout.Write(val)
 			if a.StdoutTTY {
-				fmt.Fprintln(a.Stdout)
+				val = append(val, '\n')
 			}
-			return nil
+			_, err = a.Stdout.Write(val)
+			return err
 		},
 	}
 }
@@ -227,12 +228,16 @@ names, one per line, like ks. Use --long or --short to force either form.`,
 				return err
 			}
 			if short || (!long && !a.StdoutTTY) {
+				seen := map[string]bool{}
+				var b strings.Builder
 				for _, s := range secs {
-					if s.DeletedAt == nil {
-						a.printf("%s\n", s.Name)
+					if !seen[s.Name] {
+						seen[s.Name] = true
+						b.WriteString(s.Name + "\n")
 					}
 				}
-				return nil
+				_, err := io.WriteString(a.Stdout, b.String())
+				return err
 			}
 			if len(secs) == 0 {
 				a.note("No secrets in %s", env.Path())
@@ -365,29 +370,34 @@ func (a *App) exportCmd() *cobra.Command {
 				return err
 			}
 			names := vault.SortedNames(vals)
+			var out bytes.Buffer
 			switch format {
 			case "json":
 				obj := make(map[string]string, len(vals))
 				for k, val := range vals {
 					obj[k] = string(val)
 				}
-				enc := json.NewEncoder(a.Stdout)
+				enc := json.NewEncoder(&out)
 				enc.SetIndent("", "  ")
-				return enc.Encode(obj)
+				if err := enc.Encode(obj); err != nil {
+					return err
+				}
 			case "shell":
 				for _, n := range names {
 					if !shellIdent.MatchString(n) {
 						a.note("skipping %q: not a valid shell variable name", n)
 						continue
 					}
-					a.printf("export %s=%s\n", n, shellQuote(string(vals[n])))
+					fmt.Fprintf(&out, "export %s=%s\n", n, shellQuote(string(vals[n])))
 				}
 			default:
 				for _, n := range names {
-					a.printf("%s=%s\n", n, dotenvQuote(string(vals[n])))
+					fmt.Fprintf(&out, "%s=%s\n", n, dotenvQuote(string(vals[n])))
 				}
 			}
-			return nil
+			// One write, so a failed export (e.g. disk full) is an error.
+			_, err = a.Stdout.Write(out.Bytes())
+			return err
 		},
 	}
 	cmd.Flags().StringVarP(&format, "format", "f", "dotenv", "output format: dotenv, shell, json")
@@ -398,8 +408,17 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// dotenvQuote prefers single quotes: literal in common dotenv parsers
+// (Node, python-dotenv, godotenv, Docker Compose) and inert if the file is
+// sourced by a shell. Values containing a single quote or a line break fall
+// back to double quotes with \\, \", \n, \r escaped, and $ and ` escaped so a
+// sourcing shell never expands or executes anything. Exact round trips of
+// such values are parser-dependent: use --format json or shell for those.
 func dotenvQuote(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, `$`, `\$`)
+	if !strings.ContainsAny(s, "'\n\r") {
+		return "'" + s + "'"
+	}
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, `$`, `\$`, "`", "\\`")
 	return `"` + r.Replace(s) + `"`
 }
 
@@ -424,7 +443,15 @@ func (a *App) runCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			environ := a.Environ()
+			// Drop inherited variables the secrets replace: with duplicate
+			// entries, getenv in the child usually returns the first (stale) one.
+			var environ []string
+			for _, kv := range a.Environ() {
+				name, _, _ := strings.Cut(kv, "=")
+				if _, ok := vals[name]; !ok {
+					environ = append(environ, kv)
+				}
+			}
 			for _, n := range vault.SortedNames(vals) {
 				environ = append(environ, n+"="+string(vals[n]))
 			}
@@ -449,11 +476,11 @@ func (a *App) generateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			a.printf("%s", s)
 			if a.StdoutTTY {
-				a.printf("\n")
+				s += "\n"
 			}
-			return nil
+			_, err = io.WriteString(a.Stdout, s)
+			return err
 		},
 	}
 	cmd.Flags().IntVarP(&length, "length", "l", 32, "length (characters; bytes for hex/base64)")

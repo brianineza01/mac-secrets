@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -257,5 +258,101 @@ func TestSecureDeleteEnabled(t *testing.T) {
 	var on int
 	if err := s.db.QueryRow(`PRAGMA secure_delete`).Scan(&on); err != nil || on != 1 {
 		t.Fatalf("secure_delete = %d, %v", on, err)
+	}
+}
+
+func TestURIMetacharactersInPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "odd ?name=x#frag%41.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	env, _ := s.GetEnv(DefaultName, DefaultName)
+	if err := s.InsertSecret(env, "K", []byte("ct"), ""); err != nil {
+		t.Fatal(err)
+	}
+	// foreign keys must be on: removing the env cascades to its secrets
+	if err := s.DeleteEnv(DefaultName, DefaultName); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.CountSecrets(); n != 0 {
+		t.Fatalf("orphaned secrets after env removal: %d (pragmas not applied?)", n)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "odd ?name=x#frag%41.db") {
+			t.Errorf("database opened at the wrong path: %s", e.Name())
+		}
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Size() == 0 {
+		t.Fatalf("requested file unused: %v", err)
+	}
+}
+
+func TestExistingFilePermissionsTightened(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing.db")
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		os.Chmod(p, 0o644)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode = %v, want 0600", filepath.Base(p), fi.Mode().Perm())
+		}
+	}
+}
+
+func TestStaleEnvIdentityRejected(t *testing.T) {
+	s := openTest(t)
+	old, err := s.CreateEnv(DefaultName, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteEnv(DefaultName, "prod"); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := s.CreateEnv(DefaultName, "dev")
+	if next.ID != old.ID {
+		t.Logf("row id not reused (%d vs %d); check still applies", old.ID, next.ID)
+	}
+	if err := s.InsertSecret(old, "K", []byte("ct"), ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("write through stale env: %v", err)
+	}
+	if err := s.UpdateSecret(old, "K", []byte("ct"), ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("update through stale env: %v", err)
+	}
+	if err := s.RemoveSecret(old, "K"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("remove through stale env: %v", err)
+	}
+	if secs, _ := s.ListSecrets(next, true); len(secs) != 0 {
+		t.Fatalf("stale write landed in %s: %+v", next.Path(), secs)
+	}
+}
+
+func TestInstallMasterKeyOnce(t *testing.T) {
+	s := openTest(t)
+	id, ok, err := s.InstallMasterKey("first", "c1")
+	if err != nil || !ok || id != "first" {
+		t.Fatalf("first install: %q %v %v", id, ok, err)
+	}
+	id, ok, err = s.InstallMasterKey("second", "c2")
+	if err != nil || ok || id != "first" {
+		t.Fatalf("second install: %q %v %v", id, ok, err)
+	}
+	if v, _, _ := s.GetMeta(MetaKeyCheck); v != "c1" {
+		t.Fatalf("key check overwritten: %q", v)
 	}
 }

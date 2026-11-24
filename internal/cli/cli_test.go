@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -347,5 +349,137 @@ func TestFormatError(t *testing.T) {
 	}
 	if got := FormatError(fmt.Errorf("secret %q: %w", "K", store.ErrNotFound)); got != `Secret "K": not found.` {
 		t.Errorf("not found = %q", got)
+	}
+}
+
+func TestSelectionPrecedence(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "project", "add", "myapp", "-E", "dev,prod")
+	h.ok("", "project", "add", "other", "-E", "dev,prod")
+	h.ok("", "-p", "myapp/dev", "add", "K", "dev-value")
+	h.ok("", "-p", "myapp/prod", "add", "K", "prod-value")
+
+	h.env[EnvEnv] = "prod"
+	if got := h.ok("", "-p", "myapp/dev", "show", "K"); got != "dev-value" {
+		t.Errorf("-p project/env must beat %s: got %q", EnvEnv, got)
+	}
+	if got := h.ok("", "-p", "myapp/dev", "-e", "prod", "show", "K"); got != "prod-value" {
+		t.Errorf("-e must beat the env part of -p: got %q", got)
+	}
+	h.env[EnvProject] = "other/dev"
+	if got := h.ok("", "-p", "myapp", "show", "K"); got != "prod-value" {
+		t.Errorf("-p project with %s=prod: got %q", EnvEnv, got)
+	}
+	delete(h.env, EnvEnv)
+	h.env[EnvProject] = "myapp/dev"
+	if got := h.ok("", "show", "K"); got != "dev-value" {
+		t.Errorf("%s=project/env: got %q", EnvProject, got)
+	}
+}
+
+func TestRunReplacesInheritedVariables(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "API_KEY", "fresh")
+	var out bytes.Buffer
+	app := &App{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &out,
+		Getenv:   func(k string) string { return h.env[k] },
+		Environ:  func() []string { return []string{"API_KEY=stale", "PATH=/bin", "API_KEY=older"} },
+		LookPath: func(s string) (string, error) { return "/bin/" + s, nil },
+		Exec: func(path string, argv, env []string) error {
+			h.execd = env
+			return nil
+		},
+		Auth: h.auth, Keys: h.keys,
+	}
+	defer app.Close()
+	root := NewRootCmd(app)
+	root.SetArgs([]string{"run", "--", "printenv"})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"PATH=/bin", "API_KEY=fresh"}; !slices.Equal(h.execd, want) {
+		t.Fatalf("child env = %q, want %q", h.execd, want)
+	}
+}
+
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestOutputErrorsPropagate(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "K", "value-1234")
+	for _, args := range [][]string{{"show", "K"}, {"export"}, {"export", "-f", "shell"}, {"export", "-f", "json"}, {"generate"}, {"ls"}} {
+		app := &App{
+			Stdin: strings.NewReader(""), Stdout: brokenWriter{}, Stderr: &bytes.Buffer{},
+			Getenv: func(k string) string { return h.env[k] }, Auth: h.auth, Keys: h.keys,
+		}
+		root := NewRootCmd(app)
+		root.SetArgs(args)
+		err := root.Execute()
+		app.Close()
+		if err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Errorf("%v: err = %v, want disk full", args, err)
+		}
+	}
+}
+
+func TestPipedListAllIncludesRemoved(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "GONE", "x")
+	h.ok("", "rm", "GONE")
+	h.ok("", "add", "KEEP", "x")
+	h.ok("", "add", "BACK", "x")
+	h.ok("", "rm", "BACK")
+	h.ok("", "add", "BACK", "y")
+	if got := h.ok("", "ls", "--all"); got != "BACK\nGONE\nKEEP\n" {
+		t.Errorf("piped ls --all = %q", got)
+	}
+	if got := h.ok("", "ls"); got != "BACK\nKEEP\n" {
+		t.Errorf("piped ls = %q", got)
+	}
+}
+
+// Sourcing an exported .env in a shell must reproduce values and never
+// expand or execute anything inside them.
+func TestDotenvSafeToSource(t *testing.T) {
+	values := []string{
+		"`touch PWNED`",
+		"$(touch PWNED)",
+		"$HOME and ${PATH}",
+		`back\slash "dq"`,
+		"plain-value",
+		`it's "quoted" $HOME ` + "`x`",
+	}
+	h := newHarness(t)
+	for i, v := range values {
+		h.ok("", "add", fmt.Sprintf("V%d", i), v)
+	}
+	dotenv := h.ok("", "export")
+	dir := t.TempDir()
+	script := dotenv
+	for i := range values {
+		script += fmt.Sprintf("printf '%%s\\0' \"$V%d\"\n", i)
+	}
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sourcing failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "PWNED")); err == nil {
+		t.Fatalf("sourcing the export executed a command:\n%s", dotenv)
+	}
+	got := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	// single-quoted values come back exactly; the double-quoted fallback
+	// (value contains a single quote) is still inert, if not byte-exact.
+	for i, v := range values[:5] {
+		if got[i] != v {
+			t.Errorf("V%d sourced as %q, want %q", i, got[i], v)
+		}
+	}
+	if !strings.Contains(got[5], "$HOME") || strings.Contains(got[5], os.Getenv("HOME")+" ") {
+		t.Errorf("fallback value was expanded: %q", got[5])
 	}
 }

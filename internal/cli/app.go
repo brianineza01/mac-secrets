@@ -134,20 +134,28 @@ func (a *App) Close() error {
 }
 
 // selection returns the project/env requested via flags or env vars.
+//
+// Precedence per component: -e flag, the env part of -p project/env, then
+// MAC_SECRETS_PROJECT (which may also be project/env), then MAC_SECRETS_ENV.
 func (a *App) selection() (project, env string) {
-	project, env = a.project, a.env
+	split := func(s string) (string, string) {
+		p, e, _ := strings.Cut(s, "/")
+		return p, e
+	}
+	project, flagEnv := split(a.project)
+	env = a.env
+	if env == "" {
+		env = flagEnv
+	}
 	if project == "" {
-		project = a.Getenv(EnvProject)
+		var varEnv string
+		project, varEnv = split(a.Getenv(EnvProject))
+		if env == "" {
+			env = varEnv
+		}
 	}
 	if env == "" {
 		env = a.Getenv(EnvEnv)
-	}
-	// accept -p project/env
-	if p, e, ok := strings.Cut(project, "/"); ok {
-		project = p
-		if env == "" {
-			env = e
-		}
 	}
 	return project, env
 }

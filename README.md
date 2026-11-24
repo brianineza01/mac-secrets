@@ -91,6 +91,14 @@ mac-secrets -p myapp -e prod run -- ./deploy.sh
 mac-secrets run -k DATABASE_URL -- psql
 ```
 
+`dotenv` output single-quotes values, which is literal in common dotenv parsers
+(Node, python-dotenv, godotenv, Docker Compose) and inert if the file is
+`source`d by a shell. Values containing a single quote or a line break are
+double-quoted with `\\ \" \n \r \$` and backticks escaped, so a sourcing shell never
+expands or executes them, but how those escapes are read varies between
+parsers. Use `-f json` or `-f shell` when such values must round-trip exactly.
+`run` replaces any inherited variable of the same name.
+
 ### Configuration
 
 | Variable | Default | |

@@ -106,12 +106,19 @@ func (v *Vault) createMasterKey() ([]byte, error) {
 	if err := v.Keys.Add(v.service(), id, "mac-secrets master key", []byte(base64.StdEncoding.EncodeToString(key))); err != nil {
 		return nil, fmt.Errorf("store master key in Keychain: %w", err)
 	}
-	if err := v.Store.SetMetas(map[string]string{
-		store.MetaKeyID:    id,
-		store.MetaKeyCheck: base64.StdEncoding.EncodeToString(check),
-	}); err != nil {
+	winner, installed, err := v.Store.InstallMasterKey(id, base64.StdEncoding.EncodeToString(check))
+	if err != nil || !installed {
 		v.Keys.Delete(v.service(), id) // don't leave an orphan behind
+	}
+	if err != nil {
 		return nil, err
+	}
+	if !installed {
+		// Another process created this database's key first; use theirs.
+		if winner == "" {
+			return nil, errors.New("master key installation raced and no key id was recorded")
+		}
+		return v.masterKey(false)
 	}
 	return key, nil
 }
