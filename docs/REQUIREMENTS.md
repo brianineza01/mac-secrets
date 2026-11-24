@@ -7,7 +7,7 @@ short and the implementation had to interpret it, that is marked
 
 Sources: **[R]** original request, **[F1]** first follow-up (Touch ID for
 writes, rename, clipboard, import, Terraform), **[F2]** session injection,
-**[F3]** projects confirmation, **[Rev]** derived from the independent code
+**[F3]** projects confirmation, **[F4]** web UI, **[Rev]** derived from the independent code
 review (not owner-requested, accepted as quality requirements).
 
 ## 1. Core: Go rewrite of ks
@@ -131,6 +131,19 @@ that session, it should all go".
   close to unload); `mac-secrets inject` / `eject` work in the current shell via
   a one-time hook (`eval "$(mac-secrets hook zsh)"`). `--tf` also adds
   `TF_VAR_` copies. zsh and bash; fish not yet.
+
+**REQ-17 Web UI** [F4]
+Owner: a web app to manage everything above (projects, environments,
+secrets, history), including copying a secret to send or share it.
+- **Interpretation**: a local UI built into the binary (`mac-secrets ui`),
+  not a hosted service. Listens on 127.0.0.1 only, single-use login link,
+  Host/Origin/CSRF checks, strict security headers, idle shutdown.
+- Feature parity with the CLI: projects/environments, secrets (add, generate,
+  update, set, rename, remove, reveal, copy), import/export, history, status.
+- Touch ID rules are the same as the CLI (REQ-4, REQ-5); the UI adds no bypass.
+- Sharing: copy via the concealed, auto-clearing clipboard; reveal in the page
+  (auto-hides); optional browser-clipboard copy (not auto-cleared); export
+  download.
 
 ## 6. Quality requirements
 
