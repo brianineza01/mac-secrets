@@ -1,0 +1,93 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+)
+
+// migrations are applied in order; PRAGMA user_version records how many ran.
+// Never edit a shipped migration — append a new one.
+var migrations = []string{
+	// 1: initial schema
+	`
+CREATE TABLE meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE projects (
+	id         INTEGER PRIMARY KEY,
+	name       TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE environments (
+	id         INTEGER PRIMARY KEY,
+	project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	name       TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	UNIQUE (project_id, name)
+);
+
+-- One row per stored secret. Removing a secret soft-deletes it: deleted_at is
+-- set and the ciphertext and hint are wiped, so the row only keeps metadata.
+-- Re-adding the same name creates a new row.
+CREATE TABLE secrets (
+	id             INTEGER PRIMARY KEY,
+	environment_id INTEGER NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+	name           TEXT NOT NULL,
+	ciphertext     BLOB,
+	hint           TEXT NOT NULL DEFAULT '',
+	created_at     TEXT NOT NULL,
+	updated_at     TEXT NOT NULL,
+	deleted_at     TEXT
+);
+CREATE UNIQUE INDEX secrets_active_name ON secrets (environment_id, name) WHERE deleted_at IS NULL;
+
+-- Append-only audit log. Names are denormalised so history survives the
+-- removal of projects and environments.
+CREATE TABLE events (
+	id          INTEGER PRIMARY KEY,
+	at          TEXT NOT NULL,
+	action      TEXT NOT NULL,
+	project     TEXT NOT NULL DEFAULT '',
+	environment TEXT NOT NULL DEFAULT '',
+	secret      TEXT NOT NULL DEFAULT '',
+	detail      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX events_target ON events (project, environment, secret);
+
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+`,
+}
+
+func migrate(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version > len(migrations) {
+		return fmt.Errorf("database schema version %d is newer than this build supports (%d); upgrade mac-secrets", version, len(migrations))
+	}
+	for i := version; i < len(migrations); i++ {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
