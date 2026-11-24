@@ -9,6 +9,10 @@ import (
 )
 
 func main() {
+	if err := cli.E2EGuard(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	app := cli.NewApp()
 	err := cli.NewRootCmd(app).Execute()
 	app.Close()

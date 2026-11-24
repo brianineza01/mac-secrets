@@ -545,6 +545,15 @@ Migrations are numbered and tracked with `PRAGMA user_version`.
 
 ## Verification status
 
+A work-in-progress real-platform suite can be run with `make e2e`. It builds
+a temporary binary with the `e2e_auth` tag, isolates the database and Keychain
+service, and substitutes a fail-closed test authenticator. The tagged binary
+also disables Keychain user interaction; it fails if Keychain access would
+require a dialog. The normal `make build` and `make install` targets never set
+this tag and retain the real authenticator. The end-to-end suite is incomplete
+and is not yet verified on this machine; its coverage and results must not be
+used as evidence that the scenarios below passed.
+
 Automated tests (`go test ./...`) cover command behaviour, encryption, the
 SQLite store, dotenv and tfvars import/export, and the zsh and bash hooks.
 They include concurrent first opens of a new database, fail-closed reveal
