@@ -1,0 +1,181 @@
+package vault
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/keychain"
+	"github.com/brianineza/mac-secrets/internal/store"
+)
+
+func newTest(t *testing.T) (*Vault, *auth.Fake, *keychain.Memory) {
+	t.Helper()
+	s, err := store.Open(filepath.Join(t.TempDir(), "secrets.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	a := &auth.Fake{}
+	k := keychain.NewMemory()
+	return &Vault{Store: s, Keys: k, Auth: a, Service: "test"}, a, k
+}
+
+func TestAddRevealRequiresAuth(t *testing.T) {
+	v, a, _ := newTest(t)
+	env, err := v.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Add(env, "API_KEY", []byte("sk-live-123456"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != 0 {
+		t.Fatalf("adding should not prompt, got %v", a.Reasons)
+	}
+	sec, _ := v.Store.GetSecret(env, "API_KEY")
+	if sec.Hint != "sk-" {
+		t.Errorf("hint = %q", sec.Hint)
+	}
+	if strings.Contains(string(sec.Ciphertext), "live") {
+		t.Error("ciphertext contains plaintext")
+	}
+
+	got, err := v.Reveal(env, []string{"API_KEY"}, "show")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got["API_KEY"]) != "sk-live-123456" {
+		t.Errorf("revealed %q", got["API_KEY"])
+	}
+	if len(a.Reasons) != 1 || a.Reasons[0] != `reveal secret "API_KEY" from default/default` {
+		t.Errorf("auth reasons = %q", a.Reasons)
+	}
+
+	// a refused prompt reveals nothing
+	a.Err = auth.ErrCanceled
+	if got, err := v.Reveal(env, []string{"API_KEY"}, "copy"); !errors.Is(err, auth.ErrCanceled) || got != nil {
+		t.Errorf("canceled reveal: %v %v", got, err)
+	}
+	evs, _ := v.Store.ListEvents(store.EventFilter{Actions: []string{store.ActionSecretReveal}})
+	if len(evs) != 1 || evs[0].Detail != "show" {
+		t.Errorf("reveal events = %+v", evs)
+	}
+}
+
+func TestAddUpdateSetRemove(t *testing.T) {
+	v, _, _ := newTest(t)
+	env, _ := v.Resolve("", "")
+	if err := v.Add(env, "K", []byte("one"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Add(env, "K", []byte("two"), Options{}); !errors.Is(err, store.ErrExists) {
+		t.Errorf("duplicate add: %v", err)
+	}
+	if err := v.Update(env, "missing", []byte("x"), Options{}); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("update missing: %v", err)
+	}
+	if err := v.Update(env, "K", []byte("updated\nvalue\n"), Options{NoHint: true}); err != nil {
+		t.Fatal(err)
+	}
+	created, err := v.Set(env, "NEW", []byte("abcdefghij"), Options{})
+	if err != nil || !created {
+		t.Fatalf("set new: %v %v", created, err)
+	}
+	created, err = v.Set(env, "NEW", []byte("zzzzzzzzzz"), Options{})
+	if err != nil || created {
+		t.Fatalf("set existing: %v %v", created, err)
+	}
+	all, err := v.Reveal(env, nil, "export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(all["K"]) != "updated\nvalue\n" || string(all["NEW"]) != "zzzzzzzzzz" || len(all) != 2 {
+		t.Errorf("reveal all = %q", all)
+	}
+	if err := v.Remove(env, "K"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Reveal(env, []string{"K"}, "show"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("reveal removed: %v", err)
+	}
+	if _, err := v.Reveal(env, []string{"bad key"}, "show"); err == nil {
+		t.Error("invalid name accepted")
+	}
+}
+
+func TestMasterKeyChecks(t *testing.T) {
+	v, _, k := newTest(t)
+	env, _ := v.Resolve("", "")
+	id, created, err := v.Init()
+	if err != nil || !created || !strings.HasPrefix(id, "master-key-") {
+		t.Fatalf("init: %q %v %v", id, created, err)
+	}
+	if id2, created, _ := v.Init(); created || id2 != id {
+		t.Errorf("second init created a new key")
+	}
+	v.Add(env, "K", []byte("value"), Options{})
+
+	// wrong key in the Keychain
+	k.Delete("test", id)
+	k.Add("test", id, "", []byte("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+	if _, err := v.Reveal(env, []string{"K"}, "show"); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Errorf("wrong key: %v", err)
+	}
+	// missing key
+	k.Delete("test", id)
+	if _, err := v.Reveal(env, []string{"K"}, "show"); err == nil || !strings.Contains(err.Error(), "missing from the Keychain") {
+		t.Errorf("missing key: %v", err)
+	}
+}
+
+func TestCiphertextBoundToName(t *testing.T) {
+	v, _, _ := newTest(t)
+	env, _ := v.Resolve("", "")
+	v.Add(env, "A", []byte("aaaa"), Options{})
+	v.Add(env, "B", []byte("bbbb"), Options{})
+	a, _ := v.Store.GetSecret(env, "A")
+	// copy A's ciphertext into B: decryption of B must now fail
+	v.Store.UpdateSecret(env, "B", a.Ciphertext, "")
+	if _, err := v.Reveal(env, []string{"B"}, "show"); err == nil {
+		t.Error("swapped ciphertext decrypted")
+	}
+}
+
+func TestResolveAndUse(t *testing.T) {
+	v, _, _ := newTest(t)
+	v.Store.CreateProject("myapp", []string{"dev", "prod"})
+	v.Store.CreateProject("solo", []string{"only"})
+
+	if _, err := v.Resolve("myapp", ""); err == nil || !strings.Contains(err.Error(), "several environments") {
+		t.Errorf("ambiguous env: %v", err)
+	}
+	if e, err := v.Resolve("solo", ""); err != nil || e.Name != "only" {
+		t.Errorf("single env: %v %v", e, err)
+	}
+	if e, err := v.Use("myapp", "prod"); err != nil || e.Path() != "myapp/prod" {
+		t.Fatalf("use: %v %v", e, err)
+	}
+	if e, _ := v.Resolve("", ""); e.Path() != "myapp/prod" {
+		t.Errorf("resolve after use = %s", e.Path())
+	}
+	if e, _ := v.Resolve("", "dev"); e.Path() != "myapp/dev" {
+		t.Errorf("env override = %s", e.Path())
+	}
+	// switching project keeps the env name when it exists there
+	v.Store.CreateEnv("solo", "prod")
+	if e, err := v.Use("solo", ""); err != nil || e.Path() != "solo/prod" {
+		t.Errorf("use solo = %v %v", e.Path(), err)
+	}
+	if _, err := v.Use("nope", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("use missing: %v", err)
+	}
+
+	v.Store.DeleteProject("solo")
+	v.ForgetIfCurrent("solo", "")
+	if _, err := v.Resolve("", ""); err == nil || !strings.Contains(err.Error(), "no project selected") {
+		t.Errorf("after removing current project: %v", err)
+	}
+}
