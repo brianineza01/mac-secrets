@@ -2,7 +2,6 @@
 package cli
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/clipboard"
 	"github.com/brianineza/mac-secrets/internal/keychain"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
@@ -26,10 +26,11 @@ var Version = "0.1.0"
 
 // Environment variables.
 const (
-	EnvDB      = "MAC_SECRETS_DB"
-	EnvProject = "MAC_SECRETS_PROJECT"
-	EnvEnv     = "MAC_SECRETS_ENV"
-	EnvService = "MAC_SECRETS_KEYCHAIN_SERVICE"
+	EnvDB       = "MAC_SECRETS_DB"
+	EnvProject  = "MAC_SECRETS_PROJECT"
+	EnvEnv      = "MAC_SECRETS_ENV"
+	EnvClipTime = "MAC_SECRETS_CLIP_TIME"
+	EnvService  = "MAC_SECRETS_KEYCHAIN_SERVICE"
 )
 
 // App carries the process's I/O and platform dependencies so commands can be
@@ -41,12 +42,15 @@ type App struct {
 	StdinTTY  bool
 	StdoutTTY bool
 
-	ReadPassword func(prompt string) ([]byte, error)
-	Getenv       func(string) string
-	Environ      func() []string
-	Clipboard    func([]byte) error
-	LookPath     func(string) (string, error)
-	Exec         func(path string, argv, env []string) error
+	ReadPassword         func(prompt string) ([]byte, error)
+	Getenv               func(string) string
+	Environ              func() []string
+	Clipboard            func([]byte) (int64, error)
+	ClearClipboard       func(int64) (bool, error)
+	LaunchClipboardClear func(int64, time.Duration) error
+	Sleep                func(time.Duration)
+	LookPath             func(string) (string, error)
+	Exec                 func(path string, argv, env []string) error
 
 	Auth auth.Authenticator
 	Keys keychain.Store
@@ -72,18 +76,16 @@ func NewApp() *App {
 			defer fmt.Fprintln(os.Stderr)
 			return term.ReadPassword(int(os.Stdin.Fd()))
 		},
-		Getenv:  os.Getenv,
-		Environ: os.Environ,
-		Clipboard: func(b []byte) error {
-			cmd := exec.Command("pbcopy")
-			cmd.Stdin = bytes.NewReader(b)
-			cmd.Stderr = os.Stderr
-			return cmd.Run()
-		},
-		LookPath: exec.LookPath,
-		Exec:     syscall.Exec,
-		Auth:     auth.New(),
-		Keys:     keychain.New(),
+		Getenv:               os.Getenv,
+		Environ:              os.Environ,
+		Clipboard:            clipboard.Write,
+		ClearClipboard:       clipboard.ClearIfUnchanged,
+		LaunchClipboardClear: launchClipboardClear,
+		Sleep:                time.Sleep,
+		LookPath:             exec.LookPath,
+		Exec:                 syscall.Exec,
+		Auth:                 auth.New(),
+		Keys:                 keychain.New(),
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -233,5 +234,130 @@ func TestConcurrentFirstUseKeepsOneKey(t *testing.T) {
 	}
 	if n := keys.Len(); n != 1 {
 		t.Fatalf("keychain holds %d keys, want 1 (loser not cleaned up)", n)
+	}
+}
+
+func TestMutationAuthentication(t *testing.T) {
+	tests := []struct {
+		name   string
+		action func(*Vault, store.Env) error
+	}{
+		{"update", func(v *Vault, e store.Env) error { return v.Update(e, "A", []byte("changed"), Options{}) }},
+		{"set existing", func(v *Vault, e store.Env) error { _, err := v.Set(e, "A", []byte("changed"), Options{}); return err }},
+		{"remove multiple", func(v *Vault, e store.Env) error { return v.Remove(e, "A", "B") }},
+		{"rename", func(v *Vault, e store.Env) error { return v.Rename(e, "A", "C") }},
+		{"remove environment", func(v *Vault, e store.Env) error { return v.RemoveEnv(e.Project, e.Name) }},
+		{"remove project", func(v *Vault, e store.Env) error { return v.RemoveProject(e.Project) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v, a, _ := newTest(t)
+			e, _ := v.Resolve("", "")
+			if err := v.Add(e, "A", []byte("first value"), Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := v.Set(e, "B", []byte("second value"), Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if len(a.Reasons) != 0 {
+				t.Fatalf("new secrets prompted: %v", a.Reasons)
+			}
+			before, err := v.Store.ListSecrets(e, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events, err := v.Store.ListEvents(store.EventFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.Err = auth.ErrCanceled
+			if err := tt.action(v, e); !errors.Is(err, auth.ErrCanceled) {
+				t.Fatalf("cancel: %v", err)
+			}
+			if len(a.Reasons) != 1 {
+				t.Fatalf("cancel prompts: %v", a.Reasons)
+			}
+			after, err := v.Store.ListSecrets(e, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nextEvents, err := v.Store.ListEvents(store.EventFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(events, nextEvents) {
+				t.Fatal("canceled operation changed data or events")
+			}
+			a.Err = nil
+			a.Reasons = nil
+			if err := tt.action(v, e); err != nil {
+				t.Fatal(err)
+			}
+			if len(a.Reasons) != 1 {
+				t.Fatalf("success prompts: %v", a.Reasons)
+			}
+		})
+	}
+	t.Run("empty removals", func(t *testing.T) {
+		v, a, _ := newTest(t)
+		if err := v.RemoveEnv("default", "default"); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.RemoveProject("default"); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.Reasons) != 0 {
+			t.Fatalf("empty removal prompted: %v", a.Reasons)
+		}
+	})
+}
+
+func TestRenameRebindsAndRecordsHistory(t *testing.T) {
+	v, a, _ := newTest(t)
+	e, _ := v.Resolve("", "")
+	if err := v.Add(e, "OLD", []byte("secret value"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	old, _ := v.Store.GetSecret(e, "OLD")
+	if err := v.Add(e, "EXISTS", []byte("another"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename(e, "MISSING", "NEW"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	if err := v.Rename(e, "OLD", "EXISTS"); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("conflict: %v", err)
+	}
+	if err := v.Rename(e, "OLD", "NEW"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != 1 {
+		t.Fatalf("prompts: %v", a.Reasons)
+	}
+	if _, err := v.Store.GetSecret(e, "OLD"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("old: %v", err)
+	}
+	renamed, err := v.Store.GetSecret(e, "NEW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if renamed.ID != old.ID || !renamed.CreatedAt.Equal(old.CreatedAt) || renamed.Hint != old.Hint || renamed.UpdatedAt.Before(old.UpdatedAt) {
+		t.Fatalf("metadata: before %+v after %+v", old, renamed)
+	}
+	got, err := v.Reveal(e, []string{"NEW"}, "show")
+	if err != nil || string(got["NEW"]) != "secret value" {
+		t.Fatalf("reveal: %q %v", got, err)
+	}
+	for name, detail := range map[string]string{"OLD": "to NEW", "NEW": "from OLD"} {
+		events, err := v.Store.ListEvents(store.EventFilter{Secret: name, Actions: []string{store.ActionSecretRename}})
+		if err != nil || len(events) != 1 || events[0].Detail != detail {
+			t.Fatalf("events %s: %+v %v", name, events, err)
+		}
+	}
+	if err := v.Store.UpdateSecret(e, "NEW", old.Ciphertext, old.Hint); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Reveal(e, []string{"NEW"}, "show"); err == nil {
+		t.Fatal("old ciphertext decrypted under new name")
 	}
 }

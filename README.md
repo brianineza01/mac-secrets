@@ -5,8 +5,8 @@ secrets manager, with:
 
 - **Projects and environments** (`myapp` / `dev`, `staging`, `prod`) stored in SQLite,
   with a saved current context and `-p`/`-e` overrides.
-- **Touch ID or password required to reveal values.** `show`, `cp`, `export` and
-  `run` go through macOS LocalAuthentication first. Listing names, hints and
+- **Touch ID or password protects secrets.** Revealing, changing or removing
+  existing values requires macOS LocalAuthentication. Listing names, hints and
   history never prompts.
 - **3-character hints** (`sk-…`) so `ls` tells secrets apart without unlocking anything.
 - **Timestamps and an audit log**: every secret has `created_at`, `updated_at` and
@@ -33,10 +33,11 @@ mac-secrets add SESSION_KEY -g -c hex -l 32   # like `openssl rand -hex 32`
 mac-secrets update API_KEY                 # must already exist
 mac-secrets set API_KEY newvalue           # add or update
 mac-secrets show API_KEY                   # Touch ID / password, then prints
-mac-secrets cp API_KEY                     # Touch ID / password, then pbcopy
+mac-secrets cp API_KEY                     # copy and clear after 45 seconds
 mac-secrets ls                             # table on a terminal, names when piped
 mac-secrets ls -a                          # include removed secrets
 mac-secrets rm API_KEY                     # soft delete: value wiped, metadata kept
+mac-secrets rename API_KEY SERVICE_KEY     # alias: mv
 mac-secrets history                        # audit log for the current environment
 mac-secrets history API_KEY --action reveal
 mac-secrets generate -l 24 -c ascii        # print a random value, store nothing
@@ -78,6 +79,14 @@ saved by `use`. If you give only a project, the current environment name is
 used when that project has one with that name; otherwise the project's only
 environment is used, and if it has several you get an error asking you to pick.
 
+### Copying secrets
+
+`cp` marks the clipboard content as concealed and transient so compatible
+clipboard managers skip it. A detached helper clears it after 45 seconds only
+if the clipboard has not changed in the meantime. Use `--clear-after 2m` to
+change the delay, or `--clear-after 0` to disable clearing. The
+`MAC_SECRETS_CLIP_TIME` environment variable sets the default; the flag wins.
+
 ### Using secrets in programs
 
 `export` and `run` decrypt every secret in the environment (or the keys you
@@ -106,6 +115,7 @@ parsers. Use `-f json` or `-f shell` when such values must round-trip exactly.
 | `MAC_SECRETS_DB` (or `--db`) | `~/Library/Application Support/mac-secrets/secrets.db` | database file |
 | `MAC_SECRETS_PROJECT` / `MAC_SECRETS_ENV` | saved context | per-shell override |
 | `MAC_SECRETS_KEYCHAIN_SERVICE` | `mac-secrets` | Keychain service name of the master key |
+| `MAC_SECRETS_CLIP_TIME` | `45s` | clipboard clear delay; `0` disables |
 
 Shell completion (including secret, project and environment names, which
 never prompt):
@@ -141,6 +151,7 @@ internal/cli         cobra commands; all I/O, clipboard, exec, auth and Keychain
 internal/vault       master key lifecycle, context resolution, add/update/reveal
 internal/store       SQLite schema, migrations, projects/envs/secrets/events
 internal/crypto      AES-256-GCM, hints, random generation
+internal/clipboard   concealed clipboard writes and conditional clearing
 internal/auth        LocalAuthentication (cgo), plus a fake for tests
 internal/keychain    Security framework generic-password items (cgo), plus an in-memory fake
 ```
@@ -170,11 +181,15 @@ database instead of hundreds.
 
 ### Authentication
 
-Every reveal calls `LAContext evaluatePolicy:` with
+Every reveal and every change or removal of an existing secret calls
+`LAContext evaluatePolicy:` with
 **`LAPolicyDeviceOwnerAuthentication`**. That shows the system sheet ("mac-secrets
 is trying to reveal secret "API_KEY" from myapp/dev"), which accepts Touch ID
 with a fallback to your account password. Only after it succeeds does
-mac-secrets read the master key and decrypt.
+mac-secrets carry out the protected operation. `update`, `set` of an existing
+key, `rm`, `rename` (or `mv`), and removal of a project or environment that
+contains secrets each prompt once per command. Adding a new key, `set` of a
+new key, and removal of an empty project or environment do not prompt.
 
 **Why not a Keychain item with `SecAccessControl` user presence?** That would
 make the Keychain itself refuse to release the key without Touch ID. However,
@@ -219,7 +234,7 @@ upgrade, and `internal/keychain` is the only package that would change.
 - `events(id, at, action, project, environment, secret, detail)`. Names are
   denormalised so history survives removal of a project or environment.
   Actions: `project.create/remove`, `env.create/remove`,
-  `secret.add/update/remove/reveal`. The detail column records whether a
+  `secret.add/update/remove/rename/reveal`. The detail column records whether a
   reveal was a `show`, `copy`, `export` or `run`.
 - `meta(key, value)` holds the master key id, the key check value and the
   saved context.

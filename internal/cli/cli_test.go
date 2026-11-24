@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/keychain"
@@ -19,15 +20,20 @@ import (
 
 // harness runs commands against one database, like separate CLI invocations.
 type harness struct {
-	t         *testing.T
-	db        string
-	keys      *keychain.Memory
-	auth      *auth.Fake
-	clipboard []byte
-	tty       bool
-	env       map[string]string
-	execd     []string // argv + env passed to Exec
-	password  string   // returned by the hidden prompt
+	t           *testing.T
+	db          string
+	keys        *keychain.Memory
+	auth        *auth.Fake
+	clipboard   []byte
+	clearCount  int64
+	clearAfter  time.Duration
+	clears      int
+	helperCount int64
+	helperDelay time.Duration
+	tty         bool
+	env         map[string]string
+	execd       []string // argv + env passed to Exec
+	password    string   // returned by the hidden prompt
 }
 
 func newHarness(t *testing.T) *harness {
@@ -57,8 +63,16 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err 
 		},
 		Getenv:    func(k string) string { return h.env[k] },
 		Environ:   func() []string { return []string{"PATH=/bin"} },
-		Clipboard: func(b []byte) error { h.clipboard = bytes.Clone(b); return nil },
-		LookPath:  func(s string) (string, error) { return "/bin/" + s, nil },
+		Clipboard: func(b []byte) (int64, error) { h.clipboard = bytes.Clone(b); return 42, nil },
+		LaunchClipboardClear: func(count int64, after time.Duration) error {
+			h.clearCount = count
+			h.clearAfter = after
+			h.clears++
+			return nil
+		},
+		ClearClipboard: func(count int64) (bool, error) { h.helperCount = count; return true, nil },
+		Sleep:          func(d time.Duration) { h.helperDelay = d },
+		LookPath:       func(s string) (string, error) { return "/bin/" + s, nil },
 		Exec: func(path string, argv, env []string) error {
 			h.execd = append(append([]string{path}, argv...), env...)
 			return nil
@@ -141,7 +155,7 @@ func TestKsParity(t *testing.T) {
 	h.ok("", "help")
 }
 
-func TestOnlyRevealsPrompt(t *testing.T) {
+func TestRevealsAndUpdatesPrompt(t *testing.T) {
 	h := newHarness(t)
 	h.ok("", "add", "API_KEY", "sk-live-0123456789")
 	h.ok("", "update", "API_KEY", "sk-live-9876543210")
@@ -149,9 +163,10 @@ func TestOnlyRevealsPrompt(t *testing.T) {
 	h.ok("", "ls", "--long", "--all")
 	h.ok("", "history")
 	h.ok("", "status")
-	if len(h.auth.Reasons) != 0 {
-		t.Fatalf("non-reveal commands prompted: %q", h.auth.Reasons)
+	if !slices.Equal(h.auth.Reasons, []string{`update secret "API_KEY" in default/default`}) {
+		t.Fatalf("unexpected prompts: %q", h.auth.Reasons)
 	}
+	h.auth.Reasons = nil
 	h.ok("", "show", "API_KEY")
 	h.ok("", "cp", "API_KEY")
 	h.ok("", "export")
@@ -481,5 +496,57 @@ func TestDotenvSafeToSource(t *testing.T) {
 	}
 	if !strings.Contains(got[5], "$HOME") || strings.Contains(got[5], os.Getenv("HOME")+" ") {
 		t.Errorf("fallback value was expanded: %q", got[5])
+	}
+}
+
+func TestClipboardClearConfiguration(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "K", "sensitive-value")
+	_, stderr, err := h.run("", "cp", "K")
+	if err != nil || string(h.clipboard) != "sensitive-value" || h.clearCount != 42 || h.clearAfter != 45*time.Second || h.clears != 1 || !strings.Contains(stderr, "clearing in 45s") {
+		t.Fatalf("default: %q %d %s %d %q %v", h.clipboard, h.clearCount, h.clearAfter, h.clears, stderr, err)
+	}
+	h.env[EnvClipTime] = "12s"
+	h.ok("", "cp", "K")
+	if h.clearAfter != 12*time.Second || h.clears != 2 {
+		t.Fatalf("environment: %s %d", h.clearAfter, h.clears)
+	}
+	h.ok("", "cp", "K", "--clear-after", "3s")
+	if h.clearAfter != 3*time.Second || h.clears != 3 {
+		t.Fatalf("flag: %s %d", h.clearAfter, h.clears)
+	}
+	h.ok("", "cp", "K", "--clear-after", "0")
+	if h.clears != 3 {
+		t.Fatalf("disabled: %d", h.clears)
+	}
+	h.env[EnvClipTime] = "invalid"
+	h.fail("invalid", "cp", "K")
+	h.ok("", "cp", "K", "--clear-after", "0")
+	h.ok("", "__clipboard-clear", "--change-count", "99", "--after", "7s")
+	if h.helperCount != 99 || h.helperDelay != 7*time.Second {
+		t.Fatalf("helper: %d %s", h.helperCount, h.helperDelay)
+	}
+}
+
+func TestRenameAndMultiRemoveCommands(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "A", "first")
+	h.ok("", "add", "B", "second")
+	h.ok("", "mv", "A", "C")
+	if got := h.ok("", "history", "A", "--action", "rename"); !strings.Contains(got, "to C") {
+		t.Fatalf("history: %s", got)
+	}
+	h.auth.Reasons = nil
+	h.ok("", "rm", "B", "C")
+	if len(h.auth.Reasons) != 1 || h.auth.Reasons[0] != "remove 2 secrets from default/default" {
+		t.Fatalf("prompts: %v", h.auth.Reasons)
+	}
+}
+
+func TestClipboardHelperArguments(t *testing.T) {
+	got := clipboardClearArgs(42, 45*time.Second)
+	want := []string{"__clipboard-clear", "--change-count", "42", "--after", "45s"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("helper args: %q", got)
 	}
 }

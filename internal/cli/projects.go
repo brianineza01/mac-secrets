@@ -104,10 +104,7 @@ func (a *App) projectCmd() *cobra.Command {
 			if n > 0 && !force {
 				return fmt.Errorf("project %q still holds %d secret(s); pass --force to remove them too", args[0], n)
 			}
-			if err := v.Store.DeleteProject(args[0]); err != nil {
-				return err
-			}
-			if err := v.ForgetIfCurrent(args[0], ""); err != nil {
+			if err := v.RemoveProject(args[0]); err != nil {
 				return err
 			}
 			a.note("Removed project %q (%d secret(s))", args[0], n)
@@ -233,10 +230,7 @@ func (a *App) envCmd() *cobra.Command {
 			if e.SecretCount > 0 && !force {
 				return fmt.Errorf("environment %s still holds %d secret(s); pass --force to remove them too", e.Path(), e.SecretCount)
 			}
-			if err := a.vault.Store.DeleteEnv(project, e.Name); err != nil {
-				return err
-			}
-			if err := a.vault.ForgetIfCurrent(project, e.Name); err != nil {
+			if err := a.vault.RemoveEnv(project, e.Name); err != nil {
 				return err
 			}
 			a.note("Removed environment %s (%d secret(s))", e.Path(), e.SecretCount)

@@ -265,6 +265,8 @@ func (v *Vault) seal(env store.Env, name string, value []byte, opt Options) ([]b
 func (v *Vault) Add(env store.Env, name string, value []byte, opt Options) error {
 	if _, err := v.Store.GetSecret(env, name); err == nil {
 		return fmt.Errorf("secret %q in %s: %w", name, env.Path(), store.ErrExists)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
 	}
 	ct, hint, err := v.seal(env, name, value, opt)
 	if err != nil {
@@ -276,6 +278,9 @@ func (v *Vault) Add(env store.Env, name string, value []byte, opt Options) error
 // Update replaces an existing secret's value.
 func (v *Vault) Update(env store.Env, name string, value []byte, opt Options) error {
 	if _, err := v.Store.GetSecret(env, name); err != nil {
+		return err
+	}
+	if err := v.Auth.Authenticate(fmt.Sprintf("update secret %q in %s", name, env.Path())); err != nil {
 		return err
 	}
 	ct, hint, err := v.seal(env, name, value, opt)
@@ -295,9 +300,99 @@ func (v *Vault) Set(env store.Env, name string, value []byte, opt Options) (crea
 	return false, v.Update(env, name, value, opt)
 }
 
-// Remove soft-deletes a secret.
-func (v *Vault) Remove(env store.Env, name string) error {
-	return v.Store.RemoveSecret(env, name)
+// Remove soft-deletes secrets after one authentication.
+func (v *Vault) Remove(env store.Env, names ...string) error {
+	if len(names) == 0 {
+		return errors.New("no secrets specified")
+	}
+	seen := map[string]bool{}
+	for _, n := range names {
+		if seen[n] {
+			return fmt.Errorf("duplicate secret %q", n)
+		}
+		seen[n] = true
+		if _, err := v.Store.GetSecret(env, n); err != nil {
+			return err
+		}
+	}
+	reason := fmt.Sprintf("remove %d secrets from %s", len(names), env.Path())
+	if len(names) == 1 {
+		reason = fmt.Sprintf("remove secret %q from %s", names[0], env.Path())
+	}
+	if err := v.Auth.Authenticate(reason); err != nil {
+		return err
+	}
+	return v.Store.RemoveSecrets(env, names...)
+}
+
+// Rename authenticates and rebinds ciphertext to the new name atomically.
+func (v *Vault) Rename(env store.Env, old, new string) error {
+	if !store.ValidName(new) {
+		return fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", new)
+	}
+	if _, err := v.Store.GetSecret(env, old); err != nil {
+		return err
+	}
+	if _, err := v.Store.GetSecret(env, new); err == nil {
+		return fmt.Errorf("secret %q in %s: %w", new, env.Path(), store.ErrExists)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err := v.Auth.Authenticate(fmt.Sprintf("rename secret %q to %q in %s", old, new, env.Path())); err != nil {
+		return err
+	}
+	key, err := v.masterKey(false)
+	if err != nil {
+		return err
+	}
+	return v.Store.RenameSecret(env, old, new, func(ct []byte) ([]byte, error) {
+		pt, err := crypto.Open(key, ct, aad(env, old))
+		if err != nil {
+			return nil, err
+		}
+		return crypto.Seal(key, pt, aad(env, new))
+	})
+}
+
+// RemoveEnv and RemoveProject authenticate if active secrets would be removed.
+func (v *Vault) RemoveEnv(project, name string) error {
+	e, err := v.Store.GetEnv(project, name)
+	if err != nil {
+		return err
+	}
+	if e.SecretCount > 0 {
+		if err := v.Auth.Authenticate(fmt.Sprintf("remove environment %s and its %d secrets", e.Path(), e.SecretCount)); err != nil {
+			return err
+		}
+	}
+	if err := v.Store.DeleteEnvChecked(e); err != nil {
+		return err
+	}
+	return v.ForgetIfCurrent(project, name)
+}
+
+func (v *Vault) RemoveProject(name string) error {
+	p, err := v.Store.GetProject(name)
+	if err != nil {
+		return err
+	}
+	envs, err := v.Store.ListEnvs(name)
+	if err != nil {
+		return err
+	}
+	n := 0
+	for _, e := range envs {
+		n += e.SecretCount
+	}
+	if n > 0 {
+		if err := v.Auth.Authenticate(fmt.Sprintf("remove project %s and its %d secrets", name, n)); err != nil {
+			return err
+		}
+	}
+	if err := v.Store.DeleteProjectChecked(p, n); err != nil {
+		return err
+	}
+	return v.ForgetIfCurrent(name, "")
 }
 
 // Reveal authenticates the owner once and decrypts the named secrets (all

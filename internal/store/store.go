@@ -31,6 +31,7 @@ const (
 	ActionSecretUpdate  = "secret.update"
 	ActionSecretRemove  = "secret.remove"
 	ActionSecretReveal  = "secret.reveal"
+	ActionSecretRename  = "secret.rename"
 )
 
 // Meta keys.
@@ -408,7 +409,45 @@ func (s *Store) DeleteProject(name string) error {
 	if err != nil {
 		return err
 	}
+	n := 0
+	for _, e := range envs {
+		n += e.SecretCount
+	}
+	return s.DeleteProjectChecked(p, n)
+}
+
+// DeleteProjectChecked rejects changes to the project or its active secret count.
+func (s *Store) DeleteProjectChecked(p Project, count int) error {
 	return s.tx(func(tx *sql.Tx) error {
+		var id, n int
+		err := tx.QueryRow(`SELECT id, (SELECT COUNT(*) FROM secrets s JOIN environments e ON e.id=s.environment_id WHERE e.project_id=projects.id AND s.deleted_at IS NULL) FROM projects WHERE name=?`, p.Name).Scan(&id, &n)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && int64(id) != p.ID) {
+			return fmt.Errorf("project %q: %w", p.Name, ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if n != count {
+			return errors.New("project secrets changed; retry removal")
+		}
+		rows, err := tx.Query(envSelect+` WHERE p.id = ? ORDER BY e.name`, p.ID)
+		if err != nil {
+			return err
+		}
+		var envs []Env
+		for rows.Next() {
+			e, err := scanEnv(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			envs = append(envs, e)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
 		for _, e := range envs {
 			if err := s.removeEnvTx(tx, e); err != nil {
 				return err
@@ -417,7 +456,7 @@ func (s *Store) DeleteProject(name string) error {
 		if _, err := tx.Exec(`DELETE FROM projects WHERE id = ?`, p.ID); err != nil {
 			return err
 		}
-		return s.logEvent(tx, ActionProjectRemove, name, "", "", "")
+		return s.logEvent(tx, ActionProjectRemove, p.Name, "", "", "")
 	})
 }
 
@@ -505,7 +544,24 @@ func (s *Store) DeleteEnv(project, name string) error {
 	if err != nil {
 		return err
 	}
-	return s.tx(func(tx *sql.Tx) error { return s.removeEnvTx(tx, e) })
+	return s.DeleteEnvChecked(e)
+}
+
+// DeleteEnvChecked verifies the selected environment and its active count.
+func (s *Store) DeleteEnvChecked(e Env) error {
+	return s.tx(func(tx *sql.Tx) error {
+		if err := checkEnv(tx, e); err != nil {
+			return err
+		}
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM secrets WHERE environment_id=? AND deleted_at IS NULL`, e.ID).Scan(&n); err != nil {
+			return err
+		}
+		if n != e.SecretCount {
+			return errors.New("environment secrets changed; retry removal")
+		}
+		return s.removeEnvTx(tx, e)
+	})
 }
 
 func (s *Store) removeEnvTx(tx *sql.Tx, e Env) error {
@@ -641,21 +697,65 @@ func (s *Store) UpdateSecret(env Env, name string, ciphertext []byte, hint strin
 
 // RemoveSecret soft-deletes an active secret: it records deleted_at and wipes
 // the ciphertext and hint.
-func (s *Store) RemoveSecret(env Env, name string) error {
+func (s *Store) RemoveSecret(env Env, name string) error { return s.RemoveSecrets(env, name) }
+
+// RemoveSecrets removes all names atomically.
+func (s *Store) RemoveSecrets(env Env, names ...string) error {
 	return s.tx(func(tx *sql.Tx) error {
 		if err := checkEnv(tx, env); err != nil {
 			return err
 		}
-		now := s.now()
-		res, err := tx.Exec(`UPDATE secrets SET ciphertext = NULL, hint = '', updated_at = ?, deleted_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`,
-			now, now, env.ID, name)
+		for _, name := range names {
+			now := s.now()
+			res, err := tx.Exec(`UPDATE secrets SET ciphertext = NULL, hint = '', updated_at = ?, deleted_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`, now, now, env.ID, name)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return fmt.Errorf("secret %q in %s: %w", name, env.Path(), ErrNotFound)
+			}
+			if err := s.logEvent(tx, ActionSecretRemove, env.Project, env.Name, name, ""); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// RenameSecret transforms ciphertext while holding the transaction's write lock.
+func (s *Store) RenameSecret(env Env, old, new string, transform func([]byte) ([]byte, error)) error {
+	if !ValidName(new) {
+		return fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", new)
+	}
+	return s.tx(func(tx *sql.Tx) error {
+		if err := checkEnv(tx, env); err != nil {
+			return err
+		}
+		sec, err := scanSecret(tx.QueryRow(secretSelect+` WHERE environment_id=? AND name=? AND deleted_at IS NULL`, env.ID, old))
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("secret %q in %s: %w", old, env.Path(), ErrNotFound)
+		}
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return fmt.Errorf("secret %q in %s: %w", name, env.Path(), ErrNotFound)
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM secrets WHERE environment_id=? AND name=? AND deleted_at IS NULL`, env.ID, new).Scan(&n); err != nil {
+			return err
 		}
-		return s.logEvent(tx, ActionSecretRemove, env.Project, env.Name, name, "")
+		if n != 0 {
+			return fmt.Errorf("secret %q in %s: %w", new, env.Path(), ErrExists)
+		}
+		ct, err := transform(sec.Ciphertext)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE secrets SET name=?, ciphertext=?, updated_at=? WHERE id=?`, new, ct, s.now(), sec.ID); err != nil {
+			return err
+		}
+		if err := s.logEvent(tx, ActionSecretRename, env.Project, env.Name, old, "to "+new); err != nil {
+			return err
+		}
+		return s.logEvent(tx, ActionSecretRename, env.Project, env.Name, new, "from "+old)
 	})
 }
 

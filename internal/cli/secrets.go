@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -160,24 +161,44 @@ func (a *App) showCmd() *cobra.Command {
 }
 
 func (a *App) cpCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:               "cp <key>",
-		Aliases:           []string{"copy"},
-		Short:             "Copy a secret to the clipboard (asks for Touch ID / password)",
-		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: a.completeFirstSecret,
+	var clearAfter time.Duration
+	cmd := &cobra.Command{
+		Use: "cp <key>", Aliases: []string{"copy"}, Short: "Copy a secret to the clipboard (asks for Touch ID / password)", Args: cobra.ExactArgs(1), ValidArgsFunction: a.completeFirstSecret,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			duration := clearAfter
+			if !cmd.Flags().Changed("clear-after") {
+				if value := a.Getenv(EnvClipTime); value != "" {
+					var err error
+					duration, err = time.ParseDuration(value)
+					if err != nil {
+						return fmt.Errorf("invalid %s: %w", EnvClipTime, err)
+					}
+				}
+			}
+			if duration < 0 {
+				return fmt.Errorf("clear-after must not be negative")
+			}
 			val, err := a.reveal(args[0], "copy")
 			if err != nil {
 				return err
 			}
-			if err := a.Clipboard(val); err != nil {
+			count, err := a.Clipboard(val)
+			if err != nil {
 				return fmt.Errorf("copy to clipboard: %w", err)
 			}
-			a.note("Copied %q to the clipboard", args[0])
+			if duration > 0 {
+				if err := a.LaunchClipboardClear(count, duration); err != nil {
+					return fmt.Errorf("schedule clipboard clearing: %w", err)
+				}
+				a.note("Copied %q to the clipboard; clearing in %s", args[0], duration)
+			} else {
+				a.note("Copied %q to the clipboard", args[0])
+			}
 			return nil
 		},
 	}
+	cmd.Flags().DurationVar(&clearAfter, "clear-after", 45*time.Second, "clear clipboard after duration (0 disables; env: "+EnvClipTime+")")
+	return cmd
 }
 
 func (a *App) rmCmd() *cobra.Command {
@@ -196,11 +217,29 @@ func (a *App) rmCmd() *cobra.Command {
 				if !store.ValidName(name) {
 					return fmt.Errorf("specify a key of letters, digits, dots, dashes and underscores")
 				}
-				if err := v.Remove(env, name); err != nil {
-					return err
-				}
+			}
+			if err := v.Remove(env, args...); err != nil {
+				return err
+			}
+			for _, name := range args {
 				a.note("Removed %q from %s", name, env.Path())
 			}
+			return nil
+		},
+	}
+}
+
+func (a *App) renameCmd() *cobra.Command {
+	return &cobra.Command{Use: "rename <old> <new>", Aliases: []string{"mv"}, Short: "Rename a secret", Args: cobra.ExactArgs(2), ValidArgsFunction: a.completeFirstSecret,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			v, env, err := a.target()
+			if err != nil {
+				return err
+			}
+			if err := v.Rename(env, args[0], args[1]); err != nil {
+				return err
+			}
+			a.note("Renamed %q to %q in %s", args[0], args[1], env.Path())
 			return nil
 		},
 	}
@@ -342,7 +381,7 @@ Events are kept after secrets, environments or projects are removed.`,
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "show events for all projects and environments")
 	cmd.Flags().IntVarP(&limit, "limit", "n", 50, "show the N most recent events (0 = all)")
-	cmd.Flags().StringSliceVar(&actions, "action", nil, "only these actions (add, update, remove, reveal, or full names like env.create)")
+	cmd.Flags().StringSliceVar(&actions, "action", nil, "only these actions (add, update, remove, rename, reveal, or full names like env.create)")
 	return cmd
 }
 

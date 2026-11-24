@@ -50,7 +50,7 @@ Listing names, hints and history never prompts.`,
 	)
 	for _, c := range []*cobra.Command{
 		app.addCmd(), app.updateCmd(), app.setCmd(), app.showCmd(), app.cpCmd(),
-		app.rmCmd(), app.lsCmd(), app.historyCmd(), app.exportCmd(), app.runCmd(),
+		app.rmCmd(), app.renameCmd(), app.lsCmd(), app.historyCmd(), app.exportCmd(), app.runCmd(),
 		app.generateCmd(),
 	} {
 		c.GroupID = "secrets"
@@ -60,6 +60,7 @@ Listing names, hints and history never prompts.`,
 		c.GroupID = "context"
 		root.AddCommand(c)
 	}
+	root.AddCommand(app.clipboardClearCmd())
 	return root
 }
 
