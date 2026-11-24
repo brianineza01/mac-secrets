@@ -427,7 +427,7 @@ func exportNameKind(format string) string {
 
 func (a *App) exportCmd() *cobra.Command {
 	var format, prefix string
-	var lower bool
+	var lower, tf bool
 	cmd := &cobra.Command{
 		Use:   "export [key]...",
 		Short: "Print secrets as dotenv, shell, JSON or Terraform tfvars (one Touch ID / password prompt)",
@@ -451,20 +451,9 @@ func (a *App) exportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			type pair struct{ name, val string }
-			var pairs []pair
-			seen := map[string]string{}
-			for _, n := range vault.SortedNames(vals) {
-				outName := applyOutputName(n, prefix, lower)
-				if !exportNameOK(format, outName) {
-					a.note("skipping %q: not a valid %s name", outName, exportNameKind(format))
-					continue
-				}
-				if prev, ok := seen[outName]; ok {
-					return fmt.Errorf("keys %q and %q both map to %q", prev, n, outName)
-				}
-				seen[outName] = n
-				pairs = append(pairs, pair{outName, string(vals[n])})
+			pairs, err := a.mapSecrets(vals, prefix, lower, tf, func(name string) bool { return exportNameOK(format, name) }, exportNameKind(format))
+			if err != nil {
+				return err
 			}
 			var out bytes.Buffer
 			switch format {
@@ -503,6 +492,7 @@ func (a *App) exportCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&format, "format", "f", "dotenv", "output format: dotenv, shell, json, tfvars, tfvars-json")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each name (after --lowercase)")
 	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
+	cmd.Flags().BoolVar(&tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
 	return cmd
 }
 
@@ -513,7 +503,7 @@ func shellQuote(s string) string {
 func (a *App) runCmd() *cobra.Command {
 	var keys []string
 	var prefix string
-	var lower bool
+	var lower, tf bool
 	cmd := &cobra.Command{
 		Use:   "run [flags] -- <command> [args]...",
 		Short: "Run a command with the environment's secrets as env vars (one prompt)",
@@ -534,37 +524,13 @@ func (a *App) runCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mapped := map[string]string{}
-			var order []string
-			seen := map[string]string{}
-			for _, n := range vault.SortedNames(vals) {
-				outName := applyOutputName(n, prefix, lower)
-				// Without --prefix/--lowercase, names pass through unchanged,
-				// including ones a shell would reject. A mapped name has to be
-				// a real environment variable.
-				if (prefix != "" || lower) && !shellIdent.MatchString(outName) {
-					a.note("skipping %q: not a valid environment variable name", outName)
-					continue
-				}
-				if prev, ok := seen[outName]; ok {
-					return fmt.Errorf("keys %q and %q both map to %q", prev, n, outName)
-				}
-				seen[outName] = n
-				mapped[outName] = string(vals[n])
-				order = append(order, outName)
+			pairs, err := a.mapSecrets(vals, prefix, lower, tf, func(name string) bool {
+				return (prefix == "" && !lower) || shellIdent.MatchString(name)
+			}, "environment variable")
+			if err != nil {
+				return err
 			}
-			// Drop inherited variables the secrets replace: with duplicate
-			// entries, getenv in the child usually returns the first (stale) one.
-			var environ []string
-			for _, kv := range a.Environ() {
-				name, _, _ := strings.Cut(kv, "=")
-				if _, ok := mapped[name]; !ok {
-					environ = append(environ, kv)
-				}
-			}
-			for _, n := range order {
-				environ = append(environ, n+"="+mapped[n])
-			}
+			environ := mergeEnvironment(a.Environ(), pairs)
 			a.Close()
 			return a.Exec(path, args, environ)
 		},
@@ -572,6 +538,7 @@ func (a *App) runCmd() *cobra.Command {
 	cmd.Flags().StringSliceVarP(&keys, "key", "k", nil, "only inject these keys (default: all)")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each variable name (after --lowercase)")
 	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
+	cmd.Flags().BoolVar(&tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
 	return cmd
 }
 

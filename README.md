@@ -89,6 +89,46 @@ if the clipboard has not changed in the meantime. Use `--clear-after 2m` to
 change the delay, or `--clear-after 0` to disable clearing. The
 `MAC_SECRETS_CLIP_TIME` environment variable sets the default; the flag wins.
 
+### Sessions
+
+Open a new shell containing the selected environment's secrets:
+
+```sh
+mac-secrets -p myapp -e dev shell
+pnpm dev
+exit
+```
+
+Alternatively, enable the shell hook in `~/.zshrc` or `~/.bashrc`:
+
+```sh
+eval "$(mac-secrets hook zsh)"   # zsh
+# or: eval "$(mac-secrets hook bash)"   # bash
+```
+
+After restarting the shell or evaluating the appropriate line, load secrets
+into the current shell, optionally including Terraform variables, and remove
+those variables when finished:
+
+```sh
+mac-secrets inject --tf
+terraform plan
+mac-secrets eject
+```
+
+Both session commands accept `-k KEY`, `--prefix` and `--lowercase`; use
+`-p` and `-e` to select a project and environment. Re-injecting removes the
+previously injected names. A nested `shell` also inherits the outer session's
+variables. Fish is not yet supported for in-place injection.
+
+`MAC_SECRETS_SESSION` contains the active `project/env` and can be shown in
+your prompt, for example with zsh `RPROMPT='${MAC_SECRETS_SESSION}'` or a
+Starship `env_var` module.
+
+Shell variables are inherited by every process started from the shell and can
+be read by same-user processes (for example, with `ps eww`). mac-secrets never
+writes session variables to disk; closing the terminal ends the session.
+
 ### Using secrets in programs
 
 `export` and `run` decrypt every secret in the environment (or the keys you
@@ -106,6 +146,7 @@ mac-secrets run -k DATABASE_URL -- psql
 mac-secrets run --prefix TF_VAR_ --lowercase -- terraform apply
 ```
 
+`--tf` also adds a `TF_VAR_` copy using the lowercase original secret name.
 `--prefix` is prepended to each output name. `--lowercase` lowercases the
 secret's own name first, so `DB_PASSWORD` becomes `TF_VAR_db_password`. A
 result that is not valid for the format is skipped with a warning: shell and
@@ -327,7 +368,7 @@ upgrade, and `internal/keychain` is the only package that would change.
   denormalised so history survives removal of a project or environment.
   Actions: `project.create/remove`, `env.create/remove`,
   `secret.add/update/remove/rename/reveal`. The detail column records whether a
-  reveal was a `show`, `copy`, `export` or `run`.
+  reveal was a `show`, `copy`, `export`, `run`, `shell` or `inject`.
 - `meta(key, value)` holds the master key id, the key check value and the
   saved context.
 

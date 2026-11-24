@@ -447,6 +447,16 @@ func (v *Vault) Reveal(env store.Env, names []string, purpose string) (map[strin
 }
 
 func revealReason(env store.Env, secrets []store.Secret, purpose string) string {
+	if purpose == "shell" || purpose == "inject" {
+		verb, suffix := "load", " into a shell"
+		if purpose == "inject" {
+			verb, suffix = "inject", " into this shell"
+		}
+		if len(secrets) == 1 {
+			return fmt.Sprintf("%s secret %q from %s%s", verb, secrets[0].Name, env.Path(), suffix)
+		}
+		return fmt.Sprintf("%s %d secrets from %s%s", verb, len(secrets), env.Path(), suffix)
+	}
 	verb := map[string]string{"copy": "copy", "show": "reveal", "export": "export", "run": "inject"}[purpose]
 	if verb == "" {
 		verb = "reveal"

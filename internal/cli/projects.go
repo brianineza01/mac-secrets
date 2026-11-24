@@ -312,6 +312,13 @@ func (a *App) statusCmd() *cobra.Command {
 				fmt.Fprintf(tw, "Active:\t%s (%d secret(s))\n", env.Path(), env.SecretCount)
 			}
 
+			if session := a.Getenv(EnvSession); session != "" {
+				if injected := a.Getenv(EnvInjected); injected != "" || environmentHas(a.Environ(), EnvInjected) {
+					fmt.Fprintf(tw, "Session:\t%s (%d injected)\n", session, len(strings.Fields(injected)))
+				} else {
+					fmt.Fprintf(tw, "Session:\t%s\n", session)
+				}
+			}
 			total, _ := v.Store.CountSecrets()
 			fmt.Fprintf(tw, "Secrets (all projects):\t%d\n", total)
 
