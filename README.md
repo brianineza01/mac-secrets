@@ -162,6 +162,11 @@ Vault page) also updates the context used by later CLI commands.
 Shell sessions and process injection still run in your terminal with `shell`,
 `inject` or `run`.
 
+Each environment's unlock policy and lock state sit above its secrets, with a
+live countdown while it is unlocked. **Lock now**, **Unlock for…** and **Change
+policy** manage it there, and the sidebar offers **Lock all**. Unlocks and
+policy changes show the Touch ID sheet; locking never does.
+
 The server binds **127.0.0.1 only**, on a random port unless `--port` is given.
 The terminal prints a login URL containing a random 256-bit token. Opening it
 exchanges the token once for an HttpOnly, SameSite=Strict session cookie,

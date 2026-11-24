@@ -10,6 +10,7 @@ import {
   ActivityIcon, DiceIcon, FingerprintIcon, FolderIcon, KeyIcon, LayersIcon, LockIcon, MoreIcon, PlusIcon, ShieldIcon, StarIcon, TransferIcon,
 } from '../icons'
 import { useVault, type View } from '../vault'
+import { LockAllRow, LockMark } from './Access'
 import { FormDialog } from './FormDialog'
 
 const NAV: { view: View; label: string; icon: React.ReactNode }[] = [
@@ -94,6 +95,7 @@ export function Sidebar() {
                     <LayersIcon />
                     <span className="tree-env-name">{env.name}</span>
                     {isDefault && <StarIcon className="default-star" aria-label="Default context" />}
+                    <LockMark env={env} />
                     <span className="count">{env.secret_count}</span>
                   </button>
                 )
@@ -107,6 +109,8 @@ export function Sidebar() {
           ))}
         </nav>
       </div>
+
+      <LockAllRow />
 
       <footer className="sidebar-foot">
         <FingerprintIcon />

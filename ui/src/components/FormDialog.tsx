@@ -3,6 +3,8 @@ import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, 
 import { useState, type FormEvent } from 'react'
 import { XIcon } from '../icons'
 import { errorMessage } from '../vault'
+import { CONFIRM_ON_MAC, usePrompting } from '../prompt'
+import { PromptStatus } from './Prompt'
 
 type Props = {
   open: boolean
@@ -12,13 +14,16 @@ type Props = {
   icon?: React.ReactNode
   submitLabel: string
   wide?: boolean
+  canSubmit?: boolean
+  finalFocus?: () => HTMLElement | null
   onSubmit: (data: FormData, form: HTMLFormElement) => Promise<void>
   children: React.ReactNode
 }
 
-export function FormDialog({ open, onOpenChange, title, description, icon, submitLabel, wide, onSubmit, children }: Props) {
+export function FormDialog({ open, onOpenChange, title, description, icon, submitLabel, wide, canSubmit = true, finalFocus, onSubmit, children }: Props) {
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
+  const waiting = usePrompting(pending)
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -47,7 +52,7 @@ export function FormDialog({ open, onOpenChange, title, description, icon, submi
       }}
     >
       <DialogBackdrop />
-      <DialogContent className={wide ? 'form-dialog wide' : 'form-dialog'}>
+      <DialogContent className={wide ? 'form-dialog wide' : 'form-dialog'} finalFocus={finalFocus}>
         <header className="dialog-head">
           {icon && <span className="dialog-icon">{icon}</span>}
           <div>
@@ -58,10 +63,11 @@ export function FormDialog({ open, onOpenChange, title, description, icon, submi
         <form className="stack" onSubmit={submit} autoComplete="off">
           {children}
           {error && <p className="form-error" role="alert">{error}</p>}
+          <PromptStatus waiting={waiting} />
           <div className="dialog-actions">
             <DialogClose>Cancel</DialogClose>
-            <Button type="submit" data-variant="solid" disabled={pending}>
-              {pending ? 'Waiting for approval…' : submitLabel}
+            <Button type="submit" data-variant="solid" disabled={pending || !canSubmit}>
+              {waiting ? CONFIRM_ON_MAC : submitLabel}
             </Button>
           </div>
         </form>

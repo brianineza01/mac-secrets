@@ -5,6 +5,8 @@ export type Env = {
   name: string
   created_at: string
   secret_count: number
+  unlock_ttl_seconds: number
+  unlocked_until: string | null
 }
 
 export type Project = {
@@ -59,6 +61,18 @@ export class ApiError extends Error {
 
 let csrf = ''
 
+const READ_PATHS = new Set(['reveal', 'copy', 'export'])
+type ReadListener = (body: Record<string, unknown>) => void
+const readListeners = new Set<ReadListener>()
+
+// A first read in a timed environment unlocks it, so listeners can refresh lock state.
+export function onRead(listener: ReadListener) {
+  readListeners.add(listener)
+  return () => {
+    readListeners.delete(listener)
+  }
+}
+
 export function setCsrf(token: string) {
   csrf = token
 }
@@ -72,8 +86,21 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   const response = await fetch('/api/' + path, init)
   const result = await response.json().catch(() => ({}))
   if (!response.ok) throw new ApiError(result.error || `Request failed (${response.status})`, response.status)
+  if (method === 'POST' && READ_PATHS.has(path)) readListeners.forEach((listener) => listener((body ?? {}) as Record<string, unknown>))
   return result as T
 }
+
+export const setUnlockPolicy = (sel: Selection, unlock: string) =>
+  api<Env>('environments/policy', 'POST', { ...sel, unlock })
+
+export const unlockEnvironment = (sel: Selection, length?: string) =>
+  api<{ unlocked_until: string }>('environments/unlock', 'POST', length ? { ...sel, for: length } : sel)
+
+export const lockEnvironment = (sel: Selection) =>
+  api<{ locked: string[] }>('environments/lock', 'POST', sel)
+
+export const lockAllEnvironments = () =>
+  api<{ locked: string[] }>('environments/lock', 'POST', { all: true })
 
 export const query = (params: Record<string, string | boolean | number>) =>
   new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString()

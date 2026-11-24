@@ -9,8 +9,11 @@ import { Textarea } from '@ui-sdk/react/textarea'
 import { toast } from '@ui-sdk/react/toast'
 import { useMemo, useState } from 'react'
 import { api, splitList, type ImportResult } from '../api'
+import { LockBadge } from '../components/Access'
 import { Empty, PageHeader, Panel } from '../components/Page'
+import { PromptStatus } from '../components/Prompt'
 import { DownloadIcon, FolderIcon, LayersIcon, UploadIcon } from '../icons'
+import { CONFIRM_ON_MAC, usePrompting } from '../prompt'
 import { errorMessage, useVault } from '../vault'
 
 const EXPORT_FORMATS = [
@@ -69,6 +72,7 @@ function ExportPanel() {
   const [lowercase, setLowercase] = useState(false)
   const [tf, setTf] = useState(false)
   const [pending, setPending] = useState(false)
+  const waiting = usePrompting(pending)
 
   async function run() {
     const req = { ...selection, format, prefix, names: splitList(names), lowercase, tf }
@@ -109,7 +113,8 @@ function ExportPanel() {
         <Toggle label="Lowercase names" help="Useful for Terraform variables." checked={lowercase} onCheckedChange={setLowercase} />
         <Toggle label="Add TF_VAR_ copies" help="Each key also appears as TF_VAR_<name>." checked={tf} onCheckedChange={setTf} />
         <div className="row end">
-          <Button data-variant="solid" disabled={pending} onClick={run}><DownloadIcon />{pending ? 'Waiting for approval…' : 'Reveal export'}</Button>
+          <PromptStatus waiting={waiting} />
+          <Button data-variant="solid" disabled={pending} onClick={run}><DownloadIcon />{waiting ? CONFIRM_ON_MAC : 'Reveal export'}</Button>
         </div>
       </div>
       <aside className="callout">
@@ -138,6 +143,7 @@ function ImportPanel() {
   const [noHint, setNoHint] = useState(false)
   const [plan, setPlan] = useState<{ key: string; result: ImportResult } | null>(null)
   const [pending, setPending] = useState(false)
+  const waiting = usePrompting(pending)
   const filename = files[0]?.name ?? ''
 
   const request = useMemo(() => ({
@@ -240,7 +246,7 @@ function ImportPanel() {
         <div className="stack tight">
           <Button disabled={pending || !text.trim()} onClick={preview}>{pending && !reviewed ? 'Checking…' : 'Preview dry run'}</Button>
           <Button data-variant="solid" disabled={pending || !reviewed} onClick={apply}>
-            {pending && reviewed ? 'Waiting for approval…' : `Apply to ${selection.env}`}
+            {waiting && reviewed ? CONFIRM_ON_MAC : `Apply to ${selection.env}`}
           </Button>
         </div>
       </aside>
@@ -258,7 +264,7 @@ function PlanGroup({ label, tone, names }: { label: string; tone: string; names:
 }
 
 export function TransferView() {
-  const { selection } = useVault()
+  const { selection, currentEnv } = useVault()
   if (!selection.project || !selection.env) {
     return (
       <div className="page">
@@ -270,7 +276,7 @@ export function TransferView() {
   return (
     <div className="page">
       <PageHeader
-        eyebrow={<><FolderIcon />{selection.project}<span className="sep">/</span><LayersIcon />{selection.env}</>}
+        eyebrow={<><FolderIcon />{selection.project}<span className="sep">/</span><LayersIcon />{selection.env}<LockBadge env={currentEnv} /></>}
         title="Import & export"
         description="Move secrets in and out as dotenv, JSON, shell or Terraform files. Files you export or import are plaintext."
       />

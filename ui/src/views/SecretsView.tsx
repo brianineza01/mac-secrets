@@ -9,13 +9,16 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { copyOnMac, removeEnvironment, saveDefault } from '../actions'
 import { api, formatDate, query, relativeTime, type Secret } from '../api'
+import { AccessStrip } from '../components/Access'
 import { Empty, PageHeader, Panel, Stat } from '../components/Page'
+import { PromptStatus } from '../components/Prompt'
 import { RenameDialog, SecretDialog, type SecretTarget } from '../components/SecretDialogs'
-import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, LayersIcon, MoreIcon, PlusIcon, SearchIcon, StarIcon, TrashIcon } from '../icons'
+import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, LayersIcon, MoreIcon, PlusIcon, SearchIcon, SpinnerIcon, StarIcon, TrashIcon } from '../icons'
+import { CONFIRM_DETAIL, usePrompting } from '../prompt'
 import { errorMessage, useVault } from '../vault'
 
 export function SecretsView() {
-  const { selection, projects, status, refresh, reveal, hide, clearAfter, setView } = useVault()
+  const { selection, projects, status, currentEnv, refresh, reveal, hide, clearAfter, setView } = useVault()
   const [secrets, setSecrets] = useState<Secret[]>([])
   const [loading, setLoading] = useState(false)
   const [showRemoved, setShowRemoved] = useState(false)
@@ -23,6 +26,8 @@ export function SecretsView() {
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [editing, setEditing] = useState<SecretTarget | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
+  const [busy, setBusy] = useState('')
+  const waiting = usePrompting(busy !== '')
   const hasContext = Boolean(selection.project && selection.env)
   const project = projects.find((p) => p.name === selection.project)
   const isDefault = status?.saved_context.project === selection.project && status?.saved_context.env === selection.env
@@ -79,6 +84,17 @@ export function SecretsView() {
       })
     } catch (error) {
       toast.error(errorMessage(error))
+    }
+  }
+
+  // Reads can show the Touch ID sheet, so the pressed button stays marked until the request resolves.
+  async function read(key: string, run: () => Promise<unknown>) {
+    if (busy) return
+    setBusy(key)
+    try {
+      await run()
+    } finally {
+      setBusy('')
     }
   }
 
@@ -140,6 +156,8 @@ export function SecretsView() {
         }
       />
 
+      {currentEnv && <AccessStrip env={currentEnv} />}
+
       <div className="stats">
         <Stat icon={<KeyIcon />} label="In this environment" value={activeCount} hint={`${project?.environments.length ?? 0} environments in ${selection.project}`} />
         <Stat icon={<FolderIcon />} label="In this project" value={project?.secret_count ?? 0} hint={`${projects.length} project${projects.length === 1 ? '' : 's'} in the vault`} />
@@ -161,6 +179,7 @@ export function SecretsView() {
               <TrashIcon />Remove {checked.size}
             </Button>
           )}
+          <PromptStatus waiting={waiting} className="grow" />
         </div>
 
         {visible.length === 0 ? (
@@ -218,16 +237,28 @@ export function SecretsView() {
                       {!secret.removed_at && (
                         <div className="row-actions">
                           <Tooltip>
-                            <TooltipTrigger aria-label={`Reveal ${secret.name}`} className="icon-button ghost" onClick={() => revealSecret(secret.name)}>
-                              <EyeIcon />
+                            <TooltipTrigger
+                              aria-label={`Reveal ${secret.name}`}
+                              className="icon-button ghost"
+                              aria-busy={busy === `reveal:${secret.name}` || undefined}
+                              data-pending={waiting && busy === `reveal:${secret.name}` ? '' : undefined}
+                              onClick={() => read(`reveal:${secret.name}`, () => revealSecret(secret.name))}
+                            >
+                              {waiting && busy === `reveal:${secret.name}` ? <SpinnerIcon className="spin" /> : <EyeIcon />}
                             </TooltipTrigger>
-                            <TooltipContent>Reveal for 30 seconds</TooltipContent>
+                            <TooltipContent>{waiting && busy === `reveal:${secret.name}` ? CONFIRM_DETAIL : 'Reveal for 30 seconds'}</TooltipContent>
                           </Tooltip>
                           <Tooltip>
-                            <TooltipTrigger aria-label={`Copy ${secret.name}`} className="icon-button ghost" onClick={() => copyOnMac(selection, secret.name, clearAfter)}>
-                              <CopyIcon />
+                            <TooltipTrigger
+                              aria-label={`Copy ${secret.name}`}
+                              className="icon-button ghost"
+                              aria-busy={busy === `copy:${secret.name}` || undefined}
+                              data-pending={waiting && busy === `copy:${secret.name}` ? '' : undefined}
+                              onClick={() => read(`copy:${secret.name}`, () => copyOnMac(selection, secret.name, clearAfter))}
+                            >
+                              {waiting && busy === `copy:${secret.name}` ? <SpinnerIcon className="spin" /> : <CopyIcon />}
                             </TooltipTrigger>
-                            <TooltipContent>Copy on Mac, auto-clears</TooltipContent>
+                            <TooltipContent>{waiting && busy === `copy:${secret.name}` ? CONFIRM_DETAIL : 'Copy on Mac, auto-clears'}</TooltipContent>
                           </Tooltip>
                           <Menu
                             onAction={(value) => {

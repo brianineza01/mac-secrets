@@ -1,6 +1,6 @@
 import { confirm } from '@ui-sdk/react/alert-dialog'
 import { toast } from '@ui-sdk/react/toast'
-import { api, ApiError, type Selection } from './api'
+import { api, ApiError, lockAllEnvironments, lockEnvironment, type Selection } from './api'
 import { errorMessage } from './vault'
 
 async function removeWithForce(
@@ -70,6 +70,32 @@ export async function copyOnMac(sel: Selection, name: string, clearAfter: string
     toast.success(`Copied ${name} on your Mac`, {
       description: /^0+[a-z]*$/.test(clearAfter) ? 'Clipboard clearing is off.' : `Clears in ${clearAfter} if unchanged.`,
     })
+  } catch (error) {
+    toast.error(errorMessage(error))
+  }
+}
+
+export async function lockNow(sel: Selection, sync: () => Promise<void>) {
+  const path = `${sel.project}/${sel.env}`
+  try {
+    const { locked } = await lockEnvironment(sel)
+    await sync()
+    if (locked.length) toast.success(`Locked ${path}`, { description: 'The next reveal, copy or export asks for Touch ID again.' })
+    else toast.info(`${path} was already locked`)
+  } catch (error) {
+    toast.error(errorMessage(error))
+  }
+}
+
+export async function lockAll(sync: () => Promise<void>) {
+  try {
+    const { locked } = await lockAllEnvironments()
+    await sync()
+    if (locked.length) {
+      toast.success(`Locked ${locked.length} environment${locked.length === 1 ? '' : 's'}`, { description: locked.join(', ') })
+    } else {
+      toast.info('Nothing was unlocked')
+    }
   } catch (error) {
     toast.error(errorMessage(error))
   }

@@ -2,15 +2,20 @@ import { Button } from '@ui-sdk/react/button'
 import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field'
 import { Input } from '@ui-sdk/react/input'
 import { toast } from '@ui-sdk/react/toast'
-import { removeEnvironment, removeProject, saveDefault } from '../actions'
+import { useState } from 'react'
+import { lockNow, removeEnvironment, removeProject, saveDefault } from '../actions'
 import { api, formatDate } from '../api'
+import { AccessCell, PolicyDialog } from '../components/Access'
 import { PageHeader, Panel, Stat } from '../components/Page'
 import { FingerprintIcon, FolderIcon, KeyIcon, LockIcon, StarIcon, TerminalIcon, TrashIcon } from '../icons'
+import { pathOf } from '../locks'
 import { errorMessage, useVault } from '../vault'
 
 export function VaultView() {
-  const { status, projects, refresh, clearAfter, setClearAfter, select, setView } = useVault()
+  const { status, projects, refresh, syncLocks, clearAfter, setClearAfter, select, setView } = useVault()
+  const [policy, setPolicy] = useState({ path: '', open: false })
   const saved = status?.saved_context
+  const policyEnv = projects.flatMap((p) => p.environments).find((e) => pathOf(e) === policy.path) ?? null
   const envCount = projects.reduce((n, p) => n + p.environments.length, 0)
 
   async function initialize() {
@@ -79,7 +84,7 @@ export function VaultView() {
         <div className="table-scroll">
           <table className="table">
             <thead>
-              <tr><th>Project</th><th>Environment</th><th>Secrets</th><th>Created</th><th className="col-actions"><span className="visually-hidden">Actions</span></th></tr>
+              <tr><th>Project</th><th>Environment</th><th>Secrets</th><th>Access</th><th className="col-created">Created</th><th className="col-actions"><span className="visually-hidden">Actions</span></th></tr>
             </thead>
             <tbody>
               {projects.flatMap((p) => [
@@ -87,7 +92,8 @@ export function VaultView() {
                   <td><span className="cell-icon"><FolderIcon /><strong>{p.name}</strong></span></td>
                   <td className="muted">{p.environments.length} environment{p.environments.length === 1 ? '' : 's'}</td>
                   <td>{p.secret_count}</td>
-                  <td className="muted">{formatDate(p.created_at)}</td>
+                  <td />
+                  <td className="muted col-created">{formatDate(p.created_at)}</td>
                   <td className="col-actions">
                     <Button data-variant="destructive" onClick={() => removeProject(p.name, () => refresh())}><TrashIcon />Remove project</Button>
                   </td>
@@ -102,7 +108,8 @@ export function VaultView() {
                         {isDefault && <span className="badge accent"><StarIcon />Default</span>}
                       </td>
                       <td>{e.secret_count}</td>
-                      <td className="muted">{formatDate(e.created_at)}</td>
+                      <td><AccessCell env={e} onChangePolicy={() => setPolicy({ path: pathOf(e), open: true })} onLock={() => lockNow({ project: p.name, env: e.name }, () => syncLocks())} /></td>
+                      <td className="muted col-created">{formatDate(e.created_at)}</td>
                       <td className="col-actions">
                         <div className="row-actions">
                           {!isDefault && <Button className="ghost" onClick={() => saveDefault({ project: p.name, env: e.name }, () => refresh())}>Make default</Button>}
@@ -117,6 +124,13 @@ export function VaultView() {
           </table>
         </div>
       </Panel>
+
+      <PolicyDialog
+        env={policyEnv}
+        open={policy.open}
+        onClose={() => setPolicy((current) => ({ ...current, open: false }))}
+        returnFocus={() => document.querySelector<HTMLElement>(`[data-policy-for="${CSS.escape(policy.path)}"]`)}
+      />
     </div>
   )
 }

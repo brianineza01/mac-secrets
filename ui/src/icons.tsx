@@ -45,3 +45,5 @@ export const ClockIcon = icon(<><circle cx="12" cy="12" r="9" /><path d="M12 7v5
 export const TagIcon = icon(<><path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9Z" /><circle cx="7.5" cy="7.5" r="1.2" fill="currentColor" /></>)
 export const FingerprintIcon = icon(<><path d="M12 11v3a8 8 0 0 1-1.5 4.7" /><path d="M8 13a4 4 0 0 1 8 0v1a12 12 0 0 1-.6 3.8" /><path d="M5 15.5V13a7 7 0 0 1 12.2-4.7" /><path d="M19 12.5V13c0 2-.3 3.9-.9 5.6" /></>)
 export const TerminalIcon = icon(<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M13 15h4" /></>)
+export const UnlockIcon = icon(<><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.4-2.1" /></>)
+export const SpinnerIcon = icon(<path d="M21 12a9 9 0 1 1-6.2-8.6" />)
