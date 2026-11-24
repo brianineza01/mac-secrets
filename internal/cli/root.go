@@ -60,7 +60,7 @@ Listing names, hints and history never prompts.`,
 		c.GroupID = "context"
 		root.AddCommand(c)
 	}
-	root.AddCommand(app.clipboardClearCmd(), app.injectScriptCmd())
+	root.AddCommand(app.uiCmd(), app.clipboardClearCmd(), app.injectScriptCmd())
 	return root
 }
 

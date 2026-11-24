@@ -51,6 +51,7 @@ type App struct {
 	Sleep                func(time.Duration)
 	LookPath             func(string) (string, error)
 	Exec                 func(path string, argv, env []string) error
+	OpenBrowser          func(string) error
 
 	Auth auth.Authenticator
 	Keys keychain.Store
@@ -84,6 +85,7 @@ func NewApp() *App {
 		Sleep:                time.Sleep,
 		LookPath:             exec.LookPath,
 		Exec:                 syscall.Exec,
+		OpenBrowser:          openBrowser,
 		Auth:                 auth.New(),
 		Keys:                 keychain.New(),
 	}

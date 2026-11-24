@@ -457,7 +457,8 @@ func revealReason(env store.Env, secrets []store.Secret, purpose string) string 
 		}
 		return fmt.Sprintf("%s %d secrets from %s%s", verb, len(secrets), env.Path(), suffix)
 	}
-	verb := map[string]string{"copy": "copy", "show": "reveal", "export": "export", "run": "inject"}[purpose]
+	verb := map[string]string{"copy": "copy", "show": "reveal", "export": "export", "run": "inject",
+		"ui-show": "reveal", "ui-copy": "copy", "ui-export": "export"}[purpose]
 	if verb == "" {
 		verb = "reveal"
 	}
