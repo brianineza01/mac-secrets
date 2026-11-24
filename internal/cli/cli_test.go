@@ -550,3 +550,277 @@ func TestClipboardHelperArguments(t *testing.T) {
 		t.Fatalf("helper args: %q", got)
 	}
 }
+
+func TestImportNewOverwriteConflictAndDryRun(t *testing.T) {
+	h := newHarness(t)
+	_, stderr, err := h.run("API_KEY=sk-live-0123456789\nDB=postgres\n", "import")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.auth.Reasons) != 0 {
+		t.Fatalf("new keys prompted: %v", h.auth.Reasons)
+	}
+	if !strings.Contains(stderr, "Imported 2 new, updated 0, skipped 0 into default/default") {
+		t.Fatalf("stderr = %q", stderr)
+	}
+	if got := h.ok("", "show", "API_KEY"); got != "sk-live-0123456789" {
+		t.Fatalf("API_KEY = %q", got)
+	}
+
+	h.auth.Reasons = nil
+	_, stderr, err = h.run("API_KEY=new-value\nOTHER=fresh\n", "import", "--overwrite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.auth.Reasons) != 1 || h.auth.Reasons[0] != "overwrite 1 secret in default/default" {
+		t.Fatalf("prompts = %q", h.auth.Reasons)
+	}
+	if !strings.Contains(stderr, "Imported 1 new, updated 1, skipped 0 into default/default") {
+		t.Fatalf("stderr = %q", stderr)
+	}
+	if got := h.ok("", "show", "API_KEY"); got != "new-value" {
+		t.Fatalf("overwritten = %q", got)
+	}
+	if got := h.ok("", "show", "OTHER"); got != "fresh" {
+		t.Fatalf("added = %q", got)
+	}
+
+	// a refused overwrite writes neither the update nor the new key
+	h.auth.Err = auth.ErrCanceled
+	h.auth.Reasons = nil
+	if _, _, err := h.run("API_KEY=nope\nNEVER=1\n", "import", "--overwrite"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "canceled") {
+		t.Fatalf("refused: %v", err)
+	}
+	if len(h.auth.Reasons) != 1 {
+		t.Fatalf("refused prompts = %q", h.auth.Reasons)
+	}
+	h.auth.Err = nil
+	if got := h.ok("", "show", "API_KEY"); got != "new-value" {
+		t.Fatalf("refused changed API_KEY to %q", got)
+	}
+	h.fail("not found", "show", "NEVER")
+
+	// conflicts abort before any write and do not prompt
+	h.auth.Reasons = nil
+	if _, _, err := h.run("API_KEY=again\nALSO=1\n", "import"); err == nil || !strings.Contains(err.Error(), "API_KEY") {
+		t.Fatalf("conflict: %v", err)
+	}
+	if len(h.auth.Reasons) != 0 {
+		t.Fatalf("conflict prompted: %v", h.auth.Reasons)
+	}
+	if got := h.ok("", "show", "API_KEY"); got != "new-value" {
+		t.Fatalf("conflict changed API_KEY to %q", got)
+	}
+	h.fail("not found", "show", "ALSO")
+
+	h.auth.Reasons = nil
+	_, stderr, err = h.run("API_KEY=ghost\nDRY=1\n", "import", "--overwrite", "--dry-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.auth.Reasons) != 0 {
+		t.Fatalf("dry run prompted: %v", h.auth.Reasons)
+	}
+	for _, want := range []string{"would update API_KEY", "would add DRY", "Imported 1 new, updated 1, skipped 0 into default/default (dry run)"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("dry run stderr missing %q:\n%s", want, stderr)
+		}
+	}
+	if got := h.ok("", "show", "API_KEY"); got != "new-value" {
+		t.Fatalf("dry run wrote %q", got)
+	}
+	h.fail("not found", "show", "DRY")
+}
+
+func TestImportFlags(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "KEEP", "old")
+	_, stderr, err := h.run("KEEP=new\nNEW=1\n", "import", "--skip-existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.auth.Reasons) != 0 {
+		t.Fatalf("skip-existing prompted: %v", h.auth.Reasons)
+	}
+	if got := h.ok("", "show", "KEEP"); got != "old" {
+		t.Fatalf("skip-existing overwrote: %q", got)
+	}
+	if !strings.Contains(stderr, "Imported 1 new, updated 0, skipped 1") {
+		t.Fatalf("stderr = %q", stderr)
+	}
+
+	h.ok("TF_VAR_DB=postgres\n", "import", "--strip-prefix", "TF_VAR_")
+	if got := h.ok("", "show", "DB"); got != "postgres" {
+		t.Fatalf("strip = %q", got)
+	}
+	h.ok("X=1\n", "import", "--prefix", "APP_")
+	if got := h.ok("", "show", "APP_X"); got != "1" {
+		t.Fatalf("prefix = %q", got)
+	}
+
+	h.env["HOME"] = "/Users/me"
+	h.ok("A=hello\nB=$A\nC=${HOME}/x\nD='${HOME}'\nE=${MISSING:-fallback}\n", "import", "--expand")
+	for k, want := range map[string]string{"A": "hello", "B": "hello", "C": "/Users/me/x", "D": "${HOME}", "E": "fallback"} {
+		if got := h.ok("", "show", k); got != want {
+			t.Errorf("expand %s = %q, want %q", k, got, want)
+		}
+	}
+	h2 := newHarness(t)
+	h2.ok("A=hello\nB=$A\n", "import")
+	if got := h2.ok("", "show", "B"); got != "$A" {
+		t.Fatalf("expand default off: %q", got)
+	}
+
+	_, stderr, err = h.run("DUP=1\nDUP=2\n", "import")
+	if err != nil || !strings.Contains(stderr, `warning: "DUP" defined again`) {
+		t.Fatalf("duplicate: %v %q", err, stderr)
+	}
+	if got := h.ok("", "show", "DUP"); got != "2" {
+		t.Fatalf("last duplicate = %q", got)
+	}
+
+	if _, _, err := h.run("GOOD=1\nbad key=2\n", "import"); err == nil {
+		t.Fatal("invalid key imported")
+	}
+	h.fail("not found", "show", "GOOD")
+	_, stderr, err = h.run("GOOD=1\nbad key=2\n", "import", "--skip-invalid")
+	if err != nil || !strings.Contains(stderr, "invalid key") {
+		t.Fatalf("skip invalid key: %v %q", err, stderr)
+	}
+	if got := h.ok("", "show", "GOOD"); got != "1" {
+		t.Fatalf("GOOD = %q", got)
+	}
+
+	src := "good = \"ok\"\ncount = 1\n"
+	if _, _, err := h.run(src, "import", "--format", "tfvars"); err == nil {
+		t.Fatal("non-string tfvars imported")
+	}
+	h.fail("not found", "show", "good")
+	_, stderr, err = h.run(src, "import", "--format", "tfvars", "--skip-invalid")
+	if err != nil || !strings.Contains(stderr, "skipping \"count\"") {
+		t.Fatalf("skip non-string: %v %q", err, stderr)
+	}
+	if got := h.ok("", "show", "good"); got != "ok" {
+		t.Fatalf("good = %q", got)
+	}
+	if _, _, err := h.run("resource \"x\" \"y\" {\n  a = \"b\"\n}\n", "import", "--format", "tfvars", "--skip-invalid"); err == nil || !strings.Contains(err.Error(), "blocks") {
+		t.Fatalf("block: %v", err)
+	}
+
+	h.ok("API_KEY=sk-live-0123456789\n", "import", "--no-hint", "--overwrite")
+	if out := h.ok("", "ls", "--long"); strings.Contains(out, "sk-") {
+		t.Fatalf("hint stored:\n%s", out)
+	}
+
+	if _, _, err := h.run("A=1\n", "import", "--format", "json", "--expand"); err == nil || !strings.Contains(err.Error(), "--expand") {
+		t.Fatalf("expand on json: %v", err)
+	}
+}
+
+func TestImportAutoFormat(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	tf := filepath.Join(dir, "secrets.auto.tfvars")
+	if err := os.WriteFile(tf, []byte("FROM_TF = \"yes\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	js := filepath.Join(dir, "secrets.tfvars.json")
+	if err := os.WriteFile(js, []byte("{\"FROM_JSON\": \"yes\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envf := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envf, []byte("FROM_DOTENV=yes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.ok("", "import", tf)
+	h.ok("", "import", js)
+	h.ok("", "import", envf)
+	h.ok("FROM_STDIN=yes\n", "import", "-")
+	for _, k := range []string{"FROM_TF", "FROM_JSON", "FROM_DOTENV", "FROM_STDIN"} {
+		if got := h.ok("", "show", k); got != "yes" {
+			t.Errorf("%s = %q", k, got)
+		}
+	}
+}
+
+func TestExportImportRoundTrip(t *testing.T) {
+	h := newHarness(t)
+	values := map[string]string{
+		"PLAIN":   "hello",
+		"QUOTED":  "it's \"quoted\" $HOME `tick`",
+		"MULTI":   "line1\nline2",
+		"DOLLAR":  "cost is ${PRICE}",
+		"PERCENT": "name %{if}",
+		"EMPTY":   "",
+		"SPACED":  "  x  ",
+		"UNICODE": "café",
+		"SLASH":   `a\b`,
+		"ANGLE":   "<tag>&",
+	}
+	var keys []string
+	for k := range values {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		h.ok("", "add", k, values[k])
+	}
+	for _, format := range []string{"dotenv", "json", "tfvars", "tfvars-json"} {
+		out := h.ok("", "export", "-f", format)
+		envName := "rt" + strings.ReplaceAll(format, "-", "")
+		h.ok("", "env", "add", envName)
+		before := len(h.auth.Reasons)
+		_, stderr, err := h.run(out, "-e", envName, "import", "--format", format)
+		if err != nil {
+			t.Fatalf("%s import: %v\nstderr %s\nexport:\n%s", format, err, stderr, out)
+		}
+		if len(h.auth.Reasons) != before {
+			t.Fatalf("%s import prompted: %v", format, h.auth.Reasons[before:])
+		}
+		for _, k := range keys {
+			if got := h.ok("", "-e", envName, "show", k); got != values[k] {
+				t.Errorf("%s %s = %q, want %q\nexport:\n%s", format, k, got, values[k], out)
+			}
+		}
+	}
+}
+
+func TestPrefixAndLowercase(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "DB_PASSWORD", "s3cret")
+	h.ok("", "add", "API_KEY", "k")
+	h.ok("", "add", "my.key", "dotted")
+
+	out, stderr, err := h.run("", "export", "-f", "shell", "--prefix", "TF_VAR_", "--lowercase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "export TF_VAR_api_key='k'\nexport TF_VAR_db_password='s3cret'\n" {
+		t.Fatalf("shell = %q", out)
+	}
+	if !strings.Contains(stderr, "skipping \"TF_VAR_my.key\"") {
+		t.Fatalf("stderr = %q", stderr)
+	}
+
+	out, stderr, err = h.run("", "export", "-f", "tfvars", "--prefix", "TF_VAR_", "--lowercase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// hclwrite aligns the equals signs, so the spacing is not a single space.
+	if !strings.Contains(out, "TF_VAR_db_password") || !strings.Contains(out, "\"s3cret\"") || !strings.Contains(out, "TF_VAR_api_key") || !strings.Contains(out, "\"k\"") {
+		t.Fatalf("tfvars = %q", out)
+	}
+	if strings.Contains(out, "my.key") || !strings.Contains(stderr, "not a valid Terraform") {
+		t.Fatalf("tfvars skipped dotted?\n%s\n%s", out, stderr)
+	}
+
+	h.ok("", "run", "--prefix", "TF_VAR_", "--lowercase", "--", "terraform", "plan")
+	want := []string{"/bin/terraform", "terraform", "plan", "PATH=/bin", "TF_VAR_api_key=k", "TF_VAR_db_password=s3cret"}
+	if !slices.Equal(h.execd, want) {
+		t.Fatalf("exec = %q", h.execd)
+	}
+
+	h.ok("", "add", "A", "1")
+	h.ok("", "add", "a", "2")
+	h.fail("both map", "export", "--lowercase")
+}

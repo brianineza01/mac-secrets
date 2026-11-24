@@ -342,6 +342,61 @@ func TestStaleEnvIdentityRejected(t *testing.T) {
 	}
 }
 
+func TestImportSecretsAtomic(t *testing.T) {
+	s := openTest(t)
+	env, err := s.GetEnv(DefaultName, DefaultName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertSecret(env, "A", []byte("old"), "old"); err != nil {
+		t.Fatal(err)
+	}
+	err = s.ImportSecrets(env, []ImportItem{
+		{Name: "A", Ciphertext: []byte("new"), Hint: "new", Update: true},
+		{Name: "B", Ciphertext: []byte("b"), Hint: "b"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetSecret(env, "A")
+	if err != nil || string(got.Ciphertext) != "new" || got.Hint != "new" {
+		t.Fatalf("A = %+v %v", got, err)
+	}
+	if got, err := s.GetSecret(env, "B"); err != nil || string(got.Ciphertext) != "b" {
+		t.Fatalf("B = %+v %v", got, err)
+	}
+	want := []string{"secret.update:A", "secret.add:B"}
+	gotActs := actions(t, s, EventFilter{Actions: []string{ActionSecretUpdate, ActionSecretAdd}})
+	// bootstrap and the earlier insert also logged an add; keep the tail.
+	if len(gotActs) < 2 || !slices.Equal(gotActs[len(gotActs)-2:], want) {
+		t.Fatalf("events = %v", gotActs)
+	}
+
+	before, _ := s.GetSecret(env, "A")
+	err = s.ImportSecrets(env, []ImportItem{
+		{Name: "C", Ciphertext: []byte("c"), Hint: ""},
+		{Name: "C", Ciphertext: []byte("c2"), Hint: ""},
+	})
+	if !errors.Is(err, ErrExists) {
+		t.Fatalf("duplicate insert: %v", err)
+	}
+	if _, err := s.GetSecret(env, "C"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("rolled-back name was stored")
+	}
+	if got, _ := s.GetSecret(env, "A"); string(got.Ciphertext) != string(before.Ciphertext) {
+		t.Fatal("failed batch changed A")
+	}
+
+	stale := env
+	stale.ID = env.ID + 1000
+	if err := s.ImportSecrets(stale, []ImportItem{{Name: "Z", Ciphertext: []byte("z")}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale env: %v", err)
+	}
+	if _, err := s.GetSecret(env, "Z"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("stale import stored Z")
+	}
+}
+
 func TestInstallMasterKeyOnce(t *testing.T) {
 	s := openTest(t)
 	id, ok, err := s.InstallMasterKey("first", "c1")

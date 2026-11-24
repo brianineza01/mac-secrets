@@ -41,6 +41,8 @@ mac-secrets rename API_KEY SERVICE_KEY     # alias: mv
 mac-secrets history                        # audit log for the current environment
 mac-secrets history API_KEY --action reveal
 mac-secrets generate -l 24 -c ascii        # print a random value, store nothing
+mac-secrets import .env                    # load a dotenv file; new keys do not prompt
+mac-secrets export -f tfvars > secrets.auto.tfvars
 ```
 
 `ls` on a terminal:
@@ -90,23 +92,111 @@ change the delay, or `--clear-after 0` to disable clearing. The
 ### Using secrets in programs
 
 `export` and `run` decrypt every secret in the environment (or the keys you
-name) after a single prompt.
+name) after a single prompt. `import` loads a file into the environment.
 
 ```sh
 mac-secrets -e prod export > .env.prod     # dotenv (default)
 eval "$(mac-secrets export -f shell)"      # export KEY='value' lines
 mac-secrets export -f json API_KEY DB_URL
+mac-secrets export -f tfvars > secrets.auto.tfvars
+mac-secrets export -f tfvars-json > secrets.auto.tfvars.json
+mac-secrets export --prefix TF_VAR_ --lowercase
 mac-secrets -p myapp -e prod run -- ./deploy.sh
 mac-secrets run -k DATABASE_URL -- psql
+mac-secrets run --prefix TF_VAR_ --lowercase -- terraform apply
 ```
 
-`dotenv` output single-quotes values, which is literal in common dotenv parsers
-(Node, python-dotenv, godotenv, Docker Compose) and inert if the file is
-`source`d by a shell. Values containing a single quote or a line break are
-double-quoted with `\\ \" \n \r \$` and backticks escaped, so a sourcing shell never
-expands or executes them, but how those escapes are read varies between
-parsers. Use `-f json` or `-f shell` when such values must round-trip exactly.
-`run` replaces any inherited variable of the same name.
+`--prefix` is prepended to each output name. `--lowercase` lowercases the
+secret's own name first, so `DB_PASSWORD` becomes `TF_VAR_db_password`. A
+result that is not valid for the format is skipped with a warning: shell and
+`run` names must match `^[A-Za-z_][A-Za-z0-9_]*$`, Terraform names
+`^[A-Za-z_][A-Za-z0-9_-]*$`, and dotenv names the same rule as secret keys.
+`tfvars-json` is JSON restricted to Terraform names. Two secrets that map to
+the same name are an error. `run` replaces any inherited variable of the
+mapped name.
+
+#### Dotenv
+
+`export` writes dotenv that mac-secrets reads back exactly: parsing the
+formatted file returns the same keys and values, including quotes, `$` and
+`${}`, backticks, backslashes, `#`, spaces, tabs, carriage returns, line
+breaks, unicode and empty strings. A value with no single quote and no
+carriage return or line break is single-quoted, which is literal in Node
+dotenv, python-dotenv, godotenv and Docker Compose, and inert if a shell
+sources the file. Anything else is double-quoted with `\\ \" \n \r \$` and
+backticks escaped, so a sourcing shell never expands or executes it. Other
+parsers may differ on that double-quoted fallback; use `-f json` or `-f shell`
+when a different tool must round-trip those values. `\n` and `\r` in that
+fallback are dotenv escapes, not shell escapes.
+
+`import` accepts the same modern syntax:
+
+- a UTF-8 BOM, CRLF line endings, blank lines and full-line `#` comments
+- an optional `export ` prefix
+- `KEY=value` and `KEY: value`, with whitespace around `=`
+- unquoted values, trimmed, with an inline comment only when a space or tab precedes `#`
+- single-quoted and backtick-quoted values, taken literally, which may span lines
+- double-quoted values, which may span lines, with `\n \r \t \" \\ \$` and a backslash-backtick; any other escape is kept as written
+- a comment after the closing quote, and empty values
+
+The last copy of a duplicated key wins; earlier copies are warnings.
+`--expand` turns on `${VAR}`, `$VAR` and `${VAR:-default}` in unquoted and
+double-quoted values. An earlier key in the file is used before the process
+environment. A reference with no default that is still undefined is an error.
+Single quotes, backticks and an escaped `\$` are not expanded. A default is
+taken literally, and an empty value counts as defined, so `${VAR:-default}`
+does not replace it. Expansion is off unless you pass `--expand`.
+
+#### Import
+
+```sh
+mac-secrets import [file] [--format auto|dotenv|tfvars|tfvars-json|json]
+```
+
+The file defaults to stdin (`-` is stdin too). `--format auto` reads `.tfvars`
+as Terraform, `.json` and `.tfvars.json` as JSON, and everything else,
+including stdin, as dotenv.
+
+| Flag | |
+|---|---|
+| `--overwrite` | replace existing keys |
+| `--skip-existing` | leave existing keys unchanged |
+| `--expand` | expand dotenv references (dotenv only) |
+| `--skip-invalid` | skip non-string tfvars values and invalid key names, with warnings |
+| `--dry-run` | print what would change and write nothing; no prompt |
+| `--prefix` / `--strip-prefix` | rename keys on the way in (`--strip-prefix` runs first) |
+| `--no-hint` | don't store a plaintext hint |
+
+Everything is validated before any write. Without `--overwrite` or
+`--skip-existing`, one existing key aborts the import and nothing is stored;
+the error lists the conflicts. Invalid key names do the same unless
+`--skip-invalid`. Blocks in a `.tfvars` file are always an error. The writes
+then happen in one database transaction, each with its own audit event.
+
+Importing only new keys does not prompt. Overwriting prompts once, before the
+write (`overwrite 3 secrets in myapp/dev`). A refused prompt writes nothing.
+Stderr then reports `Imported N new, updated M, skipped K into project/env`.
+
+#### Terraform
+
+A generated tfvars file contains plaintext. Put it in `.gitignore` and treat
+it like a `.env`.
+
+```sh
+mac-secrets export -f tfvars > secrets.auto.tfvars
+mac-secrets run --prefix TF_VAR_ --lowercase -- terraform apply
+mac-secrets import secrets.auto.tfvars
+mac-secrets import --strip-prefix TF_VAR_ terraform.tfvars
+```
+
+`export -f tfvars` writes `name = "value"` with HCL escaping (`${` becomes
+`$${`, `%{` becomes `%%{`). String literals and heredocs (`<<EOT`, `<<-EOT`)
+import. Numbers, bools, lists, maps, interpolations and function calls do
+not, unless `--skip-invalid` is set. Keys that are not Terraform names are
+omitted from `-f tfvars` and `-f tfvars-json` with a warning. Terraform
+strings are Unicode text; writing them normalizes to composed form (NFC), so
+a value that was only a different encoding of the same characters may not
+come back byte for byte.
 
 ### Configuration
 
@@ -148,6 +238,8 @@ for k in $(ks ls); do ks show "$k" | mac-secrets add "$k"; done
 ```
 cmd/mac-secrets      entry point
 internal/cli         cobra commands; all I/O, clipboard, exec, auth and Keychain injected
+internal/dotenv      dotenv parser and the canonical export format
+internal/tfvars      Terraform .tfvars and .tfvars.json
 internal/vault       master key lifecycle, context resolution, add/update/reveal
 internal/store       SQLite schema, migrations, projects/envs/secrets/events
 internal/crypto      AES-256-GCM, hints, random generation
