@@ -12,7 +12,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/brianineza/mac-secrets/internal/crypto"
+	"github.com/brianineza/mac-secrets/internal/dotenv"
 	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/tfvars"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
@@ -348,18 +350,59 @@ Events are kept after secrets, environments or projects are removed.`,
 
 var shellIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// applyOutputName lowercases the secret name, then prepends prefix. The
+// prefix itself is not lowercased, so DB_PASSWORD with prefix TF_VAR_ becomes
+// TF_VAR_db_password.
+func applyOutputName(name, prefix string, lower bool) string {
+	if lower {
+		name = strings.ToLower(name)
+	}
+	return prefix + name
+}
+
+func exportNameOK(format, name string) bool {
+	switch format {
+	case "shell":
+		return shellIdent.MatchString(name)
+	case "tfvars", "tfvars-json":
+		return tfvars.ValidName(name)
+	case "dotenv":
+		return store.ValidName(name)
+	case "json":
+		return true
+	default:
+		return false
+	}
+}
+
+func exportNameKind(format string) string {
+	switch format {
+	case "shell":
+		return "shell variable"
+	case "tfvars", "tfvars-json":
+		return "Terraform variable"
+	default:
+		return "dotenv key"
+	}
+}
+
 func (a *App) exportCmd() *cobra.Command {
-	var format string
+	var format, prefix string
+	var lower bool
 	cmd := &cobra.Command{
 		Use:   "export [key]...",
-		Short: "Print secrets as dotenv, shell or JSON (one Touch ID / password prompt)",
+		Short: "Print secrets as dotenv, shell, JSON or Terraform tfvars (one Touch ID / password prompt)",
 		Example: `  mac-secrets export > .env
   eval "$(mac-secrets -e dev export --format shell)"
-  mac-secrets export --format json API_KEY DB_URL`,
+  mac-secrets export --format json API_KEY DB_URL
+  mac-secrets export -f tfvars > secrets.auto.tfvars
+  mac-secrets export --prefix TF_VAR_ --lowercase`,
 		ValidArgsFunction: a.completeSecrets,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if format != "dotenv" && format != "shell" && format != "json" {
-				return fmt.Errorf("unknown format %q (dotenv, shell, json)", format)
+			switch format {
+			case "dotenv", "shell", "json", "tfvars", "tfvars-json":
+			default:
+				return fmt.Errorf("unknown format %q (dotenv, shell, json, tfvars, tfvars-json)", format)
 			}
 			v, env, err := a.target()
 			if err != nil {
@@ -369,13 +412,27 @@ func (a *App) exportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			names := vault.SortedNames(vals)
+			type pair struct{ name, val string }
+			var pairs []pair
+			seen := map[string]string{}
+			for _, n := range vault.SortedNames(vals) {
+				outName := applyOutputName(n, prefix, lower)
+				if !exportNameOK(format, outName) {
+					a.note("skipping %q: not a valid %s name", outName, exportNameKind(format))
+					continue
+				}
+				if prev, ok := seen[outName]; ok {
+					return fmt.Errorf("keys %q and %q both map to %q", prev, n, outName)
+				}
+				seen[outName] = n
+				pairs = append(pairs, pair{outName, string(vals[n])})
+			}
 			var out bytes.Buffer
 			switch format {
-			case "json":
-				obj := make(map[string]string, len(vals))
-				for k, val := range vals {
-					obj[k] = string(val)
+			case "json", "tfvars-json":
+				obj := make(map[string]string, len(pairs))
+				for _, p := range pairs {
+					obj[p.name] = p.val
 				}
 				enc := json.NewEncoder(&out)
 				enc.SetIndent("", "  ")
@@ -383,24 +440,30 @@ func (a *App) exportCmd() *cobra.Command {
 					return err
 				}
 			case "shell":
-				for _, n := range names {
-					if !shellIdent.MatchString(n) {
-						a.note("skipping %q: not a valid shell variable name", n)
-						continue
-					}
-					fmt.Fprintf(&out, "export %s=%s\n", n, shellQuote(string(vals[n])))
+				for _, p := range pairs {
+					fmt.Fprintf(&out, "export %s=%s\n", p.name, shellQuote(p.val))
 				}
+			case "tfvars":
+				entries := make([]tfvars.Entry, len(pairs))
+				for i, p := range pairs {
+					entries[i] = tfvars.Entry{Key: p.name, Value: p.val}
+				}
+				out.Write(tfvars.Format(entries))
 			default:
-				for _, n := range names {
-					fmt.Fprintf(&out, "%s=%s\n", n, dotenvQuote(string(vals[n])))
+				entries := make([]dotenv.Entry, len(pairs))
+				for i, p := range pairs {
+					entries[i] = dotenv.Entry{Key: p.name, Value: p.val}
 				}
+				out.Write(dotenv.Format(entries))
 			}
 			// One write, so a failed export (e.g. disk full) is an error.
 			_, err = a.Stdout.Write(out.Bytes())
 			return err
 		},
 	}
-	cmd.Flags().StringVarP(&format, "format", "f", "dotenv", "output format: dotenv, shell, json")
+	cmd.Flags().StringVarP(&format, "format", "f", "dotenv", "output format: dotenv, shell, json, tfvars, tfvars-json")
+	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each name (after --lowercase)")
+	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
 	return cmd
 }
 
@@ -408,27 +471,16 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// dotenvQuote prefers single quotes: literal in common dotenv parsers
-// (Node, python-dotenv, godotenv, Docker Compose) and inert if the file is
-// sourced by a shell. Values containing a single quote or a line break fall
-// back to double quotes with \\, \", \n, \r escaped, and $ and ` escaped so a
-// sourcing shell never expands or executes anything. Exact round trips of
-// such values are parser-dependent: use --format json or shell for those.
-func dotenvQuote(s string) string {
-	if !strings.ContainsAny(s, "'\n\r") {
-		return "'" + s + "'"
-	}
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, `$`, `\$`, "`", "\\`")
-	return `"` + r.Replace(s) + `"`
-}
-
 func (a *App) runCmd() *cobra.Command {
 	var keys []string
+	var prefix string
+	var lower bool
 	cmd := &cobra.Command{
 		Use:   "run [flags] -- <command> [args]...",
 		Short: "Run a command with the environment's secrets as env vars (one prompt)",
 		Example: `  mac-secrets -p myapp -e prod run -- ./deploy.sh
-  mac-secrets run -k DATABASE_URL -- psql`,
+  mac-secrets run -k DATABASE_URL -- psql
+  mac-secrets run --prefix TF_VAR_ --lowercase -- terraform plan`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path, err := a.LookPath(args[0])
@@ -443,23 +495,44 @@ func (a *App) runCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			mapped := map[string]string{}
+			var order []string
+			seen := map[string]string{}
+			for _, n := range vault.SortedNames(vals) {
+				outName := applyOutputName(n, prefix, lower)
+				// Without --prefix/--lowercase, names pass through unchanged,
+				// including ones a shell would reject. A mapped name has to be
+				// a real environment variable.
+				if (prefix != "" || lower) && !shellIdent.MatchString(outName) {
+					a.note("skipping %q: not a valid environment variable name", outName)
+					continue
+				}
+				if prev, ok := seen[outName]; ok {
+					return fmt.Errorf("keys %q and %q both map to %q", prev, n, outName)
+				}
+				seen[outName] = n
+				mapped[outName] = string(vals[n])
+				order = append(order, outName)
+			}
 			// Drop inherited variables the secrets replace: with duplicate
 			// entries, getenv in the child usually returns the first (stale) one.
 			var environ []string
 			for _, kv := range a.Environ() {
 				name, _, _ := strings.Cut(kv, "=")
-				if _, ok := vals[name]; !ok {
+				if _, ok := mapped[name]; !ok {
 					environ = append(environ, kv)
 				}
 			}
-			for _, n := range vault.SortedNames(vals) {
-				environ = append(environ, n+"="+string(vals[n]))
+			for _, n := range order {
+				environ = append(environ, n+"="+mapped[n])
 			}
 			a.Close()
 			return a.Exec(path, args, environ)
 		},
 	}
 	cmd.Flags().StringSliceVarP(&keys, "key", "k", nil, "only inject these keys (default: all)")
+	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each variable name (after --lowercase)")
+	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
 	return cmd
 }
 

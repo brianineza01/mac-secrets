@@ -362,6 +362,117 @@ func revealReason(env store.Env, secrets []store.Secret, purpose string) string 
 	return fmt.Sprintf("%s %d secrets from %s", verb, len(secrets), env.Path())
 }
 
+// ImportEntry is one plaintext secret to store.
+type ImportEntry struct {
+	Name  string
+	Value []byte
+}
+
+// ImportOptions controls Import. Overwrite and SkipExisting contradict each
+// other. DryRun classifies the import and writes nothing, and does not prompt.
+type ImportOptions struct {
+	Overwrite    bool
+	SkipExisting bool
+	NoHint       bool
+	DryRun       bool
+}
+
+// ImportResult is what Import stored, or would store when DryRun is set.
+// Names are in first-seen order after duplicate keys are collapsed (last wins).
+type ImportResult struct {
+	Added   []string
+	Updated []string
+	Skipped []string
+}
+
+// Import stores entries in one transaction. New keys do not prompt. Replacing
+// existing values authenticates once, before anything is written, with a
+// reason like "overwrite 3 secrets in myapp/dev". A refused prompt or a
+// conflicting key (an existing name when neither Overwrite nor SkipExisting
+// is set) leaves the environment unchanged.
+func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) (ImportResult, error) {
+	if opt.Overwrite && opt.SkipExisting {
+		return ImportResult{}, errors.New("import cannot both overwrite and skip existing keys")
+	}
+	order := make([]string, 0, len(entries))
+	vals := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		if !store.ValidName(e.Name) {
+			return ImportResult{}, fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", e.Name)
+		}
+		if _, ok := vals[e.Name]; !ok {
+			order = append(order, e.Name)
+		}
+		vals[e.Name] = append([]byte(nil), e.Value...)
+	}
+
+	var res ImportResult
+	var conflicts []string
+	type planned struct {
+		name   string
+		value  []byte
+		update bool
+	}
+	var plan []planned
+	for _, name := range order {
+		_, err := v.Store.GetSecret(env, name)
+		switch {
+		case err == nil:
+			if opt.SkipExisting {
+				res.Skipped = append(res.Skipped, name)
+				continue
+			}
+			if !opt.Overwrite {
+				conflicts = append(conflicts, name)
+				continue
+			}
+			plan = append(plan, planned{name, vals[name], true})
+			res.Updated = append(res.Updated, name)
+		case errors.Is(err, store.ErrNotFound):
+			plan = append(plan, planned{name, vals[name], false})
+			res.Added = append(res.Added, name)
+		default:
+			return ImportResult{}, err
+		}
+	}
+	if len(conflicts) > 0 {
+		return ImportResult{}, fmt.Errorf("import aborted, existing keys would be overwritten: %s", strings.Join(conflicts, ", "))
+	}
+	if opt.DryRun || len(plan) == 0 {
+		return res, nil
+	}
+	if n := len(res.Updated); n > 0 {
+		noun := "secrets"
+		if n == 1 {
+			noun = "secret"
+		}
+		if err := v.Auth.Authenticate(fmt.Sprintf("overwrite %d %s in %s", n, noun, env.Path())); err != nil {
+			return ImportResult{}, err
+		}
+	}
+
+	key, err := v.masterKey(true)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	items := make([]store.ImportItem, len(plan))
+	for i, p := range plan {
+		ct, err := crypto.Seal(key, p.value, aad(env, p.name))
+		if err != nil {
+			return ImportResult{}, err
+		}
+		hint := ""
+		if !opt.NoHint {
+			hint = crypto.Hint(p.value)
+		}
+		items[i] = store.ImportItem{Name: p.name, Ciphertext: ct, Hint: hint, Update: p.update}
+	}
+	if err := v.Store.ImportSecrets(env, items); err != nil {
+		return ImportResult{}, err
+	}
+	return res, nil
+}
+
 // SortedNames returns map keys in order.
 func SortedNames(m map[string][]byte) []string {
 	names := make([]string, 0, len(m))

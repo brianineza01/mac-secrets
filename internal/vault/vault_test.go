@@ -198,6 +198,108 @@ func (g *gatedKeys) Add(service, account, label string, data []byte) error {
 	return nil
 }
 
+func TestImport(t *testing.T) {
+	v, a, _ := newTest(t)
+	env, err := v.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := v.Import(env, []ImportEntry{
+		{Name: "A", Value: []byte("one")},
+		{Name: "B", Value: []byte("two-two-two")},
+	}, ImportOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != 0 {
+		t.Fatalf("new keys prompted: %v", a.Reasons)
+	}
+	if len(res.Added) != 2 {
+		t.Fatalf("added = %v", res.Added)
+	}
+	sec, _ := v.Store.GetSecret(env, "B")
+	if sec.Hint != "two" {
+		t.Errorf("hint = %q", sec.Hint)
+	}
+
+	if _, err := v.Import(env, []ImportEntry{
+		{Name: "A", Value: []byte("x")},
+		{Name: "C", Value: []byte("y")},
+	}, ImportOptions{}); err == nil || !strings.Contains(err.Error(), "A") {
+		t.Fatalf("conflict: %v", err)
+	}
+	if _, err := v.Store.GetSecret(env, "C"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("conflict wrote C")
+	}
+
+	a.Reasons = nil
+	res, err = v.Import(env, []ImportEntry{
+		{Name: "A", Value: []byte("new")},
+		{Name: "C", Value: []byte("y")},
+	}, ImportOptions{Overwrite: true, DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != 0 || len(res.Updated) != 1 || len(res.Added) != 1 {
+		t.Fatalf("dry run prompted or miscounted: reasons %v result %+v", a.Reasons, res)
+	}
+	got, err := v.Reveal(env, []string{"A"}, "show")
+	if err != nil || string(got["A"]) != "one" {
+		t.Fatalf("dry run wrote %q (%v)", got["A"], err)
+	}
+
+	a.Reasons = nil
+	a.Err = auth.ErrCanceled
+	if _, err := v.Import(env, []ImportEntry{
+		{Name: "A", Value: []byte("new")},
+		{Name: "C", Value: []byte("y")},
+	}, ImportOptions{Overwrite: true}); !errors.Is(err, auth.ErrCanceled) {
+		t.Fatalf("refused: %v", err)
+	}
+	if len(a.Reasons) != 1 || a.Reasons[0] != "overwrite 1 secret in default/default" {
+		t.Fatalf("reasons = %q", a.Reasons)
+	}
+	if _, err := v.Store.GetSecret(env, "C"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("refused import wrote C")
+	}
+	a.Err = nil
+	got, _ = v.Reveal(env, []string{"A"}, "show")
+	if string(got["A"]) != "one" {
+		t.Fatalf("refused import changed A to %q", got["A"])
+	}
+
+	a.Reasons = nil
+	res, err = v.Import(env, []ImportEntry{
+		{Name: "A", Value: []byte("new")},
+		{Name: "C", Value: []byte("y")},
+	}, ImportOptions{Overwrite: true, NoHint: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != 1 || a.Reasons[0] != "overwrite 1 secret in default/default" {
+		t.Fatalf("overwrite reasons = %q", a.Reasons)
+	}
+	if sec, _ := v.Store.GetSecret(env, "A"); sec.Hint != "" {
+		t.Errorf("no-hint hint = %q", sec.Hint)
+	}
+	got, err = v.Reveal(env, nil, "export")
+	if err != nil || string(got["A"]) != "new" || string(got["B"]) != "two-two-two" || string(got["C"]) != "y" {
+		t.Fatalf("after overwrite: %v %v", got, err)
+	}
+
+	a.Reasons = nil
+	res, err = v.Import(env, []ImportEntry{
+		{Name: "A", Value: []byte("nope")},
+		{Name: "D", Value: []byte("d")},
+	}, ImportOptions{SkipExisting: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != 0 || len(res.Skipped) != 1 || res.Skipped[0] != "A" || len(res.Added) != 1 {
+		t.Fatalf("skip: reasons %v result %+v", a.Reasons, res)
+	}
+}
+
 func TestConcurrentFirstUseKeepsOneKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secrets.db")
 	keys := &gatedKeys{Memory: keychain.NewMemory(), added: make(chan struct{}, 2), release: make(chan struct{})}

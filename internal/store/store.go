@@ -665,3 +665,60 @@ func (s *Store) CountSecrets() (int, error) {
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM secrets WHERE deleted_at IS NULL`).Scan(&n)
 	return n, err
 }
+
+// ImportItem is one secret written by ImportSecrets. Update replaces the
+// active row; otherwise the name is inserted and must not already exist.
+type ImportItem struct {
+	Name       string
+	Ciphertext []byte
+	Hint       string
+	Update     bool
+}
+
+// ImportSecrets inserts and updates items in a single transaction. Each item
+// gets its own add or update event. The environment's identity is re-checked,
+// and any error rolls the whole batch back.
+func (s *Store) ImportSecrets(env Env, items []ImportItem) error {
+	for _, it := range items {
+		if !ValidName(it.Name) {
+			return fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", it.Name)
+		}
+	}
+	return s.tx(func(tx *sql.Tx) error {
+		if err := checkEnv(tx, env); err != nil {
+			return err
+		}
+		now := s.now()
+		for _, it := range items {
+			if it.Update {
+				res, err := tx.Exec(`UPDATE secrets SET ciphertext = ?, hint = ?, updated_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`,
+					it.Ciphertext, it.Hint, now, env.ID, it.Name)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n == 0 {
+					return fmt.Errorf("secret %q in %s: %w", it.Name, env.Path(), ErrNotFound)
+				}
+				if err := s.logEvent(tx, ActionSecretUpdate, env.Project, env.Name, it.Name, ""); err != nil {
+					return err
+				}
+				continue
+			}
+			var n int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM secrets WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`, env.ID, it.Name).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return fmt.Errorf("secret %q in %s: %w", it.Name, env.Path(), ErrExists)
+			}
+			if _, err := tx.Exec(`INSERT INTO secrets (environment_id, name, ciphertext, hint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+				env.ID, it.Name, it.Ciphertext, it.Hint, now, now); err != nil {
+				return err
+			}
+			if err := s.logEvent(tx, ActionSecretAdd, env.Project, env.Name, it.Name, ""); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
