@@ -502,11 +502,12 @@ service):
   sheet, `ui-*` audit events, idle shutdown.
 - No secret value was found on disk afterwards.
 
-Not yet verified by hand (they need the owner at the keyboard): pressing
-Cancel and the password fallback on the Touch ID sheets, the Keychain access
-prompt after a rebuild or for `security -w`, closing the terminal while a
-clipboard clear is pending (NSPasteboard helper survival), clipboard-manager
-history, fully interactive shell use, and the web UI rendered in a browser.
+Not yet verified by hand (they need the owner at the keyboard):
+- pressing Cancel and the password fallback on the Touch ID sheets;
+- the Keychain access prompt after a rebuild (and for `security -w`);
+- closing the terminal while a clipboard clear is pending (NSPasteboard
+  helper survival), and clipboard-manager history;
+- fully interactive shell use, and the web UI rendered in a browser.
 The manual checklist is section 6 of `docs/ANALYSIS.md`.
 
 ## Development
