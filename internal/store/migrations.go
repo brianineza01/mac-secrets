@@ -130,6 +130,49 @@ CREATE TABLE devices (
 	mac BLOB NOT NULL
 );
 `,
+	// 4: share links. key_sealed is the share key (derived from the link
+	// secret and password) sealed with the master key; the link secret and
+	// password themselves are never stored. names is a JSON array, empty for
+	// a whole-environment share. A request's envelope is sealed to the
+	// recipient's key and wiped once delivered or expired.
+	`
+CREATE TABLE shares (
+	id              TEXT PRIMARY KEY,
+	environment_id  INTEGER NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+	names           TEXT NOT NULL DEFAULT '[]',
+	whole_env       INTEGER NOT NULL DEFAULT 0,
+	label           TEXT NOT NULL DEFAULT '',
+	origin          TEXT NOT NULL,
+	created_at      TEXT NOT NULL,
+	expires_at      TEXT NOT NULL,
+	max_uses        INTEGER NOT NULL DEFAULT 1,
+	uses            INTEGER NOT NULL DEFAULT 0,
+	failed_attempts INTEGER NOT NULL DEFAULT 0,
+	revoked_at      TEXT,
+	revoke_reason   TEXT NOT NULL DEFAULT '',
+	key_id          TEXT NOT NULL,
+	key_sealed      BLOB NOT NULL
+);
+CREATE INDEX shares_environment ON shares(environment_id);
+CREATE TABLE share_requests (
+	id           TEXT PRIMARY KEY,
+	share_id     TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+	created_at   TEXT NOT NULL,
+	expires_at   TEXT NOT NULL,
+	requester    TEXT NOT NULL DEFAULT '',
+	client_ip    TEXT NOT NULL DEFAULT '',
+	user_agent   TEXT NOT NULL DEFAULT '',
+	public_key   BLOB NOT NULL,
+	code         TEXT NOT NULL,
+	status       TEXT NOT NULL,
+	decided_at   TEXT,
+	names        TEXT NOT NULL DEFAULT '[]',
+	envelope     BLOB,
+	delivered_at TEXT
+);
+CREATE INDEX share_requests_share ON share_requests(share_id);
+CREATE INDEX share_requests_status ON share_requests(status);
+`,
 }
 
 func migrate(db *sql.DB) error {

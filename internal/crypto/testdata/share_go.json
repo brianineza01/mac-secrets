@@ -1,0 +1,26 @@
+{
+  "share_id": "vEcToRsHaRe1",
+  "request_id": "vector-request",
+  "link_secret": "aJrQYNa-9gJyFjnHbeCGgQ",
+  "password": "7kqm 4x29-prt3",
+  "iterations": 210000,
+  "recipient_jwk": {
+    "crv": "P-256",
+    "d": "pWDUYjxBe0O1HiAXo7DUTv6mq8oNfgSF5altYElv8uI",
+    "kty": "EC",
+    "x": "xkWthRNsR5b2nkzhdbzEqjhJ8WBGORB412feHdtedpE",
+    "y": "5F6eBhD43fM6zThdk0FlPp-6-ivd3I1A5ti4LKRUSo4"
+  },
+  "recipient_pub": "BMZFrYUTbEeW9p5M4XW8xKo4SfFgRjkQeNdn3h3bXnaR5F6eBhD43fM6zThdk0FlPp+6+ivd3I1A5ti4LKRUSo4=",
+  "key": "LFoCkXrvBc7YnRsOf+ozrby2Wb4yWMZvdBl+hZhylwc=",
+  "proof": "mkzukzC5NNeIiYVxpfB8A1x6PpZLiB980u051jKstNU=",
+  "code": "464 936",
+  "info": "mac-secrets:share:v1|vEcToRsHaRe1|vector-request",
+  "plaintext": "eyJwcm9qZWN0IjoibXlhcHAiLCJlbnYiOiJwcm9kIiwic2VjcmV0cyI6W3sibmFtZSI6IkFQSV9LRVkiLCJ2YWx1ZSI6InNrLeKckyJ9XX0=",
+  "envelope": {
+    "v": 1,
+    "epk": "BMct5MQ7TYJex8AhiHY5DxuHsXPy1Q9RpDJs9VjMIjhR49ScY9Sjs5CJbyPudz611L5kphY2y8RYGfBwX//urbY=",
+    "nonce": "o9iiiZTWw02Z0qwy",
+    "ct": "n3itm8b65+90plPe5fX1b5eYIb1MuOeaUCaKB+hkVQMu08u3TIFD2S+MiZ0LCHXRD92fFTEIHotSkZQBF0r6M7K/X5qBAhROWdk7k8nVm9MSYnZLylbwdQkRF+OoHsGk"
+  }
+}
