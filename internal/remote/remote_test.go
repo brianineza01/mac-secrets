@@ -468,7 +468,10 @@ func TestDeviceSignatureChecks(t *testing.T) {
 		t.Fatalf("replay = %d", s)
 	}
 	// Fresh nonce but the old signature.
-	if s := send(func(r *http.Request, b []byte) []byte { r.Header.Set(HeaderNonce, "AAAAAAAAAAAAAAAAAAAAAAAA"); return b }); s != 401 {
+	if s := send(func(r *http.Request, b []byte) []byte {
+		r.Header.Set(HeaderNonce, "AAAAAAAAAAAAAAAAAAAAAAAA")
+		return b
+	}); s != 401 {
 		t.Fatalf("forged nonce = %d", s)
 	}
 	// Old clock.
