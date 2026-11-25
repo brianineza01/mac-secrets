@@ -1,0 +1,7 @@
+/* Shared layout for public pages (remote access and share links). */
+.public-shell {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+}

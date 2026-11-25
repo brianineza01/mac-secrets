@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test:envelope": "node scripts/envelope-vectors.ts",
     "preview": "vite preview"
   },
   "dependencies": {

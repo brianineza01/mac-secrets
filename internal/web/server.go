@@ -209,6 +209,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+// Asset returns an embedded build file for the public listener: its page
+// ("/public.html"), the favicon or a file in the assets directory. The admin
+// page is not reachable through it.
+func Asset(urlPath string) ([]byte, string, bool) {
+	name, media := "public.html", "text/html; charset=utf-8"
+	if urlPath != "/public.html" {
+		var ok bool
+		name, media, ok = assetFor(urlPath)
+		if !ok || name == "index.html" {
+			return nil, "", false
+		}
+	}
+	data, err := assets.ReadFile("dist/" + name)
+	if err != nil {
+		return nil, "", false
+	}
+	return data, media, true
+}
+
 // assetFor maps a request path to an embedded build file. Only the page, the
 // favicon and Vite's flat assets directory are served.
 func assetFor(urlPath string) (name, media string, ok bool) {

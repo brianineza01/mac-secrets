@@ -31,6 +31,8 @@ const (
 	EnvEnv      = "MAC_SECRETS_ENV"
 	EnvClipTime = "MAC_SECRETS_CLIP_TIME"
 	EnvService  = "MAC_SECRETS_KEYCHAIN_SERVICE"
+	// EnvPublicURL is serve's --public-url.
+	EnvPublicURL = "MAC_SECRETS_PUBLIC_URL"
 )
 
 // App carries the process's I/O and platform dependencies so commands can be

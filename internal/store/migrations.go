@@ -6,6 +6,13 @@ import (
 )
 
 // migrations are applied in order; PRAGMA user_version records how many ran.
+//
+// Reserved numbers for features developed in parallel (keep this order when
+// merging; never renumber a migration that has shipped):
+//
+//	3: remote access (passkeys, devices, enrollment links, remote-enabled environments)
+//	4: share links (shares, share_requests)
+//
 // Never edit a shipped migration — append a new one.
 var migrations = []string{
 	// 1: initial schema

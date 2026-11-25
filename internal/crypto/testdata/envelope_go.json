@@ -1,0 +1,19 @@
+{
+  "recipient_jwk": {
+    "crv": "P-256",
+    "d": "5ryDFktWfaiWwx4FSwgCnEgFSSk7kNzZ7cb7uHAbWCQ",
+    "kty": "EC",
+    "x": "xfRqr4fqMLA5tzmNJhBcIpR3U63mhrHWMfWdKbvfAls",
+    "y": "bucGQYGiV5IJ-cPimiHrS8ZlNnYufqmfibyHEvdZNOA"
+  },
+  "recipient_pub": "BMX0aq+H6jCwObc5jSYQXCKUd1Ot5oax1jH1nSm73wJbbucGQYGiV5IJ+cPimiHrS8ZlNnYufqmfibyHEvdZNOA=",
+  "info": "mac-secrets:vector:v1|go",
+  "psk": "dmVjdG9yIHBzaw==",
+  "plaintext": "dmFsdWUgZnJvbSBHbyDinJM=",
+  "envelope": {
+    "v": 1,
+    "epk": "BDg//sKSaQXldAdwVd1PPW9j8L3GEy/RVHV9ooDd1uGkMRxvJ6T/YsNQLvoOKgoa6k2iKIY+n7ezifYT2sSma0g=",
+    "nonce": "LJ5yrfI+RR977LTx",
+    "ct": "NHyFx1iE8couQWzEPf3vQlc/a3CXVaPk0JsNSXCqqZRR"
+  }
+}

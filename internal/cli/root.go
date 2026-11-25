@@ -48,6 +48,7 @@ Listing names, hints and history never prompts.`,
 	root.AddGroup(
 		&cobra.Group{ID: "secrets", Title: "Secrets:"},
 		&cobra.Group{ID: "context", Title: "Projects and environments:"},
+		&cobra.Group{ID: "remote", Title: "Remote access and sharing:"},
 	)
 	for _, c := range []*cobra.Command{
 		app.addCmd(), app.updateCmd(), app.setCmd(), app.showCmd(), app.cpCmd(),
@@ -59,6 +60,14 @@ Listing names, hints and history never prompts.`,
 	}
 	for _, c := range []*cobra.Command{app.projectCmd(), app.envCmd(), app.useCmd(), app.statusCmd(), app.initCmd(), app.unlockCmd(), app.lockCmd()} {
 		c.GroupID = "context"
+		root.AddCommand(c)
+	}
+	serve := app.serveCmd()
+	serve.GroupID = "remote"
+	root.AddCommand(serve)
+	for _, f := range remoteCommands {
+		c := f(app)
+		c.GroupID = "remote"
 		root.AddCommand(c)
 	}
 	root.AddCommand(app.uiCmd(), app.clipboardClearCmd(), app.injectScriptCmd())
