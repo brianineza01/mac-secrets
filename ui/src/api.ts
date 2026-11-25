@@ -122,3 +122,54 @@ export function relativeTime(text: string | null | undefined) {
 }
 
 export const splitList = (text: string) => text.split(',').map((x) => x.trim()).filter(Boolean)
+
+export type Share = {
+  id: string
+  project: string
+  env: string
+  names: string[]
+  whole_env: boolean
+  label: string
+  origin: string
+  created_at: string
+  expires_at: string
+  max_uses: number
+  uses: number
+  state: 'active' | 'used' | 'expired' | 'revoked'
+  failed_attempts: number
+  revoked_at: string | null
+  revoke_reason: string
+  pending: number
+}
+
+export type ShareRequest = {
+  id: string
+  share_id: string
+  requester: string
+  code: string
+  client_ip: string
+  user_agent: string
+  created_at: string
+  expires_at: string
+  status: 'pending' | 'approved' | 'delivered' | 'denied' | 'expired' | 'canceled'
+  decided_at: string | null
+  delivered_at: string | null
+  names: string[]
+  share: Share | null
+}
+
+export type ShareList = { origin: string; shares: Share[]; pending: ShareRequest[]; recent: ShareRequest[] }
+
+export type CreatedShare = { url: string; password: string; share: Share }
+
+export const listShares = (all: boolean) => api<ShareList>('shares' + (all ? '?all=1' : ''))
+
+export const createShare = (body: Selection & { names?: string[]; all?: boolean; label: string; expires: string; uses: number; public_url?: string }) =>
+  api<CreatedShare>('shares', 'POST', body)
+
+export const approveShareRequest = (id: string) => api<ShareRequest>('shares/approve', 'POST', { request_id: id })
+export const denyShareRequest = (id: string) => api<{ denied: boolean }>('shares/deny', 'POST', { request_id: id })
+export const revokeShare = (id: string) => api<Share>('shares/revoke', 'POST', { id })
+
+export const shareTarget = (s: Pick<Share, 'project' | 'env' | 'names' | 'whole_env'>) =>
+  s.whole_env ? `all of ${s.project}/${s.env}` : s.names.join(', ')

@@ -47,3 +47,5 @@ export const FingerprintIcon = icon(<><path d="M12 11v3a8 8 0 0 1-1.5 4.7" /><pa
 export const TerminalIcon = icon(<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M13 15h4" /></>)
 export const UnlockIcon = icon(<><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.4-2.1" /></>)
 export const SpinnerIcon = icon(<path d="M21 12a9 9 0 1 1-6.2-8.6" />)
+export const LinkIcon = icon(<><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1" /><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1" /></>)
+export const CheckIcon = icon(<path d="m5 12 5 5 9-10" />)

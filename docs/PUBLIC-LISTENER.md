@@ -22,3 +22,15 @@ The loopback admin UI (`mac-secrets ui`, `/api/*`) is never served here.
 - **Nobody is at the Mac:** a public request must never open a Touch ID sheet on its own. Approvals that need Touch ID happen in the CLI or the admin UI.
 - **Tunnel visibility:** Cloudflare Tunnel ends TLS at Cloudflare, which sees plain HTTP and serves the page's JavaScript. Values meant only for one recipient go in an envelope. For browser recipients, say so in the docs.
 - **Audit log:** every action goes to the append-only `events` table. Reveals are fail-closed, as elsewhere.
+
+## Share links (`/s/`)
+
+Registered by `internal/cli/serve_share.go`; handlers in `internal/sharelink`.
+
+| Route | Does |
+|---|---|
+| `GET /s/{id}` | Recipient page (`ui/src/public/share/`). The link secret is in the fragment |
+| `POST /s/{id}/requests` | `{public_key, proof, name}`: verifies the proof (`internal/crypto/share.go`), queues the request, notifies the owner. 10/min per IP |
+| `GET /s/{id}/requests/{rid}?wait=25` | Long-poll. Returns the envelope once (`info = mac-secrets:share:v1\|<id>\|<rid>`, `psk` = share key), then `delivered` |
+
+Approval happens only in the CLI (`share approve`) or the admin UI, always with Touch ID. Running `serve` stores its origin in meta `share_origin`, so new links default to it.

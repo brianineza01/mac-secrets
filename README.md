@@ -230,6 +230,83 @@ Automated web tests use fake authentication, an in-memory Keychain and fake
 clipboard helpers; real browser rendering, Touch ID sheets and NSPasteboard
 behavior have not been manually verified for the UI.
 
+### Share links
+
+Send someone a secret, or a whole environment, without pasting it into chat.
+You send a **link** and, through a different channel, a **password**. They open
+the link and type the password. You **approve the request with Touch ID**. The
+values are then encrypted to their browser and delivered once.
+
+```sh
+mac-secrets serve --public-url https://secrets.example.com   # keep this running
+mac-secrets share create API_KEY --label alice               # prints a link and a password
+mac-secrets share create --all --expires 2h                  # every secret in the environment
+mac-secrets share ls                                         # requests waiting, active links
+mac-secrets share approve 3fK9xQ2a                           # Touch ID, then delivered
+mac-secrets share deny 3fK9xQ2a
+mac-secrets share revoke Wm4tP0               # stop a link now
+```
+
+The same actions are under **Shares** in `mac-secrets ui`. Use **Share…** in a
+secret's menu, **Share N** for selected secrets, or **Share environment…** in
+the environment menu.
+
+How a share works:
+
+1. `share create` prints `https://<public-url>/s/<id>#<link secret>` and a
+   password like `7KQM-4X29-PRT3`. Neither is stored, so copy them then.
+   Creating a link never prompts.
+2. The recipient opens the link, enters their name and the password, and gets a
+   6-digit code. The browser derives a key from the link secret (in the URL
+   fragment, which browsers never send to the server) and the password, then
+   proves it for a fresh key pair. Neither secret leaves their browser. Five
+   wrong passwords end the link.
+3. `serve` queues the request and posts a macOS notification. It never shows a
+   Touch ID sheet by itself. Set `MAC_SECRETS_SHARE_NOTIFY=off` to turn the
+   notifications off.
+4. You approve in the CLI or the UI. Check that the code matches what the
+   recipient sees. **Approving always asks for Touch ID, even while the
+   environment is unlocked**, and lists what is shared and with whom. A
+   whole-environment share includes the secrets the environment holds at that
+   moment.
+5. The values are sealed to the recipient's key (P-256 ECDH, HKDF, AES-GCM),
+   with the link secret and password mixed in. The recipient's page collects
+   them once, decrypts them in the tab and drops the link secret from the
+   address bar. The encrypted copy is deleted from the database when it is
+   collected, or 15 minutes after approval.
+
+Defaults: one use per link (`--uses` up to 10, each approved separately),
+24-hour lifetime (`--expires`, 1m to 168h), requests wait 15 minutes, and at
+most 3 can wait at once. Every step is in `history` (`share.create`,
+`share.request`, `share.fail`, `share.approve`, `share.deny`, `share.deliver`,
+`share.revoke`). Each approved value also logs a `secret.reveal`, recorded in
+the same transaction as the approval.
+
+**Exposing `serve`.** It listens on `127.0.0.1:8787` and answers only for
+`--public-url`. It serves only the recipient page and `/s/` routes, never the
+admin UI or `/api/*`. With Cloudflare Tunnel (a named tunnel on your domain):
+
+```sh
+cloudflared tunnel create mac-secrets
+cloudflared tunnel route dns mac-secrets secrets.example.com
+cloudflared tunnel run --url http://127.0.0.1:8787 mac-secrets
+mac-secrets serve --public-url https://secrets.example.com
+```
+
+Tailscale works too: `tailscale funnel 8787` for anyone on the internet, or
+`tailscale serve 8787` for your tailnet. Pass `--public-url
+https://<machine>.<tailnet>.ts.net` and `--client-ip-header ""`, since
+Tailscale doesn't set `CF-Connecting-IP`. `serve` remembers its origin, so
+`share create` uses it without `--public-url`.
+
+**What the tunnel can see.** Cloudflare ends TLS at its edge. It sees the share
+id, the recipient's name, IP address and code, and the encrypted envelope, but
+not the link secret, the password or the values. It also serves the page's
+JavaScript, so a compromised or malicious edge could serve a page that reads
+what the recipient types. Tailscale Funnel ends TLS on your Mac, so the relay
+sees only encrypted traffic. Values already delivered stay with the recipient,
+and revoking a link cannot take them back, so rotate a secret if that matters.
+
 ### Sessions
 
 Open a new shell containing the selected environment's secrets:
@@ -539,6 +616,12 @@ upgrade, and `internal/keychain` is the only package that would change.
 - **The audit log is append-only, not tamper-proof.** SQLite triggers reject
   `UPDATE` and `DELETE` on `events`, but anyone who can write the file can drop
   the triggers.
+- **Share links send values off this Mac.** Approval always shows a Touch ID
+  sheet, but anyone who has both the link and the password can ask. The code
+  and the requester's name are how you tell requests apart, so compare the
+  code before you approve. Behind Cloudflare Tunnel, Cloudflare serves the
+  recipient page, so trusting the page means trusting Cloudflare (see Share
+  links).
 - **Values you pass as arguments** (`add KEY value`) end up in shell history and
   are briefly visible in `ps`. Prefer the hidden prompt or stdin. Secrets
   injected by `run` are visible to that process and its children.
@@ -619,6 +702,11 @@ What is faked: only the Touch ID/password sheet. It covers:
 - dotenv, JSON and tfvars round trips, and exported files that run no code when
   sourced;
 - `run --tf` with Terraform (skipped if `terraform` is missing);
+- share links end to end: `serve` on a loopback origin and the recipient page
+  in headless Chrome. A link is approved in the CLI from an unlocked
+  environment (one sheet), a whole-environment link is approved from the UI's
+  Shares view, a used link is refused without a prompt, no envelope is left
+  in the database, and a link is created from the UI without a prompt;
 - the web UI over HTTP (login, Host/Origin/CSRF checks, headers, CRUD, reveal,
   copy, export, policy, unlock, lock, deny, idle shutdown) and screenshots in
   headless Chrome (skipped if Chrome is missing), written to
@@ -664,7 +752,10 @@ replaces the sheet with a fake, so it cannot show these):
 - the Keychain access prompt after a rebuild (and for `security -w`);
 - closing the terminal while a clipboard clear is pending, and clipboard-manager
   history;
-- fully interactive shell use, and interactive use of the web UI in a browser.
+- fully interactive shell use, and interactive use of the web UI in a browser;
+- share links through a real Cloudflare Tunnel or Tailscale Funnel, and the
+  macOS notification for share requests (`make e2e` uses a loopback origin
+  with notifications off).
 Pressing Cancel is no longer on this list: the deny paths of the CLI and the
 web API are covered by `make e2e` (the sheet's own Cancel button maps to the same
 error, which is the part still checked by hand).

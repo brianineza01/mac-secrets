@@ -4,7 +4,7 @@ import { api, ApiError, onRead, setCsrf, type Env, type Project, type Selection,
 import { ClockContext } from './clock'
 import { formatUntil, lockState, pathOf, untilOf, type LockState } from './locks'
 
-export type View = 'secrets' | 'transfer' | 'activity' | 'generate' | 'vault'
+export type View = 'secrets' | 'shares' | 'transfer' | 'activity' | 'generate' | 'vault'
 
 export type RevealOptions = {
   copy?: () => Promise<unknown>
@@ -30,6 +30,8 @@ type VaultState = {
   currentEnv: Env | undefined
   reveal: (title: string, load: () => Promise<string>, options?: RevealOptions) => Promise<boolean>
   hide: () => void
+  pendingShares: number
+  setPendingShares: (count: number) => void
 }
 
 const VaultContext = createContext<VaultState | null>(null)
@@ -62,6 +64,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [view, setViewState] = useState<View>('secrets')
   const [clearAfter, setClearAfter] = useState('45s')
   const [revealed, setRevealed] = useState<Revealed | null>(null)
+  const [pendingShares, setPendingShares] = useState(0)
   const [now, setNow] = useState(() => Date.now())
   const revision = useRef(0)
   const projectsSeq = useRef(0)
@@ -231,9 +234,9 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo(
     () => ({
       ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv,
-      setClearAfter, select, setView, refresh, syncLocks, reveal, hide,
+      setClearAfter, select, setView, refresh, syncLocks, reveal, hide, pendingShares, setPendingShares,
     }),
-    [ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv, select, setView, refresh, syncLocks, reveal, hide],
+    [ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv, select, setView, refresh, syncLocks, reveal, hide, pendingShares],
   )
   return (
     <VaultContext value={value}>

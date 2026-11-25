@@ -3,11 +3,11 @@ import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field'
 import { Input } from '@ui-sdk/react/input'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@ui-sdk/react/menu'
 import { toast } from '@ui-sdk/react/toast'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { removeProject } from '../actions'
-import { api, splitList } from '../api'
+import { api, listShares, splitList } from '../api'
 import {
-  ActivityIcon, DiceIcon, FingerprintIcon, FolderIcon, KeyIcon, LayersIcon, LockIcon, MoreIcon, PlusIcon, ShieldIcon, StarIcon, TransferIcon,
+  ActivityIcon, DiceIcon, FingerprintIcon, FolderIcon, KeyIcon, LayersIcon, LinkIcon, LockIcon, MoreIcon, PlusIcon, ShieldIcon, StarIcon, TransferIcon,
 } from '../icons'
 import { useVault, type View } from '../vault'
 import { LockAllRow, LockMark } from './Access'
@@ -15,6 +15,7 @@ import { FormDialog } from './FormDialog'
 
 const NAV: { view: View; label: string; icon: React.ReactNode }[] = [
   { view: 'secrets', label: 'Secrets', icon: <KeyIcon /> },
+  { view: 'shares', label: 'Shares', icon: <LinkIcon /> },
   { view: 'transfer', label: 'Import & export', icon: <TransferIcon /> },
   { view: 'activity', label: 'Activity', icon: <ActivityIcon /> },
   { view: 'generate', label: 'Generator', icon: <DiceIcon /> },
@@ -22,10 +23,20 @@ const NAV: { view: View; label: string; icon: React.ReactNode }[] = [
 ]
 
 export function Sidebar() {
-  const { projects, status, selection, view, select, setView, refresh } = useVault()
+  const { projects, status, selection, view, select, setView, refresh, pendingShares, setPendingShares } = useVault()
   const [newProject, setNewProject] = useState(false)
   const [envFor, setEnvFor] = useState<string | null>(null)
   const saved = status?.saved_context
+
+  // Checked on load and when the tab returns, never on a timer, so the UI can still shut down when idle.
+  useEffect(() => {
+    const check = () => {
+      if (!document.hidden) listShares(false).then((list) => setPendingShares(list.pending.length)).catch(() => {})
+    }
+    check()
+    document.addEventListener('visibilitychange', check)
+    return () => document.removeEventListener('visibilitychange', check)
+  }, [setPendingShares])
 
   return (
     <aside className="sidebar">
@@ -48,6 +59,9 @@ export function Sidebar() {
           >
             {item.icon}
             <span>{item.label}</span>
+            {item.view === 'shares' && pendingShares > 0 && (
+              <span className="count attention">{pendingShares}<span className="visually-hidden"> waiting for approval</span></span>
+            )}
           </button>
         ))}
       </nav>

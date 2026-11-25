@@ -6,6 +6,7 @@ import { VaultProvider, useVault } from './vault'
 import { ActivityView } from './views/ActivityView'
 import { GeneratorView } from './views/GeneratorView'
 import { SecretsView } from './views/SecretsView'
+import { SharesView } from './views/SharesView'
 import { TransferView } from './views/TransferView'
 import { VaultView } from './views/VaultView'
 
@@ -27,6 +28,7 @@ function Shell() {
       <Sidebar />
       <main className="main">
         {view === 'secrets' && <SecretsView />}
+        {view === 'shares' && <SharesView />}
         {view === 'transfer' && <TransferView />}
         {view === 'activity' && <ActivityView />}
         {view === 'generate' && <GeneratorView />}
