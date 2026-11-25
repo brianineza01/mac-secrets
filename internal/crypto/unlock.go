@@ -24,3 +24,13 @@ func UnlockMAC(key []byte, fields ...string) []byte {
 	h.Write(encoded)
 	return h.Sum(nil)
 }
+
+// RemoteKey authenticates remote-access rows (passkeys, devices, enrollment
+// links, remote-enabled environments). Separate from UnlockKey so a MAC from
+// one table can never be replayed as another.
+func RemoteKey(master []byte) ([]byte, error) {
+	if len(master) != KeySize {
+		return nil, fmt.Errorf("master key must be %d bytes", KeySize)
+	}
+	return hkdf.Key(sha256.New, master, nil, "mac-secrets:remote-access:v1", sha256.Size)
+}

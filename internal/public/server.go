@@ -263,6 +263,15 @@ func (l *Limiter) Allow(key string) bool {
 	return w.n <= l.limit
 }
 
+// Exceeded reports whether key is over the limit, without counting a hit.
+// Use it to block after failures counted with Allow.
+func (l *Limiter) Exceeded(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w := l.hits[key]
+	return w != nil && l.now().Sub(w.start) < l.window && w.n >= l.limit
+}
+
 // Run serves until ctx is canceled. Write timeouts allow long polls.
 func (s *Server) Run(ctx context.Context, listener net.Listener) error {
 	server := &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0)}

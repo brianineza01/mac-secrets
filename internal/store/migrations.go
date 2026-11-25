@@ -83,6 +83,53 @@ CREATE TABLE unlocks (
 );
 CREATE INDEX unlocks_environment ON unlocks(environment_id);
 `,
+	// 3: remote access. Every row that grants access carries an HMAC under a
+	// subkey of the Keychain master key, so editing the database cannot add a
+	// passkey, a device, an enrollment link or a remote-enabled environment.
+	`
+CREATE TABLE remote_envs (
+	environment_id INTEGER PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
+	enabled_at TEXT NOT NULL,
+	mac BLOB NOT NULL
+);
+CREATE TABLE enrollments (
+	id INTEGER PRIMARY KEY,
+	kind TEXT NOT NULL CHECK (kind IN ('passkey', 'device')),
+	token_hash BLOB NOT NULL UNIQUE,
+	name TEXT NOT NULL,
+	scopes TEXT NOT NULL DEFAULT '[]',
+	device_ttl_seconds INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	used_at TEXT,
+	mac BLOB NOT NULL
+);
+CREATE TABLE passkeys (
+	id INTEGER PRIMARY KEY,
+	credential_id BLOB NOT NULL UNIQUE,
+	name TEXT NOT NULL,
+	rp_id TEXT NOT NULL,
+	public_key BLOB NOT NULL,
+	credential TEXT NOT NULL,
+	prf INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	last_used_at TEXT,
+	revoked_at TEXT,
+	mac BLOB NOT NULL
+);
+CREATE TABLE devices (
+	id INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	public_key BLOB NOT NULL UNIQUE,
+	enc_key BLOB NOT NULL,
+	scopes TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	last_used_at TEXT,
+	revoked_at TEXT,
+	mac BLOB NOT NULL
+);
+`,
 }
 
 func migrate(db *sql.DB) error {

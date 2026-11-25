@@ -35,6 +35,16 @@ const (
 	ActionSecretRemove  = "secret.remove"
 	ActionSecretReveal  = "secret.reveal"
 	ActionSecretRename  = "secret.rename"
+
+	ActionRemoteEnable  = "remote.enable"
+	ActionRemoteDisable = "remote.disable"
+	ActionRemoteLogin   = "remote.login"
+	ActionPasskeyInvite = "passkey.invite"
+	ActionPasskeyAdd    = "passkey.add"
+	ActionPasskeyRevoke = "passkey.revoke"
+	ActionDeviceInvite  = "device.invite"
+	ActionDeviceAdd     = "device.add"
+	ActionDeviceRevoke  = "device.revoke"
 )
 
 // Meta keys.
@@ -43,6 +53,7 @@ const (
 	MetaKeyCheck       = "key_check"
 	MetaCurrentProject = "current_project"
 	MetaCurrentEnv     = "current_env"
+	MetaPublicURL      = "public_url" // last --public-url given to serve
 	metaBootstrapped   = "bootstrapped"
 )
 

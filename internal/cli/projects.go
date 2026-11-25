@@ -201,7 +201,7 @@ func (a *App) envCmd() *cobra.Command {
 			}
 			cur, _ := v.Current()
 			tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "\tENVIRONMENT\tSECRETS\tCREATED\tPOLICY\tUNLOCKED")
+			fmt.Fprintln(tw, "\tENVIRONMENT\tSECRETS\tCREATED\tPOLICY\tUNLOCKED\tREMOTE")
 			for _, e := range envs {
 				mark := ""
 				if e.Project == cur.Project && e.Name == cur.Env {
@@ -215,7 +215,11 @@ func (a *App) envCmd() *cobra.Command {
 				if until != nil {
 					unlocked = "until " + until.Local().Format("15:04:05")
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n", mark, e.Path(), e.SecretCount, fmtTime(e.CreatedAt), store.FormatUnlockPolicy(e.UnlockTTLSeconds), unlocked)
+				remote := "-"
+				if ok, _ := v.RemoteEnabled(e); ok {
+					remote = "on"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n", mark, e.Path(), e.SecretCount, fmtTime(e.CreatedAt), store.FormatUnlockPolicy(e.UnlockTTLSeconds), unlocked, remote)
 			}
 			return tw.Flush()
 		},
@@ -250,7 +254,7 @@ func (a *App) envCmd() *cobra.Command {
 	}
 	rm.Flags().BoolVarP(&force, "force", "f", false, "remove even if it still holds secrets")
 
-	cmd.AddCommand(add, ls, rm, a.envPolicyCmd())
+	cmd.AddCommand(add, ls, rm, a.envPolicyCmd(), a.envRemoteCmd())
 	return cmd
 }
 

@@ -77,6 +77,12 @@ func (v *Vault) SetUnlockPolicy(env store.Env, raw string) (store.Env, error) {
 
 // Unlock explicitly replaces the grant, even if the environment is unlocked.
 func (v *Vault) Unlock(env store.Env, raw string) (time.Time, error) {
+	return v.UnlockFor(env, raw, "manual")
+}
+
+// UnlockFor is Unlock with the requester recorded in the grant and audit log
+// (e.g. "remote passkey iphone").
+func (v *Vault) UnlockFor(env store.Env, raw, purpose string) (time.Time, error) {
 	e, err := v.currentEnv(env)
 	if err != nil {
 		return time.Time{}, err
@@ -101,7 +107,7 @@ func (v *Vault) Unlock(env store.Env, raw string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	return v.Store.GrantUnlock(e, a, seconds, "manual")
+	return v.Store.GrantUnlock(e, a, seconds, purpose)
 }
 
 func unlockReason(e store.Env, seconds int) string {
