@@ -19,9 +19,9 @@ import (
 	"time"
 )
 
-// startServe runs `mac-secrets serve` on a free loopback port whose origin is
-// also the public URL, as a tunnel would make it.
-func (h *harness) startServe() string {
+// startShareServe runs `mac-secrets serve` on a free loopback port with
+// notifications off; its localhost origin stands in for a tunnel.
+func (h *harness) startShareServe() string {
 	h.t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -29,7 +29,8 @@ func (h *harness) startServe() string {
 	}
 	addr := l.Addr().String()
 	l.Close()
-	origin := "http://" + addr
+	// localhost, not 127.0.0.1: the passkey feature on the same listener needs a domain.
+	origin := fmt.Sprintf("http://localhost:%d", l.Addr().(*net.TCPAddr).Port)
 	ctx, cancel := context.WithCancel(context.Background())
 	c := exec.CommandContext(ctx, binary, "serve", "--public-url", origin, "--listen", addr, "--client-ip-header", "")
 	c.Env = h.env("MAC_SECRETS_SHARE_NOTIFY=off")
@@ -191,7 +192,7 @@ func TestMShareLinks(t *testing.T) {
 	h.check("", 1, "unlock default/timed for 1h (reads only)", "-e", "timed", "unlock")
 	h.check("", 0, "", "-e", "timed", "show", "SHARED_TOKEN")
 	h.reveals++
-	origin := h.startServe()
+	origin := h.startShareServe()
 
 	// Creating a link never prompts; serve's origin is the default.
 	out := h.check("", 0, "", "-e", "timed", "share", "create", "SHARED_TOKEN", "--label", "e2e")
