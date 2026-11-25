@@ -392,6 +392,30 @@ strings are Unicode text; writing them normalizes to composed form (NFC), so
 a value that was only a different encoding of the same characters may not
 come back byte for byte.
 
+### Remote access: passkeys and a VPS
+
+The Mac stays the vault. `mac-secrets serve` runs a small public listener for
+a tunnel (Cloudflare Tunnel recommended, Tailscale as the private
+alternative), so you can read chosen environments from a browser with a
+**passkey**, and from a machine such as a VPS with an **enrolled device key**:
+
+```sh
+mac-secrets -p myapp/ai env remote on            # Touch ID; off by default
+mac-secrets serve --public-url https://secrets.example.com
+mac-secrets passkey add --name iphone            # Touch ID; one-time link
+mac-secrets device add --name vps --env myapp/ai # Touch ID; prints the VPS command
+# on the VPS:
+mac-secrets remote enroll https://secrets.example.com <token>
+mac-secrets remote run -- <agent>
+```
+
+In the browser, a fresh passkey confirmation stands in for Touch ID. Devices
+read only timed environments while they are unlocked, which you can do from
+your phone with a passkey. Values sent to a device are encrypted to its key,
+so the tunnel sees only ciphertext. Nothing remote ever opens a Touch ID sheet
+on the Mac. Setup, the security model, what Cloudflare can see, and the
+alternatives considered are in [docs/REMOTE-ACCESS.md](docs/REMOTE-ACCESS.md).
+
 ### Configuration
 
 | Variable | Default | |

@@ -1,1 +1,0 @@
-import{t as e}from"./jsx-runtime-KTH6olUt.js";var t=e();function n(){return(0,t.jsx)(`main`,{className:`public-shell`,children:(0,t.jsx)(`p`,{children:`Remote access is not available yet.`})})}export{n as default};

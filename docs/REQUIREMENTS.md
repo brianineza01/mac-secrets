@@ -8,7 +8,7 @@ short and the implementation had to interpret it, that is marked
 Sources: **[R]** original request, **[F1]** first follow-up (Touch ID for
 writes, rename, clipboard, import, Terraform), **[F2]** session injection,
 **[F3]** projects confirmation, **[F4]** web UI, **[F5]** per-environment unlock
-policies, **[Rev]** derived from the independent code review (not owner-requested, accepted as quality requirements).
+policies, **[F6]** remote access with passkeys and devices, **[Rev]** derived from the independent code review (not owner-requested, accepted as quality requirements).
 
 ## 1. Core: Go rewrite of ks
 
@@ -171,6 +171,26 @@ time ... another command can request unlock, I unlock it and it continues";
 - While unlocked, any process running as the user can read that environment
   through mac-secrets. README explains this trade-off and an AI agent flow.
 
+**REQ-19 Remote access with passkeys and devices** [F6]
+Owner (2026-11-25): use passkeys in the browser, not only Touch ID on the Mac,
+and reach the same secrets from a VPS or over the network, coordinated with
+share links, probably through Cloudflare Tunnel. Owner delegated the open
+choices; the defaults below were chosen and the alternatives documented in
+docs/REMOTE-ACCESS.md.
+- One public listener (`serve --public-url`, loopback only, for any tunnel)
+  shared with share links; it never serves the admin UI.
+- Per-environment opt-in (`env remote on`, Touch ID; off without a prompt).
+- Passkeys are added only through one-time links created after Touch ID;
+  login and every step-up require user verification; a fresh passkey
+  confirmation replaces Touch ID for reveals and unlocks.
+- Devices are pre-authorized on the Mac (Touch ID), sign every request, and
+  receive values sealed to their own key; they read only timed environments
+  while unlocked. Nothing remote opens a Touch ID sheet.
+- Passkeys, devices, links and the remote switch are HMAC-bound to the
+  master key; revocation never prompts; every remote read is audited.
+- **Interpretation**: passkeys are an authentication check like Touch ID, not
+  a decryption key; PRF key slots are documented as the follow-up.
+
 ## 6. Quality requirements
 
 **REQ-15 Process and verification** [R]
@@ -190,4 +210,4 @@ time ... another command can request unlock, I unlock it and it continues";
 
 - Signed binary and `SecAccessControl`-protected master key (REQ-6).
 - fish shell support for `inject`/`eject`.
-- Sync/sharing between machines.
+- Sync between machines (remote access reads through the Mac; PRF key slots for an offline copy are a documented follow-up).

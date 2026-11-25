@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-LKYXHABd.js";var t=e();function n(){return(0,t.jsx)(`main`,{className:`public-shell`,children:(0,t.jsx)(`p`,{children:`Share links are not available yet.`})})}export{n as default};

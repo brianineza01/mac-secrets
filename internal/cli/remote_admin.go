@@ -247,7 +247,11 @@ access (env remote on), has a timed unlock policy and is unlocked.`,
 				}
 				paths += s.Path()
 			}
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", d.ID, d.Name, paths, fmtTime(d.CreatedAt), fmtTime(d.ExpiresAt), fmtTimePtr(d.LastUsedAt), state(d.Valid, d.RevokedAt))
+			st := state(d.Valid, d.RevokedAt)
+			if st == "invalid" && d.RevokedAt == nil && !time.Now().Before(d.ExpiresAt) {
+				st = "expired"
+			}
+			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", d.ID, d.Name, paths, fmtTime(d.CreatedAt), fmtTime(d.ExpiresAt), fmtTimePtr(d.LastUsedAt), st)
 		}
 		return tw.Flush()
 	}}
