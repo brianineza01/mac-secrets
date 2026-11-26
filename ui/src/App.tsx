@@ -1,4 +1,5 @@
 import { OverlayHost } from '@ui-sdk/react/overlays'
+import { ContextBar } from './components/ContextBar'
 import { RevealDialog } from './components/RevealDialog'
 import { Sidebar } from './components/Sidebar'
 import { LockIcon } from './icons'
@@ -24,6 +25,7 @@ function Shell() {
 
   return (
     <div className="app">
+      <ContextBar />
       <Sidebar />
       <main className="main">
         {view === 'secrets' && <SecretsView />}

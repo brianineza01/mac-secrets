@@ -26,7 +26,6 @@ export type Secret = {
 
 export type Status = {
   db_path: string
-  saved_context: Selection
   selection: Selection
   selection_error: string
   master_key_present: boolean

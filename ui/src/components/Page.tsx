@@ -1,10 +1,8 @@
 export function PageHeader({
-  eyebrow,
   title,
   description,
   actions,
 }: {
-  eyebrow?: React.ReactNode
   title: React.ReactNode
   description?: React.ReactNode
   actions?: React.ReactNode
@@ -12,7 +10,6 @@ export function PageHeader({
   return (
     <header className="page-head">
       <div className="page-title">
-        {eyebrow && <div className="eyebrow">{eyebrow}</div>}
         <h1>{title}</h1>
         {description && <p>{description}</p>}
       </div>

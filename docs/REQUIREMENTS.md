@@ -144,6 +144,11 @@ secrets, history), including copying a secret to send or share it.
 - Sharing: copy via the concealed, auto-clearing clipboard; reveal in the page
   (auto-hides); optional browser-clipboard copy (not auto-cleared); export
   download.
+- **Owner decision** (2026-11-26): the UI has no default project or
+  environment. Both are always required: the UI names them in every request,
+  the API rejects requests that leave either out, and the CLI's saved context
+  is not used or set from the UI. Switching happens from a project/environment
+  bar at the top that keeps the current page.
 
 **REQ-18 Per-environment read unlock policies** [F5]
 Owner: "environments where I want approval every time" vs "unlock for a long

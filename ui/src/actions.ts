@@ -54,16 +54,6 @@ export async function removeProject(name: string, refresh: () => Promise<void>) 
   }
 }
 
-export async function saveDefault(sel: Selection, refresh: () => Promise<void>) {
-  try {
-    await api('context', 'POST', sel)
-    await refresh()
-    toast.success(`${sel.project}/${sel.env} is now the default`, { description: 'The CLI uses it when no project or environment is given.' })
-  } catch (error) {
-    toast.error(errorMessage(error))
-  }
-}
-
 export async function copyOnMac(sel: Selection, name: string, clearAfter: string) {
   try {
     await api('copy', 'POST', { ...sel, name, clear_after: clearAfter })

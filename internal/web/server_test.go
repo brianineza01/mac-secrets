@@ -106,7 +106,7 @@ func (h *harness) ok(method, path, body string) *httptest.ResponseRecorder {
 }
 func (h *harness) add(name, value string) {
 	h.t.Helper()
-	body, _ := json.Marshal(map[string]any{"name": name, "value": value, "no_hint": true})
+	body, _ := json.Marshal(map[string]any{"project": "default", "env": "default", "name": name, "value": value, "no_hint": true})
 	h.ok("POST", "/api/secrets", string(body))
 }
 
@@ -191,7 +191,7 @@ func TestSecurityBoundary(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			res := h.request("POST", "/api/secrets", `{"name":"NEVER","value":"secret"}`, true, test.headers)
+			res := h.request("POST", "/api/secrets", `{"project":"default","env":"default","name":"NEVER","value":"secret"}`, true, test.headers)
 			if res.Code != test.status {
 				t.Fatalf("status %d, want %d: %s", res.Code, test.status, res.Body)
 			}
@@ -206,7 +206,7 @@ func TestSecurityBoundary(t *testing.T) {
 		t.Fatal("configured server Origin rejected")
 	}
 	var secrets []secretInfo
-	h.get("/api/secrets", &secrets)
+	h.get("/api/secrets?project=default&env=default", &secrets)
 	if len(secrets) != 0 {
 		t.Fatal("rejected request wrote data")
 	}
@@ -269,8 +269,8 @@ func TestHeadersAndEmbeddedAssets(t *testing.T) {
 func TestBodyLimitsAndJSON(t *testing.T) {
 	h := newHarness(t)
 	for _, test := range []struct{ path, body string }{
-		{"/api/secrets", `{"name":"HUGE","value":"` + strings.Repeat("x", bodyLimit) + `"}`},
-		{"/api/import", `{"text":"BIG=` + strings.Repeat("x", importLimit) + `"}`},
+		{"/api/secrets", `{"project":"default","env":"default","name":"HUGE","value":"` + strings.Repeat("x", bodyLimit) + `"}`},
+		{"/api/import", `{"project":"default","env":"default","text":"BIG=` + strings.Repeat("x", importLimit) + `"}`},
 		{"/api/generate", `{}` + strings.Repeat(" ", bodyLimit)},
 	} {
 		res := h.request("POST", test.path, test.body, true, nil)
@@ -285,9 +285,9 @@ func TestBodyLimitsAndJSON(t *testing.T) {
 		}
 	}
 	// Imports have a distinct 5 MiB budget; a dry run larger than 1 MiB works.
-	h.ok("POST", "/api/import", `{"text":"BIG=`+strings.Repeat("x", bodyLimit+1)+`","dry_run":true}`)
+	h.ok("POST", "/api/import", `{"project":"default","env":"default","text":"BIG=`+strings.Repeat("x", bodyLimit+1)+`","dry_run":true}`)
 	var secrets []secretInfo
-	h.get("/api/secrets", &secrets)
+	h.get("/api/secrets?project=default&env=default", &secrets)
 	if len(secrets) != 0 {
 		t.Fatal("oversized/dry-run wrote data")
 	}
@@ -332,16 +332,16 @@ func (h *harness) snapshot() string {
 }
 func TestSensitiveEndpointsPromptOnceAndRefusalChangesNothing(t *testing.T) {
 	tests := []struct{ name, method, path, body, verb string }{
-		{"update", "PUT", "/api/secrets", `{"name":"A","value":"replacement"}`, "update"},
-		{"set existing", "POST", "/api/secrets/set", `{"name":"A","value":"replacement"}`, "update"},
-		{"rename", "POST", "/api/secrets/rename", `{"name":"A","new_name":"RENAMED"}`, "rename"},
-		{"remove single", "POST", "/api/secrets/remove", `{"names":["A"]}`, "remove"},
-		{"remove multiple", "POST", "/api/secrets/remove", `{"names":["A","B"]}`, "remove"},
-		{"reveal", "POST", "/api/reveal", `{"names":["A","B"]}`, "reveal"},
-		{"copy", "POST", "/api/copy", `{"name":"A"}`, "copy"},
-		{"export", "POST", "/api/export", `{"format":"dotenv"}`, "export"},
-		{"export clipboard", "POST", "/api/export", `{"format":"dotenv","clipboard":true}`, "export"},
-		{"overwrite import", "POST", "/api/import", `{"text":"A=replacement\nNEW=never\n","overwrite":true}`, "overwrite"},
+		{"update", "PUT", "/api/secrets", `{"project":"default","env":"default","name":"A","value":"replacement"}`, "update"},
+		{"set existing", "POST", "/api/secrets/set", `{"project":"default","env":"default","name":"A","value":"replacement"}`, "update"},
+		{"rename", "POST", "/api/secrets/rename", `{"project":"default","env":"default","name":"A","new_name":"RENAMED"}`, "rename"},
+		{"remove single", "POST", "/api/secrets/remove", `{"project":"default","env":"default","names":["A"]}`, "remove"},
+		{"remove multiple", "POST", "/api/secrets/remove", `{"project":"default","env":"default","names":["A","B"]}`, "remove"},
+		{"reveal", "POST", "/api/reveal", `{"project":"default","env":"default","names":["A","B"]}`, "reveal"},
+		{"copy", "POST", "/api/copy", `{"project":"default","env":"default","name":"A"}`, "copy"},
+		{"export", "POST", "/api/export", `{"project":"default","env":"default","format":"dotenv"}`, "export"},
+		{"export clipboard", "POST", "/api/export", `{"project":"default","env":"default","format":"dotenv","clipboard":true}`, "export"},
+		{"overwrite import", "POST", "/api/import", `{"project":"default","env":"default","text":"A=replacement\nNEW=never\n","overwrite":true}`, "overwrite"},
 		{"remove environment", "DELETE", "/api/environments", `{"project":"default","env":"default","force":true}`, "remove"},
 		{"remove project", "DELETE", "/api/projects", `{"name":"default","force":true}`, "remove"},
 	}
@@ -383,8 +383,8 @@ func TestSensitiveEndpointsPromptOnceAndRefusalChangesNothing(t *testing.T) {
 func TestNoRevealedValuesInGETs(t *testing.T) {
 	h := newHarness(t)
 	h.add("A", "sentinel-secret-12345")
-	h.ok("POST", "/api/reveal", `{"names":["A"]}`)
-	for _, path := range append(uiAssets(t), "/", "/api/status", "/api/session", "/api/projects", "/api/environments", "/api/secrets", "/api/secrets?removed=true", "/api/history?all=true", "/api/reveal?names=A", "/api/copy?name=A", "/api/export?format=json", "/api/generate", "/api/secrets/set", "/api/import") {
+	h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["A"]}`)
+	for _, path := range append(uiAssets(t), "/", "/api/status", "/api/session", "/api/projects", "/api/environments", "/api/secrets", "/api/secrets?project=default&env=default&removed=true", "/api/history?all=true", "/api/reveal?names=A", "/api/copy?name=A", "/api/export?format=json", "/api/generate", "/api/secrets/set", "/api/import") {
 		res := h.request("GET", path, "", true, nil)
 		if strings.Contains(res.Body.String(), "sentinel-secret-12345") || strings.Contains(res.Body.String(), "ciphertext") {
 			t.Fatalf("GET %s returned secret material", path)
@@ -394,13 +394,13 @@ func TestNoRevealedValuesInGETs(t *testing.T) {
 		t.Fatal("GET decrypted or prompted")
 	}
 	var events []map[string]any
-	h.get("/api/history?action=reveal", &events)
+	h.get("/api/history?project=default&env=default&action=reveal", &events)
 	if len(events) != 1 || events[0]["detail"] != "ui-show" {
 		t.Fatalf("UI audit purpose: %+v", events)
 	}
-	h.ok("POST", "/api/copy", `{"name":"A","clear_after":"0"}`)
-	h.ok("POST", "/api/export", `{"format":"json"}`)
-	h.get("/api/history?action=reveal", &events)
+	h.ok("POST", "/api/copy", `{"project":"default","env":"default","name":"A","clear_after":"0"}`)
+	h.ok("POST", "/api/export", `{"project":"default","env":"default","format":"json"}`)
+	h.get("/api/history?project=default&env=default&action=reveal", &events)
 	if len(events) != 3 || events[1]["detail"] != "ui-copy" || events[2]["detail"] != "ui-export" {
 		t.Fatalf("UI audit purposes: %+v", events)
 	}
@@ -420,7 +420,9 @@ func TestVaultOperationsSerialized(t *testing.T) {
 	h.v.Auth = blocker
 	first := make(chan *httptest.ResponseRecorder, 1)
 	second := make(chan *httptest.ResponseRecorder, 1)
-	go func() { first <- h.request("POST", "/api/reveal", `{"names":["A"]}`, true, nil) }()
+	go func() {
+		first <- h.request("POST", "/api/reveal", `{"project":"default","env":"default","names":["A"]}`, true, nil)
+	}()
 	select {
 	case <-blocker.entered:
 	case <-time.After(time.Second):
@@ -444,7 +446,7 @@ func TestVaultOperationsSerialized(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Go(func() {
-			res := h.request("POST", "/api/reveal", `{"names":["A"]}`, true, nil)
+			res := h.request("POST", "/api/reveal", `{"project":"default","env":"default","names":["A"]}`, true, nil)
 			if res.Code != 200 {
 				t.Errorf("concurrent reveal: %d", res.Code)
 			}
@@ -505,7 +507,9 @@ func TestRequestsResetIdleAndActivePromptPreventsShutdown(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.server.Run(ctx, listener, 100*time.Millisecond) }()
 	first := make(chan *httptest.ResponseRecorder, 1)
-	go func() { first <- h.request("POST", "/api/reveal", `{"names":["A"]}`, true, nil) }()
+	go func() {
+		first <- h.request("POST", "/api/reveal", `{"project":"default","env":"default","names":["A"]}`, true, nil)
+	}()
 	<-blocker.entered
 	select {
 	case err := <-done:
@@ -591,12 +595,12 @@ func TestClipboardFailuresAreReturned(t *testing.T) {
 	h := newHarness(t)
 	h.add("A", "secret-12345678")
 	h.server.config.LaunchClipboardClear = func(int64, time.Duration) error { return errors.New("launcher failed") }
-	res := h.request("POST", "/api/copy", `{"name":"A"}`, true, nil)
+	res := h.request("POST", "/api/copy", `{"project":"default","env":"default","name":"A"}`, true, nil)
 	if res.Code != 400 || !strings.Contains(res.Body.String(), "launcher failed") {
 		t.Fatal(res.Code, res.Body)
 	}
 	h.server.config.Clipboard = func([]byte) (int64, error) { return 0, errors.New("clipboard failed") }
-	res = h.request("POST", "/api/copy", `{"name":"A"}`, true, nil)
+	res = h.request("POST", "/api/copy", `{"project":"default","env":"default","name":"A"}`, true, nil)
 	if res.Code != 400 || !strings.Contains(res.Body.String(), "clipboard failed") {
 		t.Fatal(res.Code, res.Body)
 	}

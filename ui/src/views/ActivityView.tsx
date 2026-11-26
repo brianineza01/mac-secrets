@@ -7,7 +7,7 @@ import { toast } from '@ui-sdk/react/toast'
 import { useCallback, useEffect, useState } from 'react'
 import { api, formatDate, query, relativeTime, type HistoryEvent } from '../api'
 import { Empty, PageHeader, Panel } from '../components/Page'
-import { ActivityIcon, FolderIcon, LayersIcon, RefreshIcon } from '../icons'
+import { ActivityIcon, RefreshIcon } from '../icons'
 import { errorMessage, useVault } from '../vault'
 
 function tone(action: string) {
@@ -18,12 +18,13 @@ function tone(action: string) {
 }
 
 export function ActivityView() {
-  const { selection } = useVault()
+  const { selection, currentEnv } = useVault()
   const [events, setEvents] = useState<HistoryEvent[]>([])
   const [secret, setSecret] = useState('')
   const [action, setAction] = useState('')
   const [limit, setLimit] = useState(100)
-  const [all, setAll] = useState(false)
+  const [allChosen, setAll] = useState(false)
+  const all = allChosen || !currentEnv
   const [loading, setLoading] = useState(false)
   const [applied, setApplied] = useState({ secret: '', action: '', limit: 100 })
 
@@ -47,9 +48,12 @@ export function ActivityView() {
   return (
     <div className="page">
       <PageHeader
-        eyebrow={all ? <>All projects</> : <><FolderIcon />{selection.project || '—'}<span className="sep">/</span><LayersIcon />{selection.env || '—'}</>}
         title="Activity"
-        description="Every reveal, copy, export and change is recorded. Values never appear in history."
+        description={
+          all
+            ? 'Every reveal, copy, export and change across the vault. Values never appear in history.'
+            : <>Every reveal, copy, export and change in <strong>{selection.project}/{selection.env}</strong>. Values never appear in history.</>
+        }
         actions={<Button onClick={load}><RefreshIcon />Refresh</Button>}
       />
       <Panel className="table-panel">
@@ -75,8 +79,8 @@ export function ActivityView() {
             </NumberInput>
           </Field>
           <label className="inline-switch">
-            <Switch checked={all} onCheckedChange={setAll}><SwitchThumb /></Switch>
-            All contexts
+            <Switch checked={all} disabled={!currentEnv} onCheckedChange={setAll}><SwitchThumb /></Switch>
+            All projects
           </label>
           <Button type="submit" data-variant="solid">Apply filters</Button>
         </form>

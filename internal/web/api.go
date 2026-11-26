@@ -18,14 +18,33 @@ type selection struct {
 	Env     string `json:"env"`
 }
 
+// target never falls back to a saved or launch context: the page always names
+// the environment it shows, so a request can't land somewhere else.
 func (s *Server) target(sel selection) (store.Env, error) {
+	if sel.Project == "" || sel.Env == "" {
+		return store.Env{}, bad("project and env are required")
+	}
+	return s.vault.Store.GetEnv(sel.Project, sel.Env)
+}
+
+// launchSelection is where the page opens when mac-secrets ui got -p/-e (or
+// their environment variables). Names that no longer exist are dropped.
+func (s *Server) launchSelection() (selection, string) {
+	sel := selection{Project: s.config.Project}
 	if sel.Project == "" {
-		sel.Project = s.config.Project
+		return selection{}, ""
 	}
-	if sel.Env == "" {
-		sel.Env = s.config.Env
+	if _, err := s.vault.Store.GetProject(sel.Project); err != nil {
+		return selection{}, err.Error()
 	}
-	return s.vault.Resolve(sel.Project, sel.Env)
+	if s.config.Env == "" {
+		return sel, ""
+	}
+	if _, err := s.vault.Store.GetEnv(sel.Project, s.config.Env); err != nil {
+		return sel, err.Error()
+	}
+	sel.Env = s.config.Env
+	return sel, ""
 }
 func querySelection(r *http.Request) selection {
 	return selection{r.URL.Query().Get("project"), r.URL.Query().Get("env")}
@@ -89,10 +108,6 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 	case "GET /api/session":
 		return map[string]any{"csrf_token": s.csrf, "clear_after": s.config.ClearAfter.String()}, nil
 	case "GET /api/status":
-		cur, err := v.Current()
-		if err != nil {
-			return nil, err
-		}
 		id, err := v.KeyID()
 		if err != nil {
 			return nil, err
@@ -105,13 +120,8 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		selected, selErr := s.target(selection{})
-		active := selection{selected.Project, selected.Name}
-		detail := ""
-		if selErr != nil {
-			detail = selErr.Error()
-		}
-		return map[string]any{"db_path": s.config.DBPath, "saved_context": selection{cur.Project, cur.Env}, "selection": active, "selection_error": detail, "master_key_present": id != "", "auth": st, "secret_count": count}, nil
+		launch, detail := s.launchSelection()
+		return map[string]any{"db_path": s.config.DBPath, "selection": launch, "selection_error": detail, "master_key_present": id != "", "auth": st, "secret_count": count}, nil
 	case "POST /api/init":
 		var req struct{}
 		if err := decode(r, &req); err != nil {
@@ -149,6 +159,9 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		if err := decode(r, &req); err != nil {
 			return nil, err
+		}
+		if len(req.Environments) == 0 {
+			return nil, bad("a project needs at least one environment")
 		}
 		p, err := v.Store.CreateProject(req.Name, req.Environments)
 		return map[string]string{"name": p.Name}, err
@@ -269,17 +282,6 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, &httpError{409, "environment still holds secrets; enable force to remove them too"}
 		}
 		return map[string]bool{"ok": true}, v.RemoveEnv(e.Project, e.Name)
-	case "POST /api/context":
-		var req selection
-		if err := decode(r, &req); err != nil {
-			return nil, err
-		}
-		e, err := v.Use(req.Project, req.Env)
-		if err == nil {
-			s.config.Project = e.Project
-			s.config.Env = e.Name
-		}
-		return s.envMetadata(e, err)
 	case "GET /api/secrets":
 		e, err := s.target(querySelection(r))
 		if err != nil {
@@ -455,12 +457,12 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 		}
 		sel := querySelection(r)
-		if q.Get("all") != "true" && sel.Project == "" && sel.Env == "" {
-			e, err := s.target(sel)
-			if err != nil {
-				return nil, err
+		if q.Get("all") == "true" {
+			if sel.Env != "" && sel.Project == "" {
+				return nil, bad("env needs a project")
 			}
-			sel = selection{e.Project, e.Name}
+		} else if _, err := s.target(sel); err != nil {
+			return nil, err
 		}
 		actions := []string{}
 		for _, a := range strings.Split(q.Get("action"), ",") {

@@ -289,7 +289,7 @@ func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
 	if text := page("Secrets"); !strings.Contains(text, "Secrets") {
 		t.Fatalf("the secrets page did not render:\n%s", text)
 	}
-	click := fmt.Sprintf(`(function(){var b=[].slice.call(document.querySelectorAll('nav[aria-label="Workspace"] button')).filter(function(x){return x.textContent.trim()===%q})[0]; if(!b) return 'missing'; b.click(); return 'clicked'})()`, nav)
+	click := fmt.Sprintf(`(function(){var b=[].slice.call(document.querySelectorAll('nav[aria-label="Workspace"] a')).filter(function(x){return x.textContent.trim()===%q})[0]; if(!b) return 'missing'; b.click(); return 'clicked'})()`, nav)
 	if got, err := conn.eval(click); err != nil || got != "clicked" {
 		t.Fatalf("click %q: %q %v", nav, got, err)
 	}

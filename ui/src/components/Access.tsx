@@ -35,19 +35,6 @@ export function LockMark({ env }: { env: Env }) {
   )
 }
 
-export function LockBadge({ env }: { env: Env | undefined }) {
-  const now = useClock()
-  if (!env) return null
-  const state = lockState(env, now)
-  if (state === 'always') return <span className="badge">{describePolicy(0)}</span>
-  const until = untilOf(env)
-  return (
-    <span className={state === 'unlocked' ? 'badge accent lock-badge' : 'badge lock-badge'}>
-      {state === 'unlocked' ? <UnlockIcon /> : <LockIcon />}
-      {state === 'unlocked' ? `Unlocked until ${formatUntil(until, now)}, ${formatRemaining(until - now)} left` : 'Locked'}
-    </span>
-  )
-}
 
 export function AccessCell({ env, onChangePolicy, onLock }: { env: Env; onChangePolicy: () => void; onLock: () => Promise<void> }) {
   const now = useClock()
@@ -84,7 +71,7 @@ export function LockAllRow() {
   const unlocked = useUnlocked()
   if (unlocked.length === 0) return null
   return (
-    <div className="sidebar-locks">
+    <div className="lock-all">
       <UnlockIcon />
       <span>{unlocked.length} unlocked</span>
       <Button className="ghost" onClick={() => lockAll(() => syncLocks())}>Lock all</Button>

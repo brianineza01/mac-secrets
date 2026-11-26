@@ -7,18 +7,19 @@ import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { toast } from '@ui-sdk/react/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { copyOnMac, removeEnvironment, saveDefault } from '../actions'
+import { copyOnMac, removeEnvironment } from '../actions'
 import { api, formatDate, query, relativeTime, type Secret } from '../api'
 import { AccessStrip } from '../components/Access'
+import { ChooseContext } from '../components/ChooseContext'
 import { Empty, PageHeader, Panel, Stat } from '../components/Page'
 import { PromptStatus } from '../components/Prompt'
 import { RenameDialog, SecretDialog, type SecretTarget } from '../components/SecretDialogs'
-import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, LayersIcon, MoreIcon, PlusIcon, SearchIcon, SpinnerIcon, StarIcon, TrashIcon } from '../icons'
+import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, MoreIcon, PlusIcon, SearchIcon, SpinnerIcon, TrashIcon } from '../icons'
 import { CONFIRM_DETAIL, usePrompting } from '../prompt'
 import { errorMessage, useVault } from '../vault'
 
 export function SecretsView() {
-  const { selection, projects, status, currentEnv, refresh, reveal, hide, clearAfter, setView } = useVault()
+  const { selection, projects, currentEnv, currentProject: project, refresh, reveal, hide, clearAfter, setView } = useVault()
   const [secrets, setSecrets] = useState<Secret[]>([])
   const [loading, setLoading] = useState(false)
   const [showRemoved, setShowRemoved] = useState(false)
@@ -28,9 +29,7 @@ export function SecretsView() {
   const [renaming, setRenaming] = useState<string | null>(null)
   const [busy, setBusy] = useState('')
   const waiting = usePrompting(busy !== '')
-  const hasContext = Boolean(selection.project && selection.env)
-  const project = projects.find((p) => p.name === selection.project)
-  const isDefault = status?.saved_context.project === selection.project && status?.saved_context.env === selection.env
+  const hasContext = Boolean(currentEnv)
 
   const load = useCallback(async () => {
     if (!selection.project || !selection.env) {
@@ -117,35 +116,25 @@ export function SecretsView() {
 
   if (!hasContext) {
     return (
-      <div className="page">
-        <PageHeader title="Secrets" description="Pick an environment in the sidebar, or create a project to begin." />
-        <Panel>
-          <Empty icon={<FolderIcon />} title={projects.length ? 'No environment selected' : 'Your vault is empty'}>
-            <p>{projects.length ? 'Choose an environment from the sidebar.' : 'Use the + next to Projects in the sidebar to create your first project.'}</p>
-          </Empty>
-        </Panel>
-      </div>
+      <ChooseContext title="Secrets" description="Values stay encrypted until you approve Touch ID or your Mac password." />
     )
   }
 
   return (
     <div className="page">
       <PageHeader
-        eyebrow={<><FolderIcon />{selection.project}<span className="sep">/</span><LayersIcon />{selection.env}{isDefault && <span className="badge accent"><StarIcon />Default</span>}</>}
         title="Secrets"
         description="Values stay encrypted until you approve Touch ID or your Mac password."
         actions={
           <>
             <Menu
               onAction={(value) => {
-                if (value === 'default') return saveDefault(selection, () => refresh())
                 if (value === 'remove') return removeEnvironment(selection, () => refresh())
                 if (value === 'export') setView('transfer')
               }}
             >
               <MenuTrigger aria-label="Environment actions"><MoreIcon /></MenuTrigger>
               <MenuContent align="end">
-                <MenuItem value="default" disabled={isDefault}>Make default for the CLI</MenuItem>
                 <MenuItem value="export">Import or export…</MenuItem>
                 <MenuSeparator />
                 <MenuItem value="remove" className="danger">Remove environment…</MenuItem>

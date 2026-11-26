@@ -3,8 +3,12 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { api, ApiError, onRead, setCsrf, type Env, type Project, type Selection, type Status } from './api'
 import { ClockContext } from './clock'
 import { formatUntil, lockState, pathOf, untilOf, type LockState } from './locks'
+import { parseRoute, routeHref, sameRoute, type Route, type View } from './route'
 
-export type View = 'secrets' | 'transfer' | 'activity' | 'generate' | 'vault'
+export type { Route, View }
+
+
+export type Creating = { kind: 'project' } | { kind: 'env'; project: string } | null
 
 export type RevealOptions = {
   copy?: () => Promise<unknown>
@@ -25,9 +29,13 @@ type VaultState = {
   setClearAfter: (value: string) => void
   select: (selection: Selection) => void
   setView: (view: View) => void
-  refresh: (prefer?: Partial<Selection>) => Promise<void>
+  hrefFor: (next: Partial<Route>) => string
+  creating: Creating
+  setCreating: (creating: Creating) => void
+  refresh: (prefer?: Selection) => Promise<void>
   syncLocks: (options?: { announce?: boolean }) => Promise<void>
   currentEnv: Env | undefined
+  currentProject: Project | undefined
   reveal: (title: string, load: () => Promise<string>, options?: RevealOptions) => Promise<boolean>
   hide: () => void
 }
@@ -40,17 +48,11 @@ export function useVault() {
   return value
 }
 
-function resolve(projects: Project[], wanted: Partial<Selection>, fallback: Selection): Selection {
-  const project =
-    projects.find((p) => p.name === wanted.project) ??
-    projects.find((p) => p.name === fallback.project) ??
-    projects[0]
+// Only names that still exist survive; nothing is picked on the person's behalf.
+function existing(projects: Project[], wanted: Selection): Selection {
+  const project = projects.find((p) => p.name === wanted.project)
   if (!project) return { project: '', env: '' }
-  const env =
-    project.environments.find((e) => e.name === wanted.env) ??
-    project.environments.find((e) => e.name === fallback.env) ??
-    project.environments[0]
-  return { project: project.name, env: env?.name ?? '' }
+  return { project: project.name, env: project.environments.some((e) => e.name === wanted.env) ? wanted.env : '' }
 }
 
 export function VaultProvider({ children }: { children: React.ReactNode }) {
@@ -58,25 +60,26 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [fatal, setFatal] = useState('')
   const [projects, setProjects] = useState<Project[]>([])
   const [status, setStatus] = useState<Status | null>(null)
-  const [selection, setSelection] = useState<Selection>({ project: '', env: '' })
-  const [view, setViewState] = useState<View>('secrets')
+  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash))
+  const [creating, setCreating] = useState<Creating>(null)
   const [clearAfter, setClearAfter] = useState('45s')
   const [revealed, setRevealed] = useState<Revealed | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const revision = useRef(0)
+  const launchApplied = useRef(false)
   const projectsSeq = useRef(0)
   const lockStates = useRef(new Map<string, LockState>())
   const projectsRef = useRef(projects)
-  const selectionRef = useRef(selection)
+  const routeRef = useRef(route)
   useEffect(() => {
-    selectionRef.current = selection
+    routeRef.current = route
     projectsRef.current = projects
-  }, [selection, projects])
+  }, [route, projects])
 
-  const currentEnv = useMemo(
-    () => projects.find((p) => p.name === selection.project)?.environments.find((e) => e.name === selection.env),
-    [projects, selection],
-  )
+  const { view } = route
+  const selection = useMemo<Selection>(() => ({ project: route.project, env: route.env }), [route.project, route.env])
+  const currentProject = useMemo(() => projects.find((p) => p.name === selection.project), [projects, selection])
+  const currentEnv = useMemo(() => currentProject?.environments.find((e) => e.name === selection.env), [currentProject, selection])
 
   const anyUnlocked = useMemo(
     () => projects.some((p) => p.environments.some((e) => lockState(e, now) === 'unlocked')),
@@ -143,24 +146,44 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     return true
   }, [])
 
-  const refresh = useCallback(async (prefer: Partial<Selection> = {}) => {
+  const navigate = useCallback((next: Route, { replace = false } = {}) => {
+    const current = routeRef.current
+    if (!sameRoute(next, current)) hide()
+    routeRef.current = next
+    setRoute((prev) => (sameRoute(prev, next) ? prev : next))
+    const href = routeHref(next)
+    if (window.location.hash === href) return
+    if (replace) window.history.replaceState(null, '', href)
+    else window.history.pushState(null, '', href)
+  }, [hide])
+
+  // A launch with -p/-e opens there when the address names no project; the saved CLI context is never used.
+  const refresh = useCallback(async (prefer?: Selection) => {
     const [ps, st] = await Promise.all([loadProjects(false), api<Status>('status')])
     setStatus(st)
-    const current = selectionRef.current
-    const wanted = { project: prefer.project ?? current.project, env: prefer.env ?? (prefer.project ? undefined : current.env) }
-    const next = resolve(ps, wanted.project ? wanted : st.selection, st.selection)
-    setSelection((prev) => (prev.project === next.project && prev.env === next.env ? prev : next))
-  }, [loadProjects])
+    const current = routeRef.current
+    const wanted = prefer ?? (current.project || launchApplied.current ? current : st.selection)
+    launchApplied.current = true
+    navigate({ view: current.view, ...existing(ps, wanted) }, { replace: !prefer })
+  }, [loadProjects, navigate])
 
-  const select = useCallback((next: Selection) => {
-    hide()
-    setSelection(next)
-  }, [hide])
+  const select = useCallback((next: Selection) => navigate({ ...routeRef.current, ...next }), [navigate])
+  const setView = useCallback((next: View) => navigate({ ...routeRef.current, view: next }), [navigate])
+  const hrefFor = useCallback((next: Partial<Route>) => routeHref({ ...route, ...next }), [route])
 
-  const setView = useCallback((next: View) => {
-    hide()
-    setViewState(next)
-  }, [hide])
+  useEffect(() => {
+    const onAddress = () => {
+      const next = parseRoute(window.location.hash)
+      const valid = { view: next.view, ...existing(projectsRef.current, next) }
+      navigate(valid, { replace: true })
+    }
+    window.addEventListener('hashchange', onAddress)
+    window.addEventListener('popstate', onAddress)
+    return () => {
+      window.removeEventListener('hashchange', onAddress)
+      window.removeEventListener('popstate', onAddress)
+    }
+  }, [navigate])
 
   useEffect(() => {
     let live = true
@@ -187,11 +210,9 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     }
     document.addEventListener('visibilitychange', onHidden)
     window.addEventListener('pagehide', hide)
-    window.addEventListener('popstate', hide)
     return () => {
       document.removeEventListener('visibilitychange', onHidden)
       window.removeEventListener('pagehide', hide)
-      window.removeEventListener('popstate', hide)
     }
   }, [hide])
 
@@ -199,8 +220,8 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   useEffect(
     () =>
       onRead((body) => {
-        const project = String(body.project ?? selectionRef.current.project)
-        const name = String(body.env ?? selectionRef.current.env)
+        const project = String(body.project ?? '')
+        const name = String(body.env ?? '')
         const env = projectsRef.current.find((p) => p.name === project)?.environments.find((e) => e.name === name)
         if (env && env.unlock_ttl_seconds > 0) syncLocks({ announce: true }).catch(() => {})
       }),
@@ -230,10 +251,10 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo(
     () => ({
-      ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv,
-      setClearAfter, select, setView, refresh, syncLocks, reveal, hide,
+      ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv, currentProject, creating,
+      setClearAfter, select, setView, hrefFor, setCreating, refresh, syncLocks, reveal, hide,
     }),
-    [ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv, select, setView, refresh, syncLocks, reveal, hide],
+    [ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv, currentProject, creating, select, setView, hrefFor, refresh, syncLocks, reveal, hide],
   )
   return (
     <VaultContext value={value}>

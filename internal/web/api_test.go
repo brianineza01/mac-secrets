@@ -14,13 +14,15 @@ func TestProjectsEnvironmentsContextAndStatus(t *testing.T) {
 	h := newHarness(t)
 	var status struct {
 		DBPath   string    `json:"db_path"`
-		Saved    selection `json:"saved_context"`
 		Selected selection `json:"selection"`
 		Master   bool      `json:"master_key_present"`
 	}
 	h.get("/api/status", &status)
-	if status.DBPath != h.server.config.DBPath || status.Saved != (selection{"default", "default"}) || status.Master {
+	if status.DBPath != h.server.config.DBPath || status.Selected != (selection{}) || status.Master {
 		t.Fatalf("initial status: %+v", status)
+	}
+	if res := h.request("POST", "/api/projects", `{"name":"bare"}`, true, nil); res.Code != 400 || !strings.Contains(res.Body.String(), "at least one environment") {
+		t.Fatalf("project without environments: %d %s", res.Code, res.Body)
 	}
 	h.ok("POST", "/api/projects", `{"name":"app","environments":["dev","prod"]}`)
 	h.ok("POST", "/api/environments", `{"project":"app","name":"qa"}`)
@@ -34,10 +36,8 @@ func TestProjectsEnvironmentsContextAndStatus(t *testing.T) {
 	if len(es) != 3 || es[0].Name != "dev" || es[0].CreatedAt.IsZero() {
 		t.Fatalf("environments: %+v", es)
 	}
-	h.ok("POST", "/api/context", `{"project":"app","env":"prod"}`)
-	h.get("/api/status", &status)
-	if status.Saved != (selection{"app", "prod"}) || status.Selected != status.Saved {
-		t.Fatalf("saved context: %+v", status)
+	if res := h.request("POST", "/api/context", `{"project":"app","env":"prod"}`, true, nil); res.Code != 405 {
+		t.Fatalf("saving a default context is gone: %d %s", res.Code, res.Body)
 	}
 	h.ok("POST", "/api/secrets", `{"project":"app","env":"dev","name":"K","value":"secret-12345"}`)
 	h.get("/api/projects", &ps)
@@ -64,10 +64,6 @@ func TestProjectsEnvironmentsContextAndStatus(t *testing.T) {
 	if len(h.auth.Reasons) != 1 {
 		t.Fatal(h.auth.Reasons)
 	}
-	h.get("/api/status", &status)
-	if status.Saved.Project != "" {
-		t.Fatal("removed saved context not cleared")
-	}
 	h.ok("POST", "/api/init", `{}`)
 	h.get("/api/status", &status)
 	if !status.Master {
@@ -77,34 +73,34 @@ func TestProjectsEnvironmentsContextAndStatus(t *testing.T) {
 
 func TestSecretLifecycleAndGeneration(t *testing.T) {
 	h := newHarness(t)
-	h.ok("POST", "/api/secrets", `{"name":"A","value":"abcdefghijkl"}`)
-	h.ok("POST", "/api/secrets/set", `{"name":"B","value":"hidden-hint-value","no_hint":true}`)
-	h.ok("POST", "/api/secrets", `{"name":"GEN","generate":true,"charset":"numeric","length":20}`)
+	h.ok("POST", "/api/secrets", `{"project":"default","env":"default","name":"A","value":"abcdefghijkl"}`)
+	h.ok("POST", "/api/secrets/set", `{"project":"default","env":"default","name":"B","value":"hidden-hint-value","no_hint":true}`)
+	h.ok("POST", "/api/secrets", `{"project":"default","env":"default","name":"GEN","generate":true,"charset":"numeric","length":20}`)
 	var secrets []secretInfo
-	h.get("/api/secrets", &secrets)
+	h.get("/api/secrets?project=default&env=default", &secrets)
 	if len(secrets) != 3 || secrets[0].Hint != "abc" || secrets[0].CreatedAt.IsZero() || secrets[0].UpdatedAt.IsZero() || secrets[0].RemovedAt != nil || secrets[1].Hint != "" || secrets[2].Hint != "" {
 		t.Fatalf("metadata (generated GEN must have no hint): %+v", secrets)
 	}
 	if len(h.auth.Reasons) != 0 {
 		t.Fatal("new keys prompted")
 	}
-	res := h.ok("POST", "/api/reveal", `{"names":["GEN"]}`)
+	res := h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["GEN"]}`)
 	var vals map[string]string
 	json.Unmarshal(res.Body.Bytes(), &vals)
 	if len(vals["GEN"]) != 20 || strings.Trim(vals["GEN"], "0123456789") != "" {
 		t.Fatal(vals)
 	}
-	h.ok("PUT", "/api/secrets", `{"name":"A","value":"updated-value"}`)
-	h.ok("POST", "/api/secrets/set", `{"name":"A","value":"last-value"}`)
-	h.ok("POST", "/api/secrets/rename", `{"name":"A","new_name":"C"}`)
-	res = h.ok("POST", "/api/reveal", `{"names":["C"]}`)
+	h.ok("PUT", "/api/secrets", `{"project":"default","env":"default","name":"A","value":"updated-value"}`)
+	h.ok("POST", "/api/secrets/set", `{"project":"default","env":"default","name":"A","value":"last-value"}`)
+	h.ok("POST", "/api/secrets/rename", `{"project":"default","env":"default","name":"A","new_name":"C"}`)
+	res = h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["C"]}`)
 	assertJSON(t, res.Body.String(), `{"C":"last-value"}`)
-	h.ok("POST", "/api/secrets/remove", `{"names":["B","C"]}`)
-	h.get("/api/secrets", &secrets)
+	h.ok("POST", "/api/secrets/remove", `{"project":"default","env":"default","names":["B","C"]}`)
+	h.get("/api/secrets?project=default&env=default", &secrets)
 	if len(secrets) != 1 || secrets[0].Name != "GEN" {
 		t.Fatal(secrets)
 	}
-	h.get("/api/secrets?removed=true", &secrets)
+	h.get("/api/secrets?project=default&env=default&removed=true", &secrets)
 	if len(secrets) != 3 || secrets[0].RemovedAt == nil || secrets[1].RemovedAt == nil {
 		t.Fatalf("removed metadata: %+v", secrets)
 	}
@@ -143,7 +139,7 @@ func TestBulkFormatsRoundTrip(t *testing.T) {
 	}
 	for _, format := range []string{"dotenv", "json", "shell", "tfvars", "tfvars-json"} {
 		t.Run(format, func(t *testing.T) {
-			res := h.ok("POST", "/api/export", fmt.Sprintf(`{"format":%q}`, format))
+			res := h.ok("POST", "/api/export", fmt.Sprintf(`{"project":"default","env":"default","format":%q}`, format))
 			var exported struct {
 				Text     string   `json:"text"`
 				Warnings []string `json:"warnings"`
@@ -160,15 +156,15 @@ func TestBulkFormatsRoundTrip(t *testing.T) {
 			}
 			env := "rt" + strings.ReplaceAll(format, "-", "")
 			h.ok("POST", "/api/environments", fmt.Sprintf(`{"project":"default","name":%q}`, env))
-			body, _ := json.Marshal(map[string]any{"env": env, "format": format, "text": exported.Text})
+			body, _ := json.Marshal(map[string]any{"project": "default", "env": env, "format": format, "text": exported.Text})
 			h.ok("POST", "/api/import", string(body))
-			res = h.ok("POST", "/api/reveal", fmt.Sprintf(`{"env":%q}`, env))
+			res = h.ok("POST", "/api/reveal", fmt.Sprintf(`{"project":"default","env":%q}`, env))
 			want, _ := json.Marshal(values)
 			assertJSON(t, res.Body.String(), string(want))
 		})
 	}
 	h.add("bad.key", "dotted-value")
-	res := h.ok("POST", "/api/export", `{"format":"shell","prefix":"APP_","lowercase":true,"tf":true}`)
+	res := h.ok("POST", "/api/export", `{"project":"default","env":"default","format":"shell","prefix":"APP_","lowercase":true,"tf":true}`)
 	var out struct {
 		Text     string   `json:"text"`
 		Warnings []string `json:"warnings"`
@@ -178,7 +174,7 @@ func TestBulkFormatsRoundTrip(t *testing.T) {
 		t.Fatalf("mapped export: %+v", out)
 	}
 	h.add("a", "collision")
-	res = h.request("POST", "/api/export", `{"format":"json","lowercase":true}`, true, nil)
+	res = h.request("POST", "/api/export", `{"project":"default","env":"default","format":"json","lowercase":true}`, true, nil)
 	if res.Code != 400 || !strings.Contains(res.Body.String(), "both map") {
 		t.Fatal(res.Code, res.Body)
 	}
@@ -187,34 +183,34 @@ func TestBulkFormatsRoundTrip(t *testing.T) {
 func TestImportPlanningOptionsAndValidation(t *testing.T) {
 	h := newHarness(t)
 	h.add("KEEP", "old-value-1234")
-	res := h.ok("POST", "/api/import", `{"text":"KEEP=replacement\nNEW=first\nNEW=last\n","overwrite":true,"dry_run":true}`)
+	res := h.ok("POST", "/api/import", `{"project":"default","env":"default","text":"KEEP=replacement\nNEW=first\nNEW=last\n","overwrite":true,"dry_run":true}`)
 	assertJSON(t, res.Body.String(), `{"added":["NEW"],"updated":["KEEP"],"skipped":[],"warnings":["\"NEW\" defined again; using the later value"],"dry_run":true}`)
 	var secrets []secretInfo
-	h.get("/api/secrets", &secrets)
+	h.get("/api/secrets?project=default&env=default", &secrets)
 	if len(secrets) != 1 || len(h.auth.Reasons) != 0 {
 		t.Fatal("dry-run modified or prompted")
 	}
 	before := h.snapshot()
-	res = h.request("POST", "/api/import", `{"text":"KEEP=x\nNEW=y"}`, true, nil)
+	res = h.request("POST", "/api/import", `{"project":"default","env":"default","text":"KEEP=x\nNEW=y"}`, true, nil)
 	if res.Code != 400 || !strings.Contains(res.Body.String(), "KEEP") || h.snapshot() != before {
 		t.Fatal("conflict was not atomic")
 	}
-	h.ok("POST", "/api/import", `{"text":"KEEP=x\nNEW=y","skip_existing":true}`)
+	h.ok("POST", "/api/import", `{"project":"default","env":"default","text":"KEEP=x\nNEW=y","skip_existing":true}`)
 	if len(h.auth.Reasons) != 0 {
 		t.Fatal("skip-existing prompted")
 	}
-	h.ok("POST", "/api/import", `{"text":"TF_VAR_A=$EXTERNAL\nTF_VAR_B='literal'\n","strip_prefix":"TF_VAR_","prefix":"APP_","expand":true,"no_hint":true}`)
-	res = h.ok("POST", "/api/reveal", `{"names":["KEEP","APP_A","APP_B"]}`)
+	h.ok("POST", "/api/import", `{"project":"default","env":"default","text":"TF_VAR_A=$EXTERNAL\nTF_VAR_B='literal'\n","strip_prefix":"TF_VAR_","prefix":"APP_","expand":true,"no_hint":true}`)
+	res = h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["KEEP","APP_A","APP_B"]}`)
 	assertJSON(t, res.Body.String(), `{"KEEP":"old-value-1234","APP_A":"expanded","APP_B":"literal"}`)
 	for _, test := range []struct{ filename, text string }{
 		{"values.tfvars", `TF = "terraform"`},
 		{"values.tfvars.json", `{"JSON":"json-value"}`},
 		{".env", "DOTENV=dotenv-value"},
 	} {
-		body, _ := json.Marshal(map[string]string{"filename": test.filename, "text": test.text, "format": "auto"})
+		body, _ := json.Marshal(map[string]string{"project": "default", "env": "default", "filename": test.filename, "text": test.text, "format": "auto"})
 		h.ok("POST", "/api/import", string(body))
 	}
-	res = h.ok("POST", "/api/import", `{"format":"json","text":"{\"GOOD\":\"good\",\"bad key\":\"bad\",\"COUNT\":1}","skip_invalid":true}`)
+	res = h.ok("POST", "/api/import", `{"project":"default","env":"default","format":"json","text":"{\"GOOD\":\"good\",\"bad key\":\"bad\",\"COUNT\":1}","skip_invalid":true}`)
 	if !strings.Contains(res.Body.String(), "skipping") || !strings.Contains(res.Body.String(), "GOOD") {
 		t.Fatal(res.Body)
 	}
@@ -239,7 +235,7 @@ func TestHistoryFiltersAndLimit(t *testing.T) {
 	h.ok("POST", "/api/projects", `{"name":"app","environments":["dev"]}`)
 	h.add("A", "value-12345678")
 	h.add("B", "value-12345678")
-	h.ok("POST", "/api/reveal", `{"names":["A"]}`)
+	h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["A"]}`)
 	h.ok("POST", "/api/secrets", `{"project":"app","env":"dev","name":"OTHER","value":"x"}`)
 	var events []map[string]any
 	h.get("/api/history?project=default&env=default&secret=A&action=add,reveal&limit=0", &events)
@@ -258,7 +254,7 @@ func TestHistoryFiltersAndLimit(t *testing.T) {
 	if len(events) != 1 || events[0]["env"] != "dev" {
 		t.Fatal(events)
 	}
-	if res := h.request("GET", "/api/history?limit=-1", "", true, nil); res.Code != 400 {
+	if res := h.request("GET", "/api/history?project=default&env=default&limit=-1", "", true, nil); res.Code != 400 {
 		t.Fatal(res.Code)
 	}
 }
@@ -267,7 +263,7 @@ func TestWrappedAuthCancellationNormalized(t *testing.T) {
 	h := newHarness(t)
 	h.add("A", "value-12345678")
 	h.auth.Err = fmt.Errorf("%w: native macOS description", auth.ErrCanceled)
-	res := h.request("POST", "/api/reveal", `{"names":["A"]}`, true, nil)
+	res := h.request("POST", "/api/reveal", `{"project":"default","env":"default","names":["A"]}`, true, nil)
 	if res.Code != 403 || strings.TrimSpace(res.Body.String()) != `{"error":"authentication canceled"}` {
 		t.Fatal(res.Code, res.Body)
 	}
@@ -280,32 +276,64 @@ func TestConfigInitialSelection(t *testing.T) {
 	h.server.config.Env = "prod"
 	h.add("A", "selected-value")
 	var status struct {
-		Saved    selection `json:"saved_context"`
 		Selected selection `json:"selection"`
+		Error    string    `json:"selection_error"`
 	}
 	h.get("/api/status", &status)
-	if status.Saved != (selection{"default", "default"}) || status.Selected != (selection{"app", "prod"}) {
+	if status.Selected != (selection{"app", "prod"}) || status.Error != "" {
 		t.Fatal(status)
 	}
 	var secrets []secretInfo
-	h.get("/api/secrets?project=app&env=prod", &secrets)
-	if len(secrets) != 1 {
-		t.Fatal(secrets)
-	}
 	h.get("/api/secrets?project=default&env=default", &secrets)
+	if len(secrets) != 1 {
+		t.Fatal("add without the launch context in the body must use the named one", secrets)
+	}
+	h.get("/api/secrets?project=app&env=prod", &secrets)
 	if len(secrets) != 0 {
-		t.Fatal("wrote wrong context")
+		t.Fatal("launch context leaked into a request that named another environment")
+	}
+	h.server.config.Env = "gone"
+	h.get("/api/status", &status)
+	if status.Selected != (selection{"app", ""}) || status.Error == "" {
+		t.Fatal("missing launch env", status)
+	}
+}
+
+func TestEnvironmentIsAlwaysRequired(t *testing.T) {
+	h := newHarness(t)
+	h.server.config.Project = "default"
+	h.server.config.Env = "default"
+	for _, test := range []struct{ method, path, body string }{
+		{"GET", "/api/secrets", ""},
+		{"GET", "/api/secrets?project=default", ""},
+		{"GET", "/api/history", ""},
+		{"POST", "/api/secrets", `{"name":"A","value":"value-12345"}`},
+		{"POST", "/api/secrets", `{"project":"default","name":"A","value":"value-12345"}`},
+		{"POST", "/api/reveal", `{"names":["A"]}`},
+		{"POST", "/api/export", `{"env":"default","format":"json"}`},
+		{"POST", "/api/import", `{"project":"default","text":"A=1"}`},
+		{"POST", "/api/environments/unlock", `{}`},
+		{"POST", "/api/environments/lock", `{"project":"default"}`},
+		{"DELETE", "/api/environments", `{"project":"default"}`},
+	} {
+		res := h.request(test.method, test.path, test.body, true, nil)
+		if res.Code != 400 || !strings.Contains(res.Body.String(), "project and env are required") {
+			t.Fatalf("%s %s %s: %d %s", test.method, test.path, test.body, res.Code, res.Body)
+		}
+	}
+	if len(h.auth.Reasons) != 0 {
+		t.Fatal("a rejected request prompted", h.auth.Reasons)
 	}
 }
 
 func TestCopyDelayOverride(t *testing.T) {
 	h := newHarness(t)
 	h.add("A", "value-12345678")
-	h.ok("POST", "/api/copy", `{"name":"A","clear_after":"2m"}`)
+	h.ok("POST", "/api/copy", `{"project":"default","env":"default","name":"A","clear_after":"2m"}`)
 	if h.delay != 2*time.Minute || h.clears != 1 {
 		t.Fatal("override ignored")
 	}
-	h.ok("POST", "/api/copy", `{"name":"A","clear_after":"0"}`)
+	h.ok("POST", "/api/copy", `{"project":"default","env":"default","name":"A","clear_after":"0"}`)
 	if h.clears != 1 {
 		t.Fatal("zero launched clear helper")
 	}

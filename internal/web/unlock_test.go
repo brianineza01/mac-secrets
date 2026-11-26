@@ -19,7 +19,7 @@ func TestEnvironmentUnlockAPI(t *testing.T) {
 	if len(es) != 1 || es[0].UnlockTTLSeconds != 0 || es[0].UnlockedUntil != nil {
 		t.Fatal(es)
 	}
-	res := h.request("POST", "/api/environments/unlock", `{}`, true, nil)
+	res := h.request("POST", "/api/environments/unlock", `{"project":"default","env":"default"}`, true, nil)
 	if res.Code != 400 || !strings.Contains(res.Body.String(), "asks for Touch ID on every read") || len(h.auth.Reasons) != 0 {
 		t.Fatalf("always: %d %s %v", res.Code, res.Body, h.auth.Reasons)
 	}
@@ -32,11 +32,11 @@ func TestEnvironmentUnlockAPI(t *testing.T) {
 		t.Fatalf("policy: %+v %v", updated, h.auth.Reasons)
 	}
 	h.auth.Reasons = nil
-	h.ok("POST", "/api/reveal", `{"names":["TOKEN"]}`)
+	h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["TOKEN"]}`)
 	for _, test := range []struct{ path, body string }{
-		{"/api/reveal", `{"names":["TOKEN"]}`},
-		{"/api/copy", `{"name":"TOKEN","clear_after":"0"}`},
-		{"/api/export", `{"format":"dotenv"}`},
+		{"/api/reveal", `{"project":"default","env":"default","names":["TOKEN"]}`},
+		{"/api/copy", `{"project":"default","env":"default","name":"TOKEN","clear_after":"0"}`},
+		{"/api/export", `{"project":"default","env":"default","format":"dotenv"}`},
 	} {
 		h.ok("POST", test.path, test.body)
 	}
@@ -53,11 +53,11 @@ func TestEnvironmentUnlockAPI(t *testing.T) {
 		t.Fatal(ps)
 	}
 	now = now.Add(time.Hour)
-	h.ok("POST", "/api/reveal", `{}`)
+	h.ok("POST", "/api/reveal", `{"project":"default","env":"default"}`)
 	if len(h.auth.Reasons) != 2 {
 		t.Fatal("expiry did not prompt", h.auth.Reasons)
 	}
-	h.ok("PUT", "/api/secrets", `{"name":"TOKEN","value":"new-value"}`)
+	h.ok("PUT", "/api/secrets", `{"project":"default","env":"default","name":"TOKEN","value":"new-value"}`)
 	if len(h.auth.Reasons) != 3 {
 		t.Fatal("write bypassed auth", h.auth.Reasons)
 	}
@@ -79,21 +79,21 @@ func TestEnvironmentUnlockAPI(t *testing.T) {
 	if len(h.auth.Reasons) != 0 {
 		t.Fatal("invalid duration prompted")
 	}
-	res = h.ok("POST", "/api/environments/unlock", `{"for":"30m"}`)
+	res = h.ok("POST", "/api/environments/unlock", `{"project":"default","env":"default","for":"30m"}`)
 	var grant struct {
 		Until time.Time `json:"unlocked_until"`
 	}
 	if err := json.Unmarshal(res.Body.Bytes(), &grant); err != nil || !grant.Until.Equal(now.Add(30*time.Minute)) {
 		t.Fatalf("grant %+v %v", grant, err)
 	}
-	h.ok("POST", "/api/environments/unlock", `{}`)
+	h.ok("POST", "/api/environments/unlock", `{"project":"default","env":"default"}`)
 	if len(h.auth.Reasons) != 2 {
 		t.Fatal("manual unlock must prompt even unlocked", h.auth.Reasons)
 	}
-	if res := h.ok("POST", "/api/environments/policy", `{"unlock":"timed"}`); !strings.Contains(res.Body.String(), `"unlock_ttl_seconds":14400`) {
+	if res := h.ok("POST", "/api/environments/policy", `{"project":"default","env":"default","unlock":"timed"}`); !strings.Contains(res.Body.String(), `"unlock_ttl_seconds":14400`) {
 		t.Fatalf("timed should be 4h: %s", res.Body.String())
 	}
-	h.ok("POST", "/api/environments/policy", `{"unlock":"30m"}`)
+	h.ok("POST", "/api/environments/policy", `{"project":"default","env":"default","unlock":"30m"}`)
 	if len(h.auth.Reasons) != 4 { // two policy changes, each prompting once
 		t.Fatal(h.auth.Reasons)
 	}
@@ -103,7 +103,7 @@ func TestEnvironmentUnlockAPI(t *testing.T) {
 	}
 	for _, action := range []string{"unlock", "lock", "policy"} {
 		var events []map[string]any
-		h.get("/api/history?action="+action, &events)
+		h.get("/api/history?project=default&env=default&action="+action, &events)
 		if len(events) == 0 {
 			t.Fatalf("missing %s events", action)
 		}
@@ -114,9 +114,9 @@ func TestEnvironmentUnlockAPI(t *testing.T) {
 		}
 	}
 	h.ok("POST", "/api/environments", `{"project":"default","name":"ai"}`)
-	h.ok("POST", "/api/environments/policy", `{"env":"ai","unlock":"1h"}`)
-	h.ok("POST", "/api/environments/unlock", `{"env":"ai"}`)
-	h.ok("POST", "/api/environments/unlock", `{}`)
+	h.ok("POST", "/api/environments/policy", `{"project":"default","env":"ai","unlock":"1h"}`)
+	h.ok("POST", "/api/environments/unlock", `{"project":"default","env":"ai"}`)
+	h.ok("POST", "/api/environments/unlock", `{"project":"default","env":"default"}`)
 	h.auth.Reasons = nil
 	res = h.ok("POST", "/api/environments/lock", `{"all":true}`)
 	assertJSON(t, res.Body.String(), `{"locked":["default/ai","default/default"]}`)
@@ -131,8 +131,8 @@ func TestUnlockEndpointsSecurityAndCancellation(t *testing.T) {
 	h := newHarness(t)
 	h.add("TOKEN", "private")
 	for _, test := range []struct{ path, body string }{
-		{"/api/environments/policy", `{"unlock":"1h"}`},
-		{"/api/environments/unlock", `{}`},
+		{"/api/environments/policy", `{"project":"default","env":"default","unlock":"1h"}`},
+		{"/api/environments/unlock", `{"project":"default","env":"default"}`},
 		{"/api/environments/lock", `{"all":true}`},
 	} {
 		for _, headers := range []map[string]string{{"Origin": "https://evil.example"}, {"X-CSRF-Token": "wrong"}, {"Content-Type": "text/plain"}} {
@@ -149,7 +149,7 @@ func TestUnlockEndpointsSecurityAndCancellation(t *testing.T) {
 		t.Fatal("rejected HTTP request reached vault")
 	}
 	h.auth.Err = auth.ErrCanceled
-	if res := h.request("POST", "/api/environments/policy", `{"unlock":"1h"}`, true, nil); res.Code != 403 {
+	if res := h.request("POST", "/api/environments/policy", `{"project":"default","env":"default","unlock":"1h"}`, true, nil); res.Code != 403 {
 		t.Fatal(res.Code)
 	}
 	var es []envInfo
@@ -158,10 +158,10 @@ func TestUnlockEndpointsSecurityAndCancellation(t *testing.T) {
 		t.Fatal("canceled policy stored")
 	}
 	h.auth.Err = nil
-	h.ok("POST", "/api/environments/policy", `{"unlock":"1h"}`)
+	h.ok("POST", "/api/environments/policy", `{"project":"default","env":"default","unlock":"1h"}`)
 	h.auth.Err = auth.ErrCanceled
 	for _, path := range []string{"/api/environments/unlock", "/api/reveal"} {
-		res := h.request("POST", path, `{}`, true, nil)
+		res := h.request("POST", path, `{"project":"default","env":"default"}`, true, nil)
 		if res.Code != 403 || strings.Contains(res.Body.String(), "private") {
 			t.Fatalf("cancellation %s: %d %s", path, res.Code, res.Body)
 		}
@@ -173,7 +173,7 @@ func TestUnlockEndpointsSecurityAndCancellation(t *testing.T) {
 	if res := h.request("POST", "/api/environments/lock", `{"all":true,"env":"default"}`, true, nil); res.Code != 400 {
 		t.Fatal(res.Code)
 	}
-	if res := h.request("POST", "/api/environments/policy", `{"environment":"default","unlock":"1h"}`, true, nil); res.Code != 400 {
+	if res := h.request("POST", "/api/environments/policy", `{"project":"default","env":"default","environment":"default","unlock":"1h"}`, true, nil); res.Code != 400 {
 		t.Fatal("unknown field accepted")
 	}
 }

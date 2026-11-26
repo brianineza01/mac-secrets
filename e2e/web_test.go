@@ -341,7 +341,7 @@ func TestJWebUI(t *testing.T) {
 		var secrets []struct {
 			Name string `json:"name"`
 		}
-		c.expect(200, 0, "", "GET", "/api/secrets", nil, &secrets)
+		c.expect(200, 0, "", "GET", "/api/secrets?project=default&env=default", nil, &secrets)
 		names := ""
 		for _, s := range secrets {
 			names += s.Name + " "

@@ -3,18 +3,17 @@ import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field'
 import { Input } from '@ui-sdk/react/input'
 import { toast } from '@ui-sdk/react/toast'
 import { useState } from 'react'
-import { lockNow, removeEnvironment, removeProject, saveDefault } from '../actions'
+import { lockNow, removeEnvironment, removeProject } from '../actions'
 import { api, formatDate } from '../api'
 import { AccessCell, PolicyDialog } from '../components/Access'
 import { PageHeader, Panel, Stat } from '../components/Page'
-import { FingerprintIcon, FolderIcon, KeyIcon, LockIcon, StarIcon, TerminalIcon, TrashIcon } from '../icons'
+import { FingerprintIcon, FolderIcon, KeyIcon, LockIcon, PlusIcon, TerminalIcon, TrashIcon } from '../icons'
 import { pathOf } from '../locks'
 import { errorMessage, useVault } from '../vault'
 
 export function VaultView() {
-  const { status, projects, refresh, syncLocks, clearAfter, setClearAfter, select, setView } = useVault()
+  const { status, projects, refresh, syncLocks, clearAfter, setClearAfter, hrefFor, setCreating } = useVault()
   const [policy, setPolicy] = useState({ path: '', open: false })
-  const saved = status?.saved_context
   const policyEnv = projects.flatMap((p) => p.environments).find((e) => pathOf(e) === policy.path) ?? null
   const envCount = projects.reduce((n, p) => n + p.environments.length, 0)
 
@@ -53,10 +52,6 @@ export function VaultView() {
           <dl className="facts">
             <dt>Database</dt>
             <dd className="mono break">{status?.db_path}</dd>
-            <dt>CLI default</dt>
-            <dd>{saved?.project ? <span className="mono">{saved.project}/{saved.env}</span> : <span className="muted">None saved</span>}</dd>
-            <dt>Session started with</dt>
-            <dd>{status?.selection_error ? <span className="muted">{status.selection_error}</span> : <span className="mono">{status?.selection.project}/{status?.selection.env}</span>}</dd>
           </dl>
           {!status?.master_key_present && (
             <div className="row">
@@ -80,7 +75,11 @@ export function VaultView() {
         </Panel>
       </div>
 
-      <Panel title="Projects & environments" description="Remove what you no longer need. Removing anything that still holds secrets asks again before wiping them.">
+      <Panel
+        title="Projects & environments"
+        description="Remove what you no longer need. Removing anything that still holds secrets asks again before wiping them."
+        actions={<Button onClick={() => setCreating({ kind: 'project' })}><PlusIcon />New project</Button>}
+      >
         <div className="table-scroll">
           <table className="table">
             <thead>
@@ -95,24 +94,24 @@ export function VaultView() {
                   <td />
                   <td className="muted col-created">{formatDate(p.created_at)}</td>
                   <td className="col-actions">
-                    <Button data-variant="destructive" onClick={() => removeProject(p.name, () => refresh())}><TrashIcon />Remove project</Button>
+                    <div className="row-actions">
+                      <Button className="ghost" onClick={() => setCreating({ kind: 'env', project: p.name })}><PlusIcon />Environment</Button>
+                      <Button data-variant="destructive" onClick={() => removeProject(p.name, () => refresh())}><TrashIcon />Remove project</Button>
+                    </div>
                   </td>
                 </tr>,
                 ...p.environments.map((e) => {
-                  const isDefault = saved?.project === p.name && saved?.env === e.name
                   return (
                     <tr key={`${p.name}/${e.name}`}>
                       <td />
                       <td>
-                        <button type="button" className="link" onClick={() => { select({ project: p.name, env: e.name }); setView('secrets') }}>{e.name}</button>
-                        {isDefault && <span className="badge accent"><StarIcon />Default</span>}
+                        <a className="link" href={hrefFor({ project: p.name, env: e.name, view: 'secrets' })}>{e.name}</a>
                       </td>
                       <td>{e.secret_count}</td>
                       <td><AccessCell env={e} onChangePolicy={() => setPolicy({ path: pathOf(e), open: true })} onLock={() => lockNow({ project: p.name, env: e.name }, () => syncLocks())} /></td>
                       <td className="muted col-created">{formatDate(e.created_at)}</td>
                       <td className="col-actions">
                         <div className="row-actions">
-                          {!isDefault && <Button className="ghost" onClick={() => saveDefault({ project: p.name, env: e.name }, () => refresh())}>Make default</Button>}
                           <Button className="ghost danger-text" onClick={() => removeEnvironment({ project: p.name, env: e.name }, () => refresh())}>Remove</Button>
                         </div>
                       </td>

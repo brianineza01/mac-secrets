@@ -150,21 +150,27 @@ mac-secrets ui --port 8080 --idle-timeout 30m
 ```
 
 The UI is embedded in the same binary: no Node, npm, CDN or separate server
-is needed to run it. It is a dashboard with a sidebar listing your projects and
-their environments, and pages for **Secrets** (add, generate, replace, rename,
-reveal, copy, multi-select removal), **Import & export** (with a dry-run plan
-you review before applying), **Activity** (history), a **Generator** and
-**Vault** (status, clipboard delay, project and environment management).
-Global `--db`, `-p` and `-e` flags and their environment variables set the
-initial selection. Selecting an environment in the sidebar changes the UI's
-target; **Make default for the CLI** (in the environment's ⋯ menu, or on the
-Vault page) also updates the context used by later CLI commands.
+is needed to run it. A bar at the top shows where you are as
+`project / environment`; each part opens a searchable switcher, and switching
+keeps you on the same page. Choosing a project that has the environment you are
+in switches straight to it; otherwise it asks which environment to open. The
+sidebar holds the pages: **Secrets** (add, generate, replace, rename, reveal,
+copy, multi-select removal), **Import & export** (with a dry-run plan you review
+before applying), **Activity** (history), a **Generator** and **Vault** (status,
+clipboard delay, project and environment management).
+
+The address names the context, as in `#/myapp/prod/secrets`, so a reload, a
+bookmark or a new tab opens the same place. The UI never picks a project or
+environment for you and ignores the CLI's saved context (`mac-secrets use`):
+pages that work on one environment ask you to choose it, and every API request
+must name both. Global `-p` and `-e` flags and their environment variables only
+choose where the first page opens. New projects need at least one environment.
 Shell sessions and process injection still run in your terminal with `shell`,
 `inject` or `run`.
 
 Each environment's unlock policy and lock state sit above its secrets, with a
 live countdown while it is unlocked. **Lock now**, **Unlock for…** and **Change
-policy** manage it there, and the sidebar offers **Lock all**. Unlocks and
+policy** manage it there, and the top bar offers **Lock all**. Unlocks and
 policy changes show the Touch ID sheet; locking never does.
 
 The server binds **127.0.0.1 only**, on a random port unless `--port` is given.

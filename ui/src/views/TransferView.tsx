@@ -9,10 +9,10 @@ import { Textarea } from '@ui-sdk/react/textarea'
 import { toast } from '@ui-sdk/react/toast'
 import { useMemo, useState } from 'react'
 import { api, splitList, type ImportResult } from '../api'
-import { LockBadge } from '../components/Access'
-import { Empty, PageHeader, Panel } from '../components/Page'
+import { ChooseContext } from '../components/ChooseContext'
+import { PageHeader, Panel } from '../components/Page'
 import { PromptStatus } from '../components/Prompt'
-import { DownloadIcon, FolderIcon, LayersIcon, UploadIcon } from '../icons'
+import { DownloadIcon, UploadIcon } from '../icons'
 import { CONFIRM_ON_MAC, usePrompting } from '../prompt'
 import { errorMessage, useVault } from '../vault'
 
@@ -264,19 +264,13 @@ function PlanGroup({ label, tone, names }: { label: string; tone: string; names:
 }
 
 export function TransferView() {
-  const { selection, currentEnv } = useVault()
-  if (!selection.project || !selection.env) {
-    return (
-      <div className="page">
-        <PageHeader title="Import & export" />
-        <Panel><Empty icon={<FolderIcon />} title="No environment selected"><p>Choose an environment from the sidebar first.</p></Empty></Panel>
-      </div>
-    )
+  const { currentEnv } = useVault()
+  if (!currentEnv) {
+    return <ChooseContext title="Import & export" description="Move secrets in and out as dotenv, JSON, shell or Terraform files." />
   }
   return (
     <div className="page">
       <PageHeader
-        eyebrow={<><FolderIcon />{selection.project}<span className="sep">/</span><LayersIcon />{selection.env}<LockBadge env={currentEnv} /></>}
         title="Import & export"
         description="Move secrets in and out as dotenv, JSON, shell or Terraform files. Files you export or import are plaintext."
       />
