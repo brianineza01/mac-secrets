@@ -188,7 +188,7 @@ function ImportPanel() {
   }
 
   return (
-    <div className="split">
+    <div className="split plan-wide">
       <div className="stack">
         <FileInput accept=".env,.tfvars,.json,text/plain,application/json" value={files} onValueChange={chooseFiles}>
           <FileInputDropzone className="dropzone">

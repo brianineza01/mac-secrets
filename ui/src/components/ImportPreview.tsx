@@ -54,7 +54,7 @@ export function ImportPreview({ preview, decisions, fallback, uppercaseKeys, onD
               <tr key={`${r.line}-${r.written}`} data-status={r.status}>
                 <td className="mono">{r.status === 'error' ? <span className="muted">line {r.line}</span> : r.key}</td>
                 <td><span className={`badge ${STATUS[r.status].tone}`}>{STATUS[r.status].label}</span></td>
-                <td className="muted nowrap">{r.status === 'error' ? '—' : `${r.length} chars`}</td>
+                <td className="muted nowrap">{r.status === 'error' ? '—' : `${r.length} ${r.length === 1 ? 'char' : 'chars'}`}</td>
                 <td>
                   <div className="row">
                     {r.status === 'update' && (

@@ -529,6 +529,58 @@ func TestHImportExport(t *testing.T) {
 			t.Errorf("ls after skip-invalid: %q", got)
 		}
 	})
+	h.step("clipboard_import", func(t *testing.T) {
+		h.check("", 0, "", "env", "add", "clip")
+		sentinel(t)
+		if err := pbcopy("export AWS_ACCESS_KEY_ID=AKIA1\nexport AWS_REGION=eu-west-1\nset -gx TOKEN_X tokenval\n"); err != nil {
+			t.Fatal(err)
+		}
+		promptsBefore := h.count()
+		r := h.run("", "-e", "clip", "import", "--clipboard")
+		if r.err != nil || !strings.Contains(r.stderr, "Imported 3 new, updated 0, skipped 0 into default/clip") || strings.Contains(r.stderr, "Updated:") {
+			t.Fatalf("clipboard import: %v %q", r.err, r.stderr)
+		}
+		if h.count() != promptsBefore {
+			t.Errorf("an all-new import prompted")
+		}
+		if got := h.check("", 0, "", "-e", "clip", "ls"); got != "AWS_ACCESS_KEY_ID\nAWS_REGION\nTOKEN_X\n" {
+			t.Errorf("ls = %q", got)
+		}
+		// Existing keys without a TTY or flags: the old abort, nothing stored.
+		pbcopy("AWS_REGION=us-east-1\nNEW_ONE=1\nAWS_ACCESS_KEY_ID=AKIA2\n")
+		h.fail("", "mport aborted, existing keys would be overwritten: AWS_REGION, AWS_ACCESS_KEY_ID", 0, "-e", "clip", "import", "--clipboard")
+		if got := h.check("", 0, "", "-e", "clip", "ls"); strings.Contains(got, "NEW_ONE") {
+			t.Errorf("aborted import stored NEW_ONE: %q", got)
+		}
+		// --overwrite prompts once and names what it updated.
+		pbcopy("AWS_REGION=us-east-1\nNEW_ONE=1\n")
+		before := h.count()
+		r = h.run("", "-e", "clip", "import", "--clipboard", "--overwrite")
+		h.expectPrompts([]string{"import", "--clipboard", "--overwrite"}, before, h.entries(), 1, "overwrite 1 secret in default/clip")
+		if r.err != nil || !strings.Contains(r.stderr, "Imported 1 new, updated 1, skipped 0 into default/clip") || !strings.Contains(r.stderr, "Updated: AWS_REGION") {
+			t.Errorf("overwrite import: %v %q", r.err, r.stderr)
+		}
+		if got := h.reveal("", 1, `reveal secret "AWS_REGION" from default/clip`, "-e", "clip", "show", "AWS_REGION"); got != "us-east-1" {
+			t.Errorf("AWS_REGION = %q", got)
+		}
+		// --uppercase.
+		pbcopy("lower_key=v1\nMixed=v2\n")
+		r = h.run("", "-e", "clip", "import", "--clipboard", "--uppercase")
+		if r.err != nil || !strings.Contains(r.stderr, "Imported 2 new") {
+			t.Errorf("uppercase import: %v %q", r.err, r.stderr)
+		}
+		if got := h.check("", 0, "", "-e", "clip", "ls"); !strings.Contains(got, "LOWER_KEY\n") || !strings.Contains(got, "MIXED\n") || strings.Contains(got, "lower_key") {
+			t.Errorf("ls after uppercase = %q", got)
+		}
+		// Errors and flag conflicts.
+		pbcopy("OK=1\nthis is not valid\n")
+		h.fail("", "1 line can't be imported; nothing was stored", 0, "-e", "clip", "import", "--clipboard")
+		h.fail("", "--clipboard can't be combined with a file argument", 0, "-e", "clip", "import", "--clipboard", "somefile")
+		hist := h.check("", 0, "", "-e", "clip", "history", "-n", "0")
+		if !strings.Contains(hist, "via import") {
+			t.Errorf("history lacks 'via import':\n%s", hist)
+		}
+	})
 	h.step("audit_reveals", h.auditRevealsStep)
 }
 

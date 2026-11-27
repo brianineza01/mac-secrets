@@ -449,6 +449,128 @@ func TestJWebUI(t *testing.T) {
 	})
 	h.step("audit_reveals", h.auditRevealsStep)
 
+	h.step("paste_and_import_previews", func(t *testing.T) {
+		pe := sel{"project": "default", "env": "pasteenv"}
+		c.expect(200, 0, "", "POST", "/api/environments", sel{"project": "default", "name": "pasteenv"}, nil)
+		c.expect(200, 0, "", "POST", "/api/secrets", with(pe, "name", "AWS_ACCESS_KEY_ID", "value", "old-access"), nil)
+		c.expect(200, 0, "", "POST", "/api/secrets", with(pe, "name", "KEEP", "value", "keep-old"), nil)
+		type row struct {
+			Line            int
+			Key, Written    string
+			Status          string
+			Length          int
+			Error, Decision string
+		}
+		type importResp struct {
+			Added, Updated, Skipped, Undecided []string
+			Rows                               []row
+			DryRun                             bool `json:"dry_run"`
+		}
+		batch := "export AWS_ACCESS_KEY_ID=AKIA1234\n" +
+			"set AWS_REGION=eu-west-1\n" +
+			"$Env:PS_VAR=\"powershell\"\n" +
+			"set -gx FISH_VAR fishval\n" +
+			"[default]\n" +
+			"aws_secret_access_key = s3cr3tvalue\n" +
+			"KEEP=keep-new\n"
+		var dry importResp
+		c.expect(200, 0, "", "POST", "/api/import", with(pe, "text", batch, "format", "env", "dry_run", true, "source", "paste"), &dry)
+		want := map[string]struct {
+			status string
+			length int
+		}{"AWS_ACCESS_KEY_ID": {"update", 8}, "AWS_REGION": {"new", 9}, "PS_VAR": {"new", 10}, "FISH_VAR": {"new", 7}, "aws_secret_access_key": {"new", 11}, "KEEP": {"update", 8}}
+		if len(dry.Rows) != len(want) || !dry.DryRun {
+			t.Fatalf("dry-run rows: %+v", dry)
+		}
+		for _, r := range dry.Rows {
+			if w, ok := want[r.Key]; !ok || r.Status != w.status || r.Length != w.length {
+				t.Errorf("row %+v, want %+v", r, w)
+			}
+		}
+		if len(dry.Undecided) != 2 {
+			t.Errorf("undecided = %v, want the two existing keys", dry.Undecided)
+		}
+		// Uppercase recomputes keys and statuses.
+		var up importResp
+		c.expect(200, 0, "", "POST", "/api/import", with(pe, "text", batch, "format", "env", "dry_run", true, "source", "paste", "uppercase_keys", []string{"aws_secret_access_key"}), &up)
+		found := false
+		for _, r := range up.Rows {
+			if r.Written == "aws_secret_access_key" && r.Key == "AWS_SECRET_ACCESS_KEY" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("uppercase_keys did not rename the row: %+v", up.Rows)
+		}
+		// A parse error row is previewed, but a real run refuses.
+		bad := "OK=1\nthis is not valid\n"
+		var badDry importResp
+		c.expect(200, 0, "", "POST", "/api/import", with(pe, "text", bad, "format", "env", "dry_run", true, "source", "paste"), &badDry)
+		errRows := 0
+		for _, r := range badDry.Rows {
+			if r.Status == "error" {
+				errRows++
+				if !strings.Contains(r.Error, "can't parse") || r.Line != 2 {
+					t.Errorf("error row %+v", r)
+				}
+			}
+		}
+		if errRows != 1 {
+			t.Errorf("error rows = %d: %+v", errRows, badDry.Rows)
+		}
+		c.expect(400, 0, "", "POST", "/api/import", with(pe, "text", bad, "format", "env", "source", "paste"), nil)
+		// Import-tab style: undecided keys make a real run fail and write nothing.
+		if st, raw := c.doRaw("POST", "/api/import", with(pe, "text", batch, "format", "env", "source", "import"), nil, nil); st < 400 || !strings.Contains(string(raw), "existing keys would be overwritten") {
+			t.Errorf("undecided real run: %d %s", st, raw)
+		}
+		var secrets []struct {
+			Name string `json:"name"`
+		}
+		c.expect(200, 0, "", "GET", "/api/secrets?project=default&env=pasteenv", nil, &secrets)
+		if len(secrets) != 2 {
+			t.Errorf("a failed import stored something: %+v", secrets)
+		}
+		// One update means one prompt; skipped KEEP keeps its old value.
+		var applied importResp
+		c.expect(200, 1, "overwrite 1 secret in default/pasteenv", "POST", "/api/import", with(pe, "text", batch, "format", "env", "source", "paste", "update", []string{"AWS_ACCESS_KEY_ID"}, "skip", []string{"KEEP"}), &applied)
+		if len(applied.Added) != 4 || len(applied.Updated) != 1 || len(applied.Skipped) != 1 {
+			t.Errorf("applied = %+v", applied)
+		}
+		var vals map[string]string
+		if st := c.do("POST", "/api/reveal", with(pe, "names", []string{"AWS_ACCESS_KEY_ID", "KEEP", "aws_secret_access_key", "FISH_VAR", "PS_VAR"}), &vals); st != 200 {
+			t.Fatalf("reveal: %d", st)
+		}
+		for k, v := range map[string]string{"AWS_ACCESS_KEY_ID": "AKIA1234", "KEEP": "keep-old", "aws_secret_access_key": "s3cr3tvalue", "FISH_VAR": "fishval", "PS_VAR": "powershell"} {
+			if vals[k] != v {
+				t.Errorf("%s = %q, want %q", k, vals[k], v)
+			}
+		}
+		h.reveals += 5
+		// An all-new batch never prompts.
+		var fresh importResp
+		c.expect(200, 0, "", "POST", "/api/import", with(pe, "text", "export N1=a\nexport N2=b\n", "format", "env", "source", "paste"), &fresh)
+		if len(fresh.Added) != 2 || len(fresh.Updated) != 0 {
+			t.Errorf("fresh = %+v", fresh)
+		}
+		// Events carry the source.
+		var events []struct{ Action, Secret, Detail string }
+		c.expect(200, 0, "", "GET", "/api/history?project=default&env=pasteenv&limit=0", nil, &events)
+		via := map[string]string{}
+		for _, e := range events {
+			if strings.HasPrefix(e.Action, "secret.") && e.Detail == "via paste" {
+				via[e.Secret] = e.Action
+			}
+		}
+		for _, k := range []string{"AWS_ACCESS_KEY_ID", "FISH_VAR", "N1", "N2"} {
+			if via[k] == "" {
+				t.Errorf("no 'via paste' event for %s: %+v", k, events)
+			}
+		}
+		if via["KEEP"] != "" {
+			t.Errorf("skipped KEEP has a via paste event")
+		}
+	})
+
 	h.step("deny_mode_changes_nothing", func(t *testing.T) {
 		snapshot := func() string {
 			var b strings.Builder

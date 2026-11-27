@@ -290,6 +290,10 @@ svg {
   align-items: start;
 }
 
+.split.plan-wide {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+}
+
 /* Context bar */
 
 .topbar {
@@ -1785,7 +1789,8 @@ code.hint {
 }
 
 @media (max-width: 960px) {
-  .split {
+  .split,
+  .split.plan-wide {
     grid-template-columns: minmax(0, 1fr);
   }
 
