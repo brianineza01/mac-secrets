@@ -1,3 +1,6 @@
+import type { ImportRow } from './paste'
+
+export type { ImportRow }
 export type Selection = { project: string; env: string }
 
 export type Env = {
@@ -48,6 +51,8 @@ export type ImportResult = {
   skipped: string[]
   warnings: string[]
   dry_run: boolean
+  undecided: string[]
+  rows: ImportRow[]
 }
 
 export class ApiError extends Error {

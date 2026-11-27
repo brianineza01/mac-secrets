@@ -9,6 +9,9 @@ import { Textarea } from '@ui-sdk/react/textarea'
 import { toast } from '@ui-sdk/react/toast'
 import { useMemo, useState } from 'react'
 import { api, splitList, type ImportResult } from '../api'
+import { ImportPreview } from '../components/ImportPreview'
+import { buildDecisionLists, decideAll, errorRows, summarize, toggleUppercase, uppercaseAll, undecidedKeys, type Decisions } from '../paste'
+import { useImportPreview } from '../useImportPreview'
 import { ChooseContext } from '../components/ChooseContext'
 import { PageHeader, Panel } from '../components/Page'
 import { PromptStatus } from '../components/Prompt'
@@ -24,11 +27,6 @@ const EXPORT_FORMATS = [
   { value: 'tfvars-json', label: 'Terraform tfvars JSON', file: 'secrets.tfvars.json' },
 ]
 const IMPORT_FORMATS = [{ value: 'auto', label: 'Detect from file' }, ...EXPORT_FORMATS.filter((f) => f.value !== 'shell')]
-const EXISTING = [
-  { value: 'abort', label: 'Stop if any key exists' },
-  { value: 'skip', label: 'Skip existing keys' },
-  { value: 'overwrite', label: 'Overwrite existing (Touch ID)' },
-]
 
 type Option = { value: string; label: string }
 
@@ -135,23 +133,26 @@ function ImportPanel() {
   const [files, setFiles] = useState<File[]>([])
   const [text, setText] = useState('')
   const [format, setFormat] = useState('auto')
-  const [existing, setExisting] = useState('abort')
   const [prefix, setPrefix] = useState('')
   const [strip, setStrip] = useState('')
   const [expand, setExpand] = useState(false)
   const [skipInvalid, setSkipInvalid] = useState(false)
   const [noHint, setNoHint] = useState(false)
-  const [plan, setPlan] = useState<{ key: string; result: ImportResult } | null>(null)
+  const [decisions, setDecisions] = useState<Decisions>({})
+  const [uppercaseKeys, setUppercaseKeys] = useState<string[]>([])
+  const [summary, setSummary] = useState('')
   const [pending, setPending] = useState(false)
   const waiting = usePrompting(pending)
   const filename = files[0]?.name ?? ''
 
   const request = useMemo(() => ({
     ...selection, text, format, filename, prefix, strip_prefix: strip, expand, skip_invalid: skipInvalid, no_hint: noHint,
-    overwrite: existing === 'overwrite', skip_existing: existing === 'skip',
-  }), [selection, text, format, filename, prefix, strip, expand, skipInvalid, noHint, existing])
-  const key = JSON.stringify(request)
-  const reviewed = plan?.key === key
+    source: 'import', uppercase_keys: uppercaseKeys,
+  }), [selection, text, format, filename, prefix, strip, expand, skipInvalid, noHint, uppercaseKeys])
+  const preview = useImportPreview(request, text.trim() !== '')
+  const rows = preview.result?.rows ?? []
+  const undecided = undecidedKeys(rows, decisions, '')
+  const ready = !!preview.result && !preview.pending && rows.length > 0 && errorRows(rows).length === 0 && undecided.length === 0
 
   function chooseFiles(next: File[]) {
     const file = next[0]
@@ -164,30 +165,20 @@ function ImportPanel() {
     file?.text().then(setText)
   }
 
-  async function preview() {
-    setPending(true)
-    try {
-      const result = await api<ImportResult>('import', 'POST', { ...request, dry_run: true })
-      setPlan({ key, result })
-    } catch (error) {
-      setPlan(null)
-      toast.error(errorMessage(error))
-    } finally {
-      setPending(false)
-    }
-  }
-
   async function apply() {
-    if (!reviewed) return
+    if (!ready) return
+    const { update, skip } = buildDecisionLists(rows, decisions, '')
     setPending(true)
     try {
-      const result = await api<ImportResult>('import', 'POST', { ...request, dry_run: false })
-      setPlan(null)
+      const result = await api<ImportResult>('import', 'POST', { ...request, update, skip, dry_run: false })
       setText('')
       setFiles([])
+      setDecisions({})
+      setUppercaseKeys([])
+      setSummary(summarize(result))
       await refresh()
       toast.success(`Imported into ${selection.project}/${selection.env}`, {
-        description: `${result.added.length} added, ${result.updated.length} updated, ${result.skipped.length} skipped.${result.warnings.length ? ' ' + result.warnings.join('; ') : ''}`,
+        description: summarize(result) + (result.warnings.length ? ' ' + result.warnings.join('; ') : ''),
       })
     } catch (error) {
       toast.error(errorMessage(error))
@@ -209,11 +200,10 @@ function ImportPanel() {
         </FileInput>
         <Field>
           <FieldLabel>Contents</FieldLabel>
-          <Textarea value={text} onValueChange={setText} rows={7} spellCheck={false} autoComplete="off" className="mono" placeholder={'API_KEY=…\nDATABASE_URL=…'} />
+          <Textarea value={text} onValueChange={(next) => { setText(next); setSummary('') }} rows={7} spellCheck={false} autoComplete="off" className="mono" placeholder={'API_KEY=…\nDATABASE_URL=…'} />
         </Field>
         <div className="grid-2">
           <Choice label="Format" items={IMPORT_FORMATS} value={format} onValueChange={setFormat} />
-          <Choice label="When a key exists" items={EXISTING} value={existing} onValueChange={setExisting} />
           <Field>
             <FieldLabel>Add prefix</FieldLabel>
             <Input value={prefix} onValueChange={setPrefix} spellCheck={false} className="mono" />
@@ -231,34 +221,27 @@ function ImportPanel() {
       <aside className="plan">
         <header>
           <strong>Import plan</strong>
-          <span className={reviewed ? 'badge ok' : 'badge'}>{reviewed ? 'Reviewed' : plan ? 'Out of date' : 'Not previewed'}</span>
+          <span className={ready ? 'badge ok' : 'badge'}>{ready ? 'Ready' : undecided.length > 0 ? `${undecided.length} to decide` : 'Not ready'}</span>
         </header>
-        {reviewed ? (
-          <>
-            <PlanGroup label="Add" tone="ok" names={plan.result.added} />
-            <PlanGroup label="Update" tone="warn" names={plan.result.updated} />
-            <PlanGroup label="Skip" tone="muted" names={plan.result.skipped} />
-            {plan.result.warnings.length > 0 && <p className="note">{plan.result.warnings.join('; ')}</p>}
-          </>
+        {summary && <p className="import-summary" role="status">{summary}</p>}
+        {text.trim() ? (
+          <ImportPreview
+            preview={preview}
+            decisions={decisions}
+            fallback=""
+            uppercaseKeys={uppercaseKeys}
+            onDecide={(key, decision) => setDecisions((d) => ({ ...d, [key]: decision }))}
+            onDecideAll={(decision) => setDecisions(decideAll(rows, decision))}
+            onToggleUppercase={(written) => setUppercaseKeys((keys) => toggleUppercase(keys, written))}
+            onUppercaseAll={() => setUppercaseKeys((keys) => uppercaseAll(rows, keys))}
+          />
         ) : (
-          <p className="muted">Preview a dry run first. Changing anything on the left requires a fresh preview before you can apply.</p>
+          <p className="muted">Add contents and the plan appears here. Keys that already exist need an Update or Skip choice before you can import.</p>
         )}
-        <div className="stack tight">
-          <Button disabled={pending || !text.trim()} onClick={preview}>{pending && !reviewed ? 'Checking…' : 'Preview dry run'}</Button>
-          <Button data-variant="solid" disabled={pending || !reviewed} onClick={apply}>
-            {waiting && reviewed ? CONFIRM_ON_MAC : `Apply to ${selection.env}`}
-          </Button>
-        </div>
+        <Button data-variant="solid" disabled={pending || !ready} onClick={apply}>
+          {waiting ? CONFIRM_ON_MAC : `Import into ${selection.env}`}
+        </Button>
       </aside>
-    </div>
-  )
-}
-
-function PlanGroup({ label, tone, names }: { label: string; tone: string; names: string[] }) {
-  return (
-    <div className="plan-group">
-      <div className="plan-group-head"><span className={`dot ${tone}`} />{label}<span className="count">{names.length}</span></div>
-      {names.length > 0 && <ul>{names.map((n) => <li key={n} className="mono">{n}</li>)}</ul>}
     </div>
   )
 }

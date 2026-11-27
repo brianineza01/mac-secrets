@@ -100,7 +100,7 @@ export function ActivityView() {
                     <td><span className={`badge ${tone(e.action)}`}>{e.action.replace(/^secret\./, '')}</span></td>
                     <td className="muted nowrap">{e.project}/{e.env}</td>
                     <td className="mono">{e.secret || <span className="muted">—</span>}</td>
-                    <td className="muted">{e.detail || '—'}</td>
+                    <td className="muted">{/^via (paste|import)$/.test(e.detail) ? <span className="badge accent">{e.detail}</span> : e.detail || '—'}</td>
                   </tr>
                 ))}
               </tbody>

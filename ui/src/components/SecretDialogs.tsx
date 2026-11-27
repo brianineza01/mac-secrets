@@ -7,10 +7,13 @@ import { Select, SelectContent, SelectItem, SelectItemIndicator, SelectTrigger, 
 import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { Textarea } from '@ui-sdk/react/textarea'
 import { toast } from '@ui-sdk/react/toast'
-import { useState } from 'react'
-import { api, ApiError, type Selection } from '../api'
+import { useMemo, useState } from 'react'
+import { api, ApiError, type ImportResult, type Selection } from '../api'
+import { buildDecisionLists, decideAll, errorRows, looksLikeEnvPaste, savableCount, summarize, toggleUppercase, uppercaseAll, type Decisions } from '../paste'
+import { useImportPreview } from '../useImportPreview'
 import { KeyIcon, PencilIcon } from '../icons'
 import { FormDialog } from './FormDialog'
+import { ImportPreview } from './ImportPreview'
 
 export const CHARSETS = [
   { value: 'alnum', label: 'Alphanumeric' },
@@ -60,11 +63,35 @@ export function SecretDialog({ target, selection, onClose, onSaved }: {
   const [charset, setCharset] = useState('alnum')
   const [length, setLength] = useState(32)
   const [noHint, setNoHint] = useState(false)
+  const [mode, setMode] = useState<'single' | 'multiple'>('single')
+  const [text, setText] = useState('')
+  const [decisions, setDecisions] = useState<Decisions>({})
+  const [uppercaseKeys, setUppercaseKeys] = useState<string[]>([])
   const updating = target?.mode === 'update'
+  const multiple = !updating && mode === 'multiple'
+
+  const previewBody = useMemo(
+    () => ({ ...selection, text, format: 'env', source: 'paste', uppercase_keys: uppercaseKeys }),
+    [selection, text, uppercaseKeys],
+  )
+  const preview = useImportPreview(previewBody, target !== null && multiple && text.trim() !== '')
+  const rows = preview.result?.rows ?? []
+  const savable = savableCount(rows, decisions, 'update')
+  const canSubmit = !multiple || (!preview.pending && !preview.error && rows.length > 0 && errorRows(rows).length === 0 && savable > 0)
 
   function reset() {
     setSource('value')
     setNoHint(false)
+    setMode('single')
+    setText('')
+    setDecisions({})
+    setUppercaseKeys([])
+  }
+
+  function switchMode(next: 'single' | 'multiple') {
+    setMode(next)
+    setDecisions({})
+    setUppercaseKeys([])
   }
 
   return (
@@ -74,9 +101,21 @@ export function SecretDialog({ target, selection, onClose, onSaved }: {
       title={updating ? `Update ${target.name}` : 'Add secret'}
       description={<>Stored in <strong>{selection.project}/{selection.env}</strong>, encrypted with your Keychain master key.</>}
       icon={updating ? <PencilIcon /> : <KeyIcon />}
-      submitLabel={updating ? 'Replace value' : 'Save secret'}
+      submitLabel={updating ? 'Replace value' : multiple ? `Save ${savable} ${savable === 1 ? 'secret' : 'secrets'}` : 'Save secret'}
       wide
+      canSubmit={canSubmit}
       onSubmit={async (data, form) => {
+        if (multiple) {
+          const { update, skip } = buildDecisionLists(rows, decisions, 'update')
+          const result = await api<ImportResult>('import', 'POST', {
+            ...selection, text, format: 'env', source: 'paste', update, skip, uppercase_keys: uppercaseKeys, dry_run: false,
+          })
+          form.reset()
+          reset()
+          await onSaved(result.added[0] ?? result.updated[0] ?? '')
+          toast.success(summarize(result), { description: result.warnings.length ? result.warnings.join('; ') : undefined })
+          return
+        }
         const name = updating ? target.name : String(data.get('name'))
         const generate = source === 'generate'
         const body = { ...selection, name, value: generate ? '' : String(data.get('value') ?? ''), generate, length, charset, no_hint: noHint }
@@ -101,32 +140,86 @@ export function SecretDialog({ target, selection, onClose, onSaved }: {
       }}
     >
       {!updating && (
-        <Field name="name">
-          <FieldLabel>Name</FieldLabel>
-          <Input required maxLength={256} spellCheck={false} autoFocus className="mono" placeholder="e.g. API_KEY" />
+        <Field>
+          <FieldLabel className="visually-hidden">Number of secrets</FieldLabel>
+          <SegmentedControl value={mode} onValueChange={(next) => next && switchMode(next as 'single' | 'multiple')}>
+            <SegmentedControlIndicator />
+            <SegmentedControlItem value="single">Single</SegmentedControlItem>
+            <SegmentedControlItem value="multiple">Multiple</SegmentedControlItem>
+          </SegmentedControl>
         </Field>
       )}
-      <Field>
-        <FieldLabel>Value</FieldLabel>
-        <SegmentedControl value={source} onValueChange={(next) => next && setSource(next as 'value' | 'generate')}>
-          <SegmentedControlIndicator />
-          <SegmentedControlItem value="value">Enter a value</SegmentedControlItem>
-          <SegmentedControlItem value="generate">Generate randomly</SegmentedControlItem>
-        </SegmentedControl>
-      </Field>
-      {source === 'value' ? (
+      {multiple ? (
         <>
-          <Field name="value">
-            <FieldLabel className="visually-hidden">Secret value</FieldLabel>
-            <Textarea rows={3} spellCheck={false} autoComplete="off" className="mono" autoFocus={updating} placeholder="Paste or type the secret" />
+          <Field>
+            <FieldLabel>Pasted variables</FieldLabel>
+            <Textarea
+              value={text}
+              onValueChange={setText}
+              rows={6}
+              spellCheck={false}
+              autoComplete="off"
+              autoFocus
+              className="mono"
+              placeholder={'API_KEY=…\nexport DATABASE_URL=…\nset TOKEN=…'}
+            />
+            <FieldDescription>One per line: KEY=value, export, set, setx, $Env:, fish or ~/.aws/credentials style.</FieldDescription>
           </Field>
-          <label className="switch-row">
-            <span>
-              <strong>Skip the plaintext hint</strong>
-              <small>Otherwise the first characters are kept in the clear so you can tell values apart.</small>
-            </span>
-            <Switch checked={noHint} onCheckedChange={setNoHint}><SwitchThumb /></Switch>
-          </label>
+          <ImportPreview
+            preview={preview}
+            decisions={decisions}
+            fallback="update"
+            uppercaseKeys={uppercaseKeys}
+            onDecide={(key, decision) => setDecisions((d) => ({ ...d, [key]: decision }))}
+            onDecideAll={(decision) => setDecisions(decideAll(rows, decision))}
+            onToggleUppercase={(written) => setUppercaseKeys((keys) => toggleUppercase(keys, written))}
+            onUppercaseAll={() => setUppercaseKeys((keys) => uppercaseAll(rows, keys))}
+          />
+          <p className="note">Plaintext hints stay on. Replacing existing values asks for Touch ID once.</p>
+        </>
+      ) : (
+        <>
+          {!updating && (
+            <Field name="name">
+              <FieldLabel>Name</FieldLabel>
+              <Input
+                required
+                maxLength={256}
+                spellCheck={false}
+                autoFocus
+                className="mono"
+                placeholder="e.g. API_KEY"
+                onPaste={(event) => {
+                  const pasted = event.clipboardData.getData('text')
+                  if (!looksLikeEnvPaste(pasted)) return
+                  event.preventDefault()
+                  setText(pasted)
+                  switchMode('multiple')
+                }}
+              />
+            </Field>
+          )}
+          <Field>
+            <FieldLabel>Value</FieldLabel>
+            <SegmentedControl value={source} onValueChange={(next) => next && setSource(next as 'value' | 'generate')}>
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="value">Enter a value</SegmentedControlItem>
+              <SegmentedControlItem value="generate">Generate randomly</SegmentedControlItem>
+            </SegmentedControl>
+          </Field>
+          {source === 'value' ? (
+            <>
+              <Field name="value">
+                <FieldLabel className="visually-hidden">Secret value</FieldLabel>
+                <Textarea rows={3} spellCheck={false} autoComplete="off" className="mono" autoFocus={updating} placeholder="Paste or type the secret" />
+              </Field>
+              <label className="switch-row">
+                <span>
+                  <strong>Skip the plaintext hint</strong>
+                  <small>Otherwise the first characters are kept in the clear so you can tell values apart.</small>
+                </span>
+                <Switch checked={noHint} onCheckedChange={setNoHint}><SwitchThumb /></Switch>
+              </label>
         </>
       ) : (
         <div className="grid-2">
@@ -143,6 +236,8 @@ export function SecretDialog({ target, selection, onClose, onSaved }: {
         </div>
       )}
       {updating && <p className="note">Replacing an existing value asks for Touch ID or your Mac password.</p>}
+        </>
+      )}
     </FormDialog>
   )
 }

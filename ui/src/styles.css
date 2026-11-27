@@ -1902,3 +1902,73 @@ code.hint {
     animation: none;
   }
 }
+
+/* Import preview */
+
+.import-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.75rem;
+}
+
+.preview-scroll {
+  max-height: 16rem;
+  overflow-y: auto;
+  border: var(--bw) solid var(--line);
+  border-radius: 10px;
+
+  & .table th,
+  & .table td {
+    padding: 6px 10px;
+  }
+
+  & tr[data-status="error"] td {
+    background: var(--danger-soft);
+  }
+
+  & tr[data-status="duplicate"] td:first-child {
+    text-decoration: line-through;
+    color: var(--text-2);
+  }
+}
+
+.preview-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 0.8125rem;
+
+  & ul {
+    margin: 0;
+    padding-left: 18px;
+  }
+}
+
+.preview-status {
+  font-size: 0.8125rem;
+}
+
+.import-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 0.8125rem;
+}
