@@ -46,6 +46,30 @@ type ParseOptions struct {
 	// instead of failing the parse. Unterminated quotes and trailing garbage
 	// are still errors.
 	SkipInvalid bool
+	// Lenient accepts the "env paste" dialect on top of dotenv: "export ",
+	// PowerShell "$Env:NAME=", cmd "set NAME=value", "set "NAME=value"" and
+	// "set NAME value", "setx NAME value", fish "set -x NAME value", and
+	// ~/.aws/credentials files ("[profile]" headers and ";" comments are
+	// skipped). Values may be '...', "..." or `...` quoted in every form.
+	Lenient bool
+	// CollectErrors records a bad line in Result.Errors and carries on with the
+	// next line instead of failing the parse. An unterminated quote swallows
+	// the rest of the input, so it is recorded and parsing stops there.
+	CollectErrors bool
+}
+
+// LineError is a line that could not be parsed. Msg starts with "can't parse: "
+// and never contains any part of the value.
+type LineError struct {
+	Line int
+	Msg  string
+}
+
+// Result is everything ParseAll found.
+type Result struct {
+	Entries []Entry
+	Skipped []Skip
+	Errors  []LineError
 }
 
 // Parse reads a dotenv document. Values are literal: variable references are
@@ -57,9 +81,19 @@ func Parse(r io.Reader) ([]Entry, error) {
 
 // ParseWith is Parse with expansion and invalid-key handling.
 func ParseWith(r io.Reader, opt ParseOptions) ([]Entry, []Skip, error) {
-	src, err := io.ReadAll(r)
+	res, err := ParseAll(r, opt)
 	if err != nil {
 		return nil, nil, err
+	}
+	return res.Entries, res.Skipped, nil
+}
+
+// ParseAll is ParseWith that also reports bad lines when opt.CollectErrors is
+// set. Without CollectErrors the first error is returned and Result is empty.
+func ParseAll(r io.Reader, opt ParseOptions) (Result, error) {
+	src, err := io.ReadAll(r)
+	if err != nil {
+		return Result{}, err
 	}
 	if bytes.HasPrefix(src, []byte{0xEF, 0xBB, 0xBF}) {
 		src = src[3:]
@@ -69,9 +103,9 @@ func ParseWith(r io.Reader, opt ParseOptions) ([]Entry, []Skip, error) {
 		p.defined = map[string]string{}
 	}
 	if err := p.parse(); err != nil {
-		return nil, nil, err
+		return Result{}, err
 	}
-	return p.entries, p.skipped, nil
+	return Result{Entries: p.entries, Skipped: p.skipped, Errors: p.errs}, nil
 }
 
 // Quote quotes one value the way Format does.
@@ -106,12 +140,24 @@ type parseError struct {
 	line      int
 	msg       string
 	skippable bool
+	stop      bool   // unterminated quote: the rest of the input was swallowed
+	safe      string // message free of value text, when msg could carry some
 }
 
 func (e *parseError) Error() string { return fmt.Sprintf("line %d: %s", e.line, e.msg) }
 
 func synErr(line int, msg string, skippable bool) error {
 	return &parseError{line: line, msg: msg, skippable: skippable}
+}
+
+func synStop(line int) error {
+	return &parseError{line: line, msg: "unterminated quote", stop: true}
+}
+
+// synSafe is a syntax error whose msg quotes text from the value; safe is what
+// CollectErrors reports instead.
+func synSafe(line int, msg, safe string) error {
+	return &parseError{line: line, msg: msg, safe: safe}
 }
 
 type parser struct {
@@ -122,6 +168,7 @@ type parser struct {
 	defined map[string]string
 	entries []Entry
 	skipped []Skip
+	errs    []LineError
 }
 
 func (p *parser) eof() bool { return p.i >= len(p.src) }
@@ -190,15 +237,32 @@ func (p *parser) parse() error {
 			p.bump()
 			continue
 		}
-		if b == '#' {
+		if b == '#' || (p.opt.Lenient && (b == ';' || p.sectionHeader())) {
 			p.skipLine()
 			continue
 		}
+		entryStart := p.i
 		if err := p.parseEntry(line); err != nil {
 			var pe *parseError
-			if p.opt.SkipInvalid && errors.As(err, &pe) && pe.skippable {
+			isPE := errors.As(err, &pe)
+			if p.opt.SkipInvalid && isPE && pe.skippable {
 				p.skipped = append(p.skipped, Skip{Line: pe.line, Msg: pe.msg})
 				p.skipLine()
+				continue
+			}
+			if p.opt.CollectErrors && isPE {
+				msg := pe.msg
+				if pe.safe != "" {
+					msg = pe.safe
+				}
+				p.errs = append(p.errs, LineError{Line: pe.line, Msg: "can't parse: " + msg})
+				if pe.stop {
+					return nil
+				}
+				// Expansion errors fire after the line break was consumed.
+				if !(p.i > entryStart && (p.src[p.i-1] == '\n' || p.src[p.i-1] == '\r')) {
+					p.skipLine()
+				}
 				continue
 			}
 			return err
@@ -208,27 +272,50 @@ func (p *parser) parse() error {
 }
 
 func (p *parser) parseEntry(line int) error {
-	p.consumeExport()
+	form := formAssign
+	if p.opt.Lenient {
+		form = p.lenientPrefix()
+	} else {
+		p.consumeExport()
+	}
+	if form == formQuoted {
+		return p.parseQuotedAssign(line)
+	}
 	key, err := p.readKey(line)
 	if err != nil {
 		return err
 	}
-	p.skipHSpace()
+	gap := p.skipHSpace()
 	sep, ok := p.peek()
-	if !ok || (sep != '=' && sep != ':') {
-		return synErr(line, "invalid key", true)
-	}
-	if sep == ':' && p.i+1 < len(p.src) {
-		// "KEY: value" needs whitespace after the colon. End of input and a
-		// line break are an empty value; "KEY:value" is not this form.
-		next := p.src[p.i+1]
-		if next != ' ' && next != '\t' && next != '\n' && next != '\r' {
+	spaceValue := form == formSpace && !(ok && sep == '=')
+	spaces := gap
+	if spaceValue {
+		// "set NAME value": the value follows whitespace instead of "=".
+		if !ok || sep == '\n' {
+			return synErr(line, "missing value", false)
+		}
+		if gap == 0 {
 			return synErr(line, "invalid key", true)
 		}
+	} else {
+		if !ok || (sep != '=' && sep != ':') {
+			return synErr(line, "invalid key", true)
+		}
+		if sep == ':' && p.i+1 < len(p.src) {
+			// "KEY: value" needs whitespace after the colon. End of input and a
+			// line break are an empty value; "KEY:value" is not this form.
+			next := p.src[p.i+1]
+			if next != ' ' && next != '\t' && next != '\n' && next != '\r' {
+				return synErr(line, "invalid key", true)
+			}
+		}
+		p.bump() // separator
+		spaces = p.skipHSpace()
 	}
-	p.bump() // separator
-	spaces := p.skipHSpace()
 	b, ok := p.peek()
+	if spaceValue && (!ok || b == '\n' || b == '#') {
+		return synErr(line, "missing value", false)
+	}
 	var value string
 	expandable := false
 	var segs []segment
@@ -292,21 +379,116 @@ func (p *parser) parseEntry(line int) error {
 	return nil
 }
 
-func (p *parser) consumeExport() {
-	const word = "export"
-	if p.i+len(word) > len(p.src) || string(p.src[p.i:p.i+len(word)]) != word {
-		return
+func (p *parser) consumeExport() bool {
+	return p.consumeWord("export", false)
+}
+
+// consumeWord consumes word and the blanks after it when blanks follow it.
+func (p *parser) consumeWord(word string, fold bool) bool {
+	if p.i+len(word) >= len(p.src) {
+		return false
 	}
-	after := p.i + len(word)
-	if after >= len(p.src) {
-		return
+	got := string(p.src[p.i : p.i+len(word)])
+	if got != word && !(fold && strings.EqualFold(got, word)) {
+		return false
 	}
-	c := p.src[after]
+	c := p.src[p.i+len(word)]
 	if c != ' ' && c != '\t' {
-		return
+		return false
 	}
-	p.i = after
+	p.i += len(word)
 	p.skipHSpace()
+	return true
+}
+
+const (
+	formAssign = iota // NAME=value
+	formSpace         // NAME value (or NAME=value)
+	formQuoted        // set "NAME=value"
+)
+
+// lenientPrefix consumes a shell, PowerShell, cmd or fish prefix and says
+// which assignment form follows it.
+func (p *parser) lenientPrefix() int {
+	if p.consumeExport() {
+		return formAssign
+	}
+	if p.i+5 < len(p.src) && strings.EqualFold(string(p.src[p.i:p.i+5]), "$env:") {
+		p.i += 5
+		return formAssign
+	}
+	start := p.i
+	word := ""
+	for _, w := range []string{"setx", "set"} {
+		if p.consumeWord(w, true) {
+			word = w
+			break
+		}
+	}
+	if word == "" {
+		return formAssign
+	}
+	c, ok := p.peek()
+	if ok && c == '=' { // "set = x": a key that happens to be called set
+		p.i = start
+		return formAssign
+	}
+	if word == "set" {
+		if ok && c == '"' {
+			return formQuoted
+		}
+		for ok && c == '-' { // fish flags: -x, -gx, -Ux, --
+			for p.i < len(p.src) && p.src[p.i] != ' ' && p.src[p.i] != '\t' && p.src[p.i] != '\n' && p.src[p.i] != '\r' {
+				p.i++
+			}
+			p.skipHSpace()
+			c, ok = p.peek()
+		}
+	}
+	return formSpace
+}
+
+// sectionHeader reports whether the current line is "[name]".
+func (p *parser) sectionHeader() bool {
+	if p.i >= len(p.src) || p.src[p.i] != '[' {
+		return false
+	}
+	end := p.i
+	for end < len(p.src) && p.src[end] != '\n' && p.src[end] != '\r' {
+		end++
+	}
+	return strings.HasSuffix(strings.TrimRight(string(p.src[p.i:end]), " \t"), "]")
+}
+
+// parseQuotedAssign reads cmd's set "NAME=value": the value is everything up to
+// the last quote on the line, literally.
+func (p *parser) parseQuotedAssign(line int) error {
+	p.bump() // opening quote
+	key, err := p.readKey(line)
+	if err != nil {
+		return err
+	}
+	if c, ok := p.peek(); !ok || c != '=' {
+		return synErr(line, "invalid key", true)
+	}
+	p.bump()
+	start := p.i
+	for p.i < len(p.src) && p.src[p.i] != '\n' && p.src[p.i] != '\r' {
+		p.i++
+	}
+	rest := strings.TrimRight(string(p.src[start:p.i]), " \t")
+	if !strings.HasSuffix(rest, `"`) {
+		return synErr(line, "unterminated quote", false)
+	}
+	if c, ok := p.peek(); ok && c == '\n' {
+		p.bump()
+	}
+	value := rest[:len(rest)-1]
+	p.entries = append(p.entries, Entry{Key: key, Value: value, Line: line})
+	if p.defined != nil {
+		p.defined[key] = value
+	}
+	return nil
 }
 
 func (p *parser) readKey(line int) (string, error) {
@@ -326,13 +508,13 @@ func isKeyChar(c byte) bool {
 
 func (p *parser) readLiteral(quote byte, line int) (string, error) {
 	if _, ok := p.bump(); !ok { // opening quote
-		return "", synErr(line, "unterminated quote", false)
+		return "", synStop(line)
 	}
 	var b strings.Builder
 	for {
 		c, ok := p.bump()
 		if !ok {
-			return "", synErr(line, "unterminated quote", false)
+			return "", synStop(line)
 		}
 		if c == quote {
 			return b.String(), nil
@@ -343,7 +525,7 @@ func (p *parser) readLiteral(quote byte, line int) (string, error) {
 
 func (p *parser) readDouble(line int) ([]segment, error) {
 	if _, ok := p.bump(); !ok {
-		return nil, synErr(line, "unterminated quote", false)
+		return nil, synStop(line)
 	}
 	var segs []segment
 	var cur strings.Builder
@@ -357,7 +539,7 @@ func (p *parser) readDouble(line int) ([]segment, error) {
 	for {
 		c, ok := p.bump()
 		if !ok {
-			return nil, synErr(line, "unterminated quote", false)
+			return nil, synStop(line)
 		}
 		if c == '"' {
 			flush()
@@ -372,7 +554,7 @@ func (p *parser) readDouble(line int) ([]segment, error) {
 		}
 		n, ok := p.bump()
 		if !ok {
-			return nil, synErr(line, "unterminated quote", false)
+			return nil, synStop(line)
 		}
 		switch n {
 		case 'n':
@@ -516,12 +698,12 @@ func expandString(s string, line int, defined map[string]string, lookup func(str
 			body := s[i+2 : end]
 			name, def, hasDef := strings.Cut(body, ":-")
 			if !validVar(name) {
-				return "", synErr(line, fmt.Sprintf("invalid expansion %q", body), false)
+				return "", synSafe(line, fmt.Sprintf("invalid expansion %q", body), "invalid expansion")
 			}
 			val, ok := resolve(name, defined, lookup)
 			if !ok {
 				if !hasDef {
-					return "", synErr(line, fmt.Sprintf("undefined variable %q", name), false)
+					return "", synSafe(line, fmt.Sprintf("undefined variable %q", name), "undefined variable in expansion")
 				}
 				val = def
 			}
@@ -537,7 +719,7 @@ func expandString(s string, line int, defined map[string]string, lookup func(str
 			name := s[i+1 : j]
 			val, ok := resolve(name, defined, lookup)
 			if !ok {
-				return "", synErr(line, fmt.Sprintf("undefined variable %q", name), false)
+				return "", synSafe(line, fmt.Sprintf("undefined variable %q", name), "undefined variable in expansion")
 			}
 			b.WriteString(val)
 			i = j
