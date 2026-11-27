@@ -3,37 +3,66 @@
 :root {
   color-scheme: light dark;
 
-  --page: light-dark(oklch(0.985 0.002 75), oklch(0.165 0.004 60));
-  --surface: light-dark(oklch(1 0 0), oklch(0.2 0.004 60));
-  --sidebar: light-dark(oklch(0.962 0.004 75), oklch(0.145 0.004 60));
-  --line: light-dark(oklch(0.915 0.004 75), oklch(0.27 0.004 60));
-  --text: light-dark(oklch(0.2 0.006 60), oklch(0.96 0.003 75));
-  --text-2: light-dark(oklch(0.47 0.008 60), oklch(0.72 0.006 75));
-  --hover: light-dark(oklch(0.94 0.004 75), oklch(0.245 0.004 60));
-  --accent: light-dark(oklch(0.56 0.13 62), oklch(0.82 0.13 78));
-  --accent-fill: oklch(0.8 0.14 75);
-  --accent-soft: light-dark(oklch(0.96 0.04 85), oklch(0.27 0.045 70));
-  --ok: light-dark(oklch(0.5 0.12 150), oklch(0.78 0.13 150));
-  --ok-soft: light-dark(oklch(0.95 0.04 150), oklch(0.26 0.04 150));
-  --warn: light-dark(oklch(0.55 0.13 62), oklch(0.82 0.13 78));
-  --danger: light-dark(oklch(0.52 0.19 27), oklch(0.72 0.17 25));
-  --danger-soft: light-dark(oklch(0.96 0.025 27), oklch(0.27 0.05 25));
-  --access: light-dark(oklch(0.5 0.13 255), oklch(0.78 0.11 255));
-  --access-soft: light-dark(oklch(0.95 0.03 255), oklch(0.27 0.04 255));
+  --bw: 1px;
+  --page: light-dark(oklch(0.95 0 0), oklch(0.11 0 0));
 
-  --ui-background: var(--surface);
+  /* Liquid glass: clear panes, light blur, and a soft top specular rim. */
+  --glass: light-dark(oklch(1 0 0 / 0.24), oklch(0.15 0 0 / 0.24));
+  --glass-thin: light-dark(oklch(1 0 0 / 0.17), oklch(0.15 0 0 / 0.16));
+  --glass-thick: light-dark(oklch(1 0 0 / 0.68), oklch(0.15 0 0 / 0.7));
+  --glass-sheen: linear-gradient(165deg, light-dark(oklch(1 0 0 / 0.44), oklch(1 0 0 / 0.04)) 0%, transparent 34%);
+  --glass-edge: light-dark(oklch(0 0 0 / 0.06), oklch(1 0 0 / 0.05));
+  --glass-blur: blur(5px) saturate(160%);
+  --rim-top: light-dark(oklch(1 0 0 / 0.8), oklch(1 0 0 / 0.13));
+  --pane:
+    inset 0 0.5px 0 var(--rim-top),
+    inset 0 0 20px light-dark(oklch(1 0 0 / 0.26), oklch(1 0 0 / 0.015)),
+    0 1px 2px light-dark(oklch(0 0 0 / 0.05), oklch(0 0 0 / 0.35)),
+    0 18px 44px -20px light-dark(oklch(0 0 0 / 0.2), oklch(0 0 0 / 0.75));
+
+  --surface: light-dark(oklch(1 0 0 / 0.52), oklch(1 0 0 / 0.055));
+  --well: light-dark(oklch(0 0 0 / 0.04), oklch(0 0 0 / 0.3));
+  --line: light-dark(oklch(0 0 0 / 0.065), oklch(1 0 0 / 0.055));
+  --text: light-dark(oklch(0.22 0 0), oklch(0.8 0 0));
+  --text-2: light-dark(oklch(0.45 0 0), oklch(0.62 0 0));
+  --hover: light-dark(oklch(0 0 0 / 0.05), oklch(1 0 0 / 0.055));
+  --accent: var(--text);
+  --accent-fill: var(--text);
+  --accent-soft: light-dark(oklch(1 0 0 / 0.55), oklch(1 0 0 / 0.07));
+  --unlock: light-dark(oklch(0.5 0.11 62), oklch(0.76 0.1 80));
+  --unlock-fill: light-dark(oklch(0.82 0.12 78), oklch(0.72 0.11 78));
+  --unlock-soft: light-dark(oklch(0.86 0.11 82 / 0.28), oklch(0.75 0.11 78 / 0.11));
+  --ok: light-dark(oklch(0.45 0.11 155), oklch(0.74 0.1 155));
+  --ok-soft: light-dark(oklch(0.8 0.11 155 / 0.25), oklch(0.7 0.11 155 / 0.12));
+  --warn: var(--unlock);
+  --danger: light-dark(oklch(0.5 0.17 27), oklch(0.71 0.12 25));
+  --danger-soft: light-dark(oklch(0.75 0.14 27 / 0.18), oklch(0.62 0.15 25 / 0.15));
+  --access: light-dark(oklch(0.45 0.12 255), oklch(0.74 0.08 245));
+  --access-soft: light-dark(oklch(0.78 0.09 255 / 0.22), oklch(0.68 0.1 250 / 0.13));
+
+  --ui-background: light-dark(oklch(1 0 0 / 0.42), oklch(0 0 0 / 0.28));
   --ui-foreground: var(--text);
   --ui-muted: var(--hover);
   --ui-muted-foreground: var(--text-2);
   --ui-border: var(--line);
-  --ui-input: light-dark(oklch(0.62 0.006 60), oklch(0.5 0.006 60));
-  --ui-ring: light-dark(oklch(0.85 0.09 80), oklch(0.45 0.08 75));
-  --ui-ring-border: var(--accent);
-  --ui-radius: 7px;
+  --ui-input: light-dark(oklch(0 0 0 / 0.17), oklch(1 0 0 / 0.14));
+  --ui-primary: var(--text);
+  --ui-primary-foreground: light-dark(oklch(0.97 0 0), oklch(0.12 0 0));
+  --ui-destructive: var(--danger);
+  --ui-ring: light-dark(oklch(0 0 0 / 0.14), oklch(1 0 0 / 0.14));
+  --ui-ring-border: light-dark(oklch(0.32 0 0), oklch(0.62 0 0));
+  --ui-overlay: light-dark(oklch(1 0 0 / 0.2), oklch(0 0 0 / 0.4));
+  --ui-radius: 12px;
   --ui-font-size: 0.8125rem;
-  --ui-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  --ui-font-sans: "Comic Sans MS", "Comic Sans", "Chalkboard SE", cursive, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --ui-font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
-  --ui-shadow: 0 1px 2px oklch(0 0 0 / 0.06), 0 12px 32px -8px oklch(0 0 0 / 0.22);
+  --ui-shadow: var(--pane);
+}
+
+@media (min-resolution: 2dppx) {
+  :root {
+    --bw: 0.5px;
+  }
 }
 
 *,
@@ -56,6 +85,114 @@ body {
   font-size: 0.875rem;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Vault backdrop: repeating miniature isometric 3D safes over a faint diamond mesh. */
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+
+  & .wall { fill: light-dark(oklch(0.945 0 0), oklch(0.105 0 0)); }
+  & .iso-grid { fill: none; stroke: light-dark(oklch(0.922 0 0), oklch(0.132 0 0)); stroke-width: 0.6; }
+  & .iso-top { fill: light-dark(oklch(0.972 0 0), oklch(0.155 0 0)); stroke: light-dark(oklch(0.892 0 0), oklch(0.185 0 0)); stroke-width: 0.7; stroke-linejoin: round; }
+  & .iso-side { fill: light-dark(oklch(0.922 0 0), oklch(0.112 0 0)); stroke: light-dark(oklch(0.892 0 0), oklch(0.185 0 0)); stroke-width: 0.7; stroke-linejoin: round; }
+  & .iso-door { fill: light-dark(oklch(0.942 0 0), oklch(0.132 0 0)); stroke: light-dark(oklch(0.892 0 0), oklch(0.185 0 0)); stroke-width: 0.7; stroke-linejoin: round; }
+  & .iso-bevel { fill: light-dark(oklch(0.932 0 0), oklch(0.122 0 0)); stroke: light-dark(oklch(0.905 0 0), oklch(0.165 0 0)); stroke-width: 0.55; stroke-linejoin: round; }
+  & .iso-dial { fill: light-dark(oklch(0.962 0 0), oklch(0.148 0 0)); stroke: light-dark(oklch(0.865 0 0), oklch(0.22 0 0)); stroke-width: 0.7; }
+  & .iso-spoke { stroke: light-dark(oklch(0.865 0 0), oklch(0.22 0 0)); stroke-width: 0.8; stroke-linecap: round; }
+  & .iso-hub { fill: light-dark(oklch(0.942 0 0), oklch(0.142 0 0)); stroke: light-dark(oklch(0.865 0 0), oklch(0.22 0 0)); stroke-width: 0.6; }
+  & .light-in { stop-color: light-dark(oklch(1 0 0 / 0.35), oklch(1 0 0 / 0.04)); }
+  & .light-out { stop-color: light-dark(oklch(1 0 0 / 0), oklch(1 0 0 / 0)); }
+}
+
+.topbar,
+.sidebar,
+.stat,
+.panel,
+.access {
+  border: var(--bw) solid var(--glass-edge);
+  background: var(--glass-sheen), var(--glass);
+  box-shadow: var(--pane);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.topbar,
+.sidebar {
+  background: var(--glass-sheen), var(--glass-thin);
+}
+
+:root[data-lens] :is(.topbar, .sidebar, .stat, .panel, .access) {
+  backdrop-filter: url(#lens) var(--glass-blur);
+}
+
+:is(
+  [data-slot="popover-content"],
+  [data-slot="menu-content"],
+  [data-slot="select-content"],
+  [data-slot="dialog-content"],
+  [data-slot="alert-dialog-content"],
+  [data-slot="toast"]
+) {
+  border-width: var(--bw);
+  border-color: var(--glass-edge);
+  background: var(--glass-sheen), var(--glass-thick);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+}
+
+:is([data-slot="dialog-backdrop"], [data-slot="alert-dialog-backdrop"]) {
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+}
+
+[data-slot="tooltip-content"] {
+  border: var(--bw) solid var(--glass-edge);
+  background: light-dark(oklch(0.22 0 0 / 0.88), oklch(0.2 0 0 / 0.94));
+  color: light-dark(oklch(0.92 0 0), var(--text));
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+
+:is([data-slot="button"], [data-slot="toggle"], [data-slot="popover-trigger"], [data-slot="menu-trigger"], [data-slot="dialog-close"], [data-slot="alert-dialog-close"]):not(.preset) {
+  border-radius: 999px;
+}
+
+:is(
+  [data-slot="button"],
+  [data-slot="toggle"],
+  [data-slot="popover-trigger"],
+  [data-slot="menu-trigger"],
+  [data-slot="dialog-close"],
+  [data-slot="alert-dialog-close"],
+  [data-slot="select-trigger"],
+  [data-slot="input"],
+  [data-slot="textarea"],
+  [data-slot="checkbox"],
+  [data-slot="radio"],
+  [data-slot="switch"],
+  [data-slot="segmented-control"],
+  [data-slot="number-input-control"],
+  [data-slot="number-input-decrement"],
+  [data-slot="number-input-increment"]
+) {
+  border-width: var(--bw);
+}
+
+[data-slot="button"][data-variant="solid"] {
+  border-color: transparent;
+  background: linear-gradient(to bottom, light-dark(oklch(0.32 0 0), oklch(0.8 0 0)), light-dark(oklch(0.23 0 0), oklch(0.73 0 0)));
+  box-shadow: inset 0 0.5px 0 light-dark(oklch(1 0 0 / 0.24), oklch(1 0 0 / 0.3)), inset 0 -0.5px 0 light-dark(oklch(0 0 0 / 0.35), oklch(0 0 0 / 0.2)), 0 6px 16px -8px oklch(0 0 0 / 0.55);
+  font-weight: 600;
+
+  &:hover:not([data-disabled]) {
+    background: light-dark(oklch(0.29 0 0), oklch(0.84 0 0));
+  }
 }
 
 h1,
@@ -101,7 +238,9 @@ svg {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
+  gap: 10px;
   height: 100dvh;
+  padding: 10px 0 0 10px;
 }
 
 .main {
@@ -114,7 +253,7 @@ svg {
   gap: 20px;
   max-width: 1160px;
   margin: 0 auto;
-  padding: 32px 40px 64px;
+  padding: 22px 40px 64px 30px;
 }
 
 .stack {
@@ -160,9 +299,9 @@ svg {
   gap: 4px;
   min-width: 0;
   height: 52px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--line);
-  background: var(--sidebar);
+  margin-right: 10px;
+  padding: 0 10px;
+  border-radius: 999px;
 }
 
 .topbar-brand {
@@ -180,9 +319,9 @@ svg {
   }
 
   & .brand-mark {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
 
     & svg {
       width: 16px;
@@ -219,9 +358,9 @@ svg {
   min-width: 0;
   max-width: 260px;
   height: 34px;
-  padding: 0 8px 0 10px;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  padding: 0 10px 0 12px;
+  border: var(--bw) solid transparent;
+  border-radius: 999px;
   background: transparent;
   color: var(--text);
   font: inherit;
@@ -254,7 +393,7 @@ svg {
   }
 
   &[data-empty] {
-    border: 1px dashed var(--accent);
+    border: var(--bw) dashed var(--accent);
     background: var(--accent-soft);
     color: var(--text);
     font-weight: 500;
@@ -380,10 +519,10 @@ svg {
   flex-direction: column;
   gap: 20px;
   min-height: 0;
-  padding: 14px 10px;
+  margin-bottom: 10px;
+  padding: 10px 8px;
   overflow-y: auto;
-  border-right: 1px solid var(--line);
-  background: var(--sidebar);
+  border-radius: 24px;
 }
 
 .brand-mark {
@@ -392,9 +531,9 @@ svg {
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  background: var(--accent-fill);
-  color: oklch(0.2 0.02 60);
-  box-shadow: inset 0 0 0 1px oklch(0 0 0 / 0.08);
+  background: linear-gradient(to bottom, light-dark(oklch(0.34 0 0), oklch(0.78 0 0)), light-dark(oklch(0.23 0 0), oklch(0.69 0 0)));
+  color: var(--ui-primary-foreground);
+  box-shadow: inset 0 0.5px 0 light-dark(oklch(1 0 0 / 0.26), oklch(1 0 0 / 0.28)), inset 0 -0.5px 0 oklch(0 0 0 / 0.2), 0 4px 12px -4px oklch(0 0 0 / 0.45);
 
   & svg {
     width: 18px;
@@ -427,8 +566,8 @@ svg {
   gap: 10px;
   width: 100%;
   min-height: 32px;
-  padding: 0 10px;
-  border-radius: 7px;
+  padding: 0 12px;
+  border-radius: 999px;
   color: var(--text-2);
   font-size: 0.8125rem;
   font-weight: 500;
@@ -454,7 +593,7 @@ svg {
   background: var(--surface);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 0 0 1px var(--line), 0 1px 2px oklch(0 0 0 / 0.05);
+  box-shadow: inset 0 0.5px 0 var(--rim-top), 0 0 0 var(--bw) var(--glass-edge), 0 4px 12px -6px oklch(0 0 0 / 0.25);
 
   & svg {
     color: var(--accent);
@@ -479,7 +618,7 @@ svg {
   align-items: center;
   gap: 10px;
   padding: 12px 10px 4px;
-  border-top: 1px solid var(--line);
+  border-top: var(--bw) solid var(--line);
 
   & > svg {
     width: 20px;
@@ -515,7 +654,7 @@ svg {
   align-items: center;
   gap: 8px 16px;
   padding: 12px 0;
-  border-top: 1px solid var(--line);
+  border-top: var(--bw) solid var(--line);
 
   &:first-child {
     border-top: 0;
@@ -550,7 +689,7 @@ svg {
   gap: 7px;
   height: 32px;
   padding: 0 6px 0 10px;
-  border: 1px solid var(--line);
+  border: var(--bw) solid var(--line);
   border-radius: 8px;
   background: var(--surface);
   color: var(--text);
@@ -647,10 +786,10 @@ svg {
   gap: 4px;
 
   & h1 {
-    font-size: 1.625rem;
-    font-weight: 650;
-    letter-spacing: -0.025em;
-    line-height: 1.2;
+    font-size: 2rem;
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    line-height: 1.15;
   }
 
   & p {
@@ -675,10 +814,7 @@ svg {
 
 .stat,
 .panel {
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: 0 1px 2px oklch(0 0 0 / 0.03);
+  border-radius: 24px;
 }
 
 .stat {
@@ -705,7 +841,7 @@ svg {
 
 .stat-value {
   margin-top: 4px;
-  font-size: 1.5rem;
+  font-size: 1.75rem;
   font-variant-numeric: tabular-nums;
   font-weight: 650;
   letter-spacing: -0.02em;
@@ -758,7 +894,7 @@ svg {
   align-items: center;
   gap: 12px;
   padding: 12px 16px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: var(--bw) solid var(--line);
 }
 
 .filters {
@@ -822,19 +958,17 @@ svg {
 
   & th {
     padding: 10px 16px;
-    border-bottom: 1px solid var(--line);
+    border-bottom: var(--bw) solid var(--line);
     color: var(--text-2);
-    font-size: 0.6875rem;
-    font-weight: 600;
-    letter-spacing: 0.05em;
+    font-size: 0.75rem;
+    font-weight: 550;
     text-align: left;
-    text-transform: uppercase;
     white-space: nowrap;
   }
 
   & td {
     padding: 10px 16px;
-    border-bottom: 1px solid var(--line);
+    border-bottom: var(--bw) solid var(--line);
     vertical-align: middle;
   }
 
@@ -857,7 +991,7 @@ svg {
 
 .panel:not(.table-panel) > .table-scroll {
   margin: 0 -20px -20px;
-  border-top: 1px solid var(--line);
+  border-top: var(--bw) solid var(--line);
 }
 
 .col-check {
@@ -932,10 +1066,14 @@ code.hint {
   }
 }
 
-.badge.accent,
-.badge.warn {
+.badge.accent {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.badge.warn {
+  background: var(--unlock-soft);
+  color: var(--unlock);
 }
 
 .badge.ok,
@@ -949,7 +1087,7 @@ code.hint {
   color: var(--danger);
 }
 
-.badge.access {
+.badge.reveal {
   background: var(--access-soft);
   color: var(--access);
 }
@@ -989,6 +1127,7 @@ code.hint {
   border-radius: 12px;
   background: var(--accent-soft);
   color: var(--accent);
+  box-shadow: inset 0 0.5px 0 var(--rim-top), inset 0 0 0 var(--bw) var(--glass-edge);
 
   & svg {
     width: 20px;
@@ -1042,6 +1181,7 @@ code.hint {
   border-radius: 10px;
   background: var(--accent-soft);
   color: var(--accent);
+  box-shadow: inset 0 0.5px 0 var(--rim-top), inset 0 0 0 var(--bw) var(--glass-edge);
 
   & svg {
     width: 18px;
@@ -1075,7 +1215,7 @@ code.hint {
 }
 
 [data-slot="dialog-content"] {
-  border-radius: 14px;
+  border-radius: 28px;
 }
 
 .form-dialog.wide {
@@ -1091,9 +1231,9 @@ code.hint {
   margin: 0;
   padding: 14px 16px;
   overflow: auto;
-  border: 1px solid var(--line);
+  border: var(--bw) solid var(--line);
   border-radius: 10px;
-  background: var(--page);
+  background: var(--well);
   font-family: var(--ui-font-mono);
   font-size: 0.8125rem;
   line-height: 1.6;
@@ -1141,7 +1281,7 @@ code.hint {
   justify-content: space-between;
   gap: 16px;
   padding: 12px 0 0;
-  border-top: 1px solid var(--line);
+  border-top: var(--bw) solid var(--line);
   cursor: pointer;
 
   & strong {
@@ -1194,9 +1334,9 @@ code.hint {
   align-items: center;
   gap: 4px;
   padding: 24px;
-  border: 1.5px dashed var(--ui-input);
+  border: var(--bw) dashed var(--ui-input);
   border-radius: 12px;
-  background: var(--page);
+  background: var(--well);
   text-align: center;
 
   & > svg {
@@ -1223,9 +1363,9 @@ code.hint {
   flex-direction: column;
   gap: 10px;
   padding: 16px;
-  border: 1px solid var(--line);
+  border: var(--bw) solid var(--line);
   border-radius: 12px;
-  background: var(--page);
+  background: var(--well);
   font-size: 0.8125rem;
 
   & strong {
@@ -1271,7 +1411,7 @@ code.hint {
 
 .plan-group {
   padding-top: 10px;
-  border-top: 1px solid var(--line);
+  border-top: var(--bw) solid var(--line);
 
   & ul {
     display: flex;
@@ -1286,7 +1426,7 @@ code.hint {
     padding: 1px 6px;
     border-radius: 5px;
     background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--line);
+    box-shadow: inset 0 0 0 var(--bw) var(--line);
     font-size: 0.75rem;
   }
 }
@@ -1313,7 +1453,7 @@ code.hint {
   }
 
   &.warn {
-    background: var(--accent-fill);
+    background: var(--unlock-fill);
   }
 }
 
@@ -1364,7 +1504,7 @@ code.hint {
   &[data-pressed] {
     border-color: var(--accent);
     background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1px var(--accent);
+    box-shadow: inset 0 0 0 var(--bw) var(--accent);
   }
 }
 
@@ -1416,7 +1556,7 @@ code.hint {
     color: var(--text);
 
     & svg {
-      color: var(--accent);
+      color: var(--unlock);
     }
   }
 }
@@ -1426,15 +1566,16 @@ code.hint {
   align-items: center;
   gap: 8px;
   padding: 6px 6px 6px 10px;
-  border-radius: 9px;
-  background: var(--accent-soft);
+  border-radius: 999px;
+  background: var(--unlock-soft);
+  box-shadow: inset 0 0.5px 0 var(--rim-top), inset 0 0 0 var(--bw) var(--glass-edge);
   font-size: 0.75rem;
   font-weight: 500;
 
   & > svg {
     width: 15px;
     height: 15px;
-    color: var(--accent);
+    color: var(--unlock);
   }
 
   & > span {
@@ -1455,19 +1596,17 @@ code.hint {
   align-items: center;
   gap: 12px 16px;
   padding: 14px 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--page);
+  border-radius: 24px;
 
   &[data-state="unlocked"] {
-    border-color: color-mix(in oklab, var(--accent) 40%, var(--line));
-    background: var(--accent-soft);
+    border-color: color-mix(in oklab, var(--unlock) 45%, transparent);
+    background: var(--glass-sheen), linear-gradient(var(--unlock-soft), var(--unlock-soft)), var(--glass);
   }
 
   & .badge {
     margin-left: 0;
     background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--line);
+    box-shadow: inset 0 0 0 var(--bw) var(--line);
   }
 }
 
@@ -1479,7 +1618,7 @@ code.hint {
   height: 36px;
   border-radius: 10px;
   background: var(--surface);
-  box-shadow: inset 0 0 0 1px var(--line);
+  box-shadow: inset 0 0 0 var(--bw) var(--line);
   color: var(--text-2);
 
   & svg {
@@ -1489,9 +1628,9 @@ code.hint {
 }
 
 .access[data-state="unlocked"] .access-icon {
-  background: var(--accent-fill);
-  box-shadow: inset 0 0 0 1px oklch(0 0 0 / 0.08);
-  color: oklch(0.2 0.02 60);
+  background: var(--unlock-fill);
+  box-shadow: inset 0 0.5px 0 light-dark(oklch(1 0 0 / 0.5), oklch(1 0 0 / 0.28)), inset 0 0 0 var(--bw) oklch(0 0 0 / 0.08);
+  color: oklch(0.2 0.03 60);
 }
 
 .access-body {
@@ -1581,7 +1720,7 @@ code.hint {
 }
 
 .access-cell[data-state="unlocked"] .access-state svg {
-  color: var(--accent);
+  color: var(--unlock);
 }
 
 .choices {
@@ -1594,7 +1733,7 @@ code.hint {
   align-items: flex-start;
   gap: 12px;
   padding: 12px 14px;
-  border: 1px solid var(--line);
+  border: var(--bw) solid var(--line);
   border-radius: 10px;
   background: var(--surface);
   cursor: pointer;
@@ -1621,7 +1760,7 @@ code.hint {
   &:has([data-slot="radio"][data-checked]) {
     border-color: var(--accent);
     background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1px var(--accent);
+    box-shadow: inset 0 0 0 var(--bw) var(--accent);
   }
 
   &:has([data-slot="radio"]:focus-visible) {
@@ -1659,15 +1798,19 @@ code.hint {
   .app {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto auto minmax(0, 1fr);
+    gap: 8px;
     height: auto;
     min-height: 100dvh;
+    padding: 8px 8px 0;
   }
 
   .topbar {
     flex-wrap: wrap;
     height: auto;
     min-height: 52px;
+    margin-right: 0;
     padding: 8px 10px;
+    border-radius: 24px;
   }
 
   .topbar-brand strong {
@@ -1701,9 +1844,8 @@ code.hint {
   }
 
   .sidebar {
-    padding: 6px 10px;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
+    margin-bottom: 0;
+    padding: 6px;
   }
 
   .nav {
@@ -1725,7 +1867,7 @@ code.hint {
   }
 
   .page {
-    padding: 20px 16px 48px;
+    padding: 16px 8px 48px;
   }
 
   .stats,

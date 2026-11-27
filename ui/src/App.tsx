@@ -1,4 +1,5 @@
 import { OverlayHost } from '@ui-sdk/react/overlays'
+import { Backdrop } from './components/Backdrop'
 import { ContextBar } from './components/ContextBar'
 import { RevealDialog } from './components/RevealDialog'
 import { Sidebar } from './components/Sidebar'
@@ -42,6 +43,7 @@ function Shell() {
 export function App() {
   return (
     <VaultProvider>
+      <Backdrop />
       <Shell />
       <OverlayHost />
     </VaultProvider>

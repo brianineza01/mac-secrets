@@ -11,7 +11,7 @@ import { ActivityIcon, RefreshIcon } from '../icons'
 import { errorMessage, useVault } from '../vault'
 
 function tone(action: string) {
-  if (/reveal|copy|export|show|inject|run|shell/.test(action)) return 'access'
+  if (/reveal|copy|export|show|inject|run|shell/.test(action)) return 'reveal'
   if (/remove|delete|eject/.test(action)) return 'danger'
   if (/add|create|update|set|import|rename|init|use/.test(action)) return 'write'
   return ''
