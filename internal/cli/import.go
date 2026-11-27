@@ -97,7 +97,11 @@ transaction and updating existing keys prompts for Touch ID once.`,
 				if err != nil {
 					return err
 				}
-				if len(pre.Undecided) > 0 && !dryRun && a.StdinTTY && a.StdoutTTY {
+				if len(pre.Undecided) > 0 && dryRun {
+					// Scripts use --dry-run to detect conflicts: keep failing on them.
+					return fmt.Errorf("import aborted, existing keys would be overwritten: %s", strings.Join(pre.Undecided, ", "))
+				}
+				if len(pre.Undecided) > 0 && a.StdinTTY && a.StdoutTTY {
 					plan.Apply(pre)
 					update, skip, err := a.askImportDecisions(plan, pre)
 					if err != nil {
@@ -119,9 +123,6 @@ transaction and updating existing keys prompts for Touch ID once.`,
 				}
 				for _, n := range res.Skipped {
 					a.note("would skip %s", n)
-				}
-				for _, n := range res.Undecided {
-					a.note("would need a decision for %s", n)
 				}
 			}
 			tail := ""

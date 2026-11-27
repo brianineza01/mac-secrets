@@ -7,7 +7,7 @@ import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs'
 import { Textarea } from '@ui-sdk/react/textarea'
 import { toast } from '@ui-sdk/react/toast'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, splitList, type ImportResult } from '../api'
 import { ImportPreview } from '../components/ImportPreview'
 import { buildDecisionLists, decideAll, errorRows, summarize, toggleUppercase, uppercaseAll, undecidedKeys, type Decisions } from '../paste'
@@ -150,6 +150,8 @@ function ImportPanel() {
     source: 'import', uppercase_keys: uppercaseKeys,
   }), [selection, text, format, filename, prefix, strip, expand, skipInvalid, noHint, uppercaseKeys])
   const preview = useImportPreview(request, text.trim() !== '')
+  // A decision made for one environment must not carry over to another.
+  useEffect(() => setDecisions({}), [selection.project, selection.env])
   const rows = preview.result?.rows ?? []
   const undecided = undecidedKeys(rows, decisions, '')
   const ready = !!preview.result && !preview.pending && rows.length > 0 && errorRows(rows).length === 0 && undecided.length === 0

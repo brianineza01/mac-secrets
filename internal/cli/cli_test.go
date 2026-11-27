@@ -1096,7 +1096,7 @@ func TestImportNoPromptWithoutTTYOrWithDryRun(t *testing.T) {
 	}
 	h.tty = true
 	_, stderr, err := h.run("u\n", "import", "--dry-run", f)
-	if err != nil || strings.Contains(stderr, "[u]pdate all") {
+	if err == nil || !strings.Contains(err.Error(), "import aborted, existing keys would be overwritten: A, B") || strings.Contains(stderr, "[u]pdate all") {
 		t.Fatalf("dry run: %v %q", err, stderr)
 	}
 	if len(h.auth.Reasons) != 0 {

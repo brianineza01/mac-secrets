@@ -11,9 +11,14 @@ export type ImportRow = {
   decision: Decision
 }
 
+// Decisions are keyed by the name as written, so they survive uppercasing the row.
 export type Decisions = Record<string, 'update' | 'skip'>
 
-export const looksLikeEnvPaste = (text: string) => text.includes('=')
+// A paste counts as env vars when at least one line looks like an assignment in a
+// supported style (NAME=value, export/set/$Env:, setx or fish `set -x NAME value`).
+const ASSIGNMENT = /^\s*(?:export\s+|set\s+"?|\$env:)?[A-Za-z_.][\w.-]*\s*=/im
+const SPACED = /^\s*(?:setx\s+|set\s+(?:-\w+\s+)+)[A-Za-z_.][\w.-]*\s+\S/im
+export const looksLikeEnvPaste = (text: string) => ASSIGNMENT.test(text) || SPACED.test(text)
 
 export const hasLowercase = (name: string) => /[a-z]/.test(name)
 
@@ -23,11 +28,11 @@ export const errorRows = (rows: ImportRow[]) => rows.filter((r) => r.status === 
 
 // fallback is what an existing key does until the person chooses: 'update' for paste, '' for import.
 export function decisionFor(row: ImportRow, decisions: Decisions, fallback: Decision): Decision {
-  return decisions[row.key] ?? fallback
+  return decisions[row.written] ?? fallback
 }
 
 export function decideAll(rows: ImportRow[], decision: 'update' | 'skip'): Decisions {
-  return Object.fromEntries(updateRows(rows).map((r) => [r.key, decision]))
+  return Object.fromEntries(updateRows(rows).map((r) => [r.written, decision]))
 }
 
 export function buildDecisionLists(rows: ImportRow[], decisions: Decisions, fallback: Decision) {

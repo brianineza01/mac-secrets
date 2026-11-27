@@ -61,7 +61,7 @@ export function ImportPreview({ preview, decisions, fallback, uppercaseKeys, onD
                       <SegmentedControl
                         aria-label={`What to do with ${r.key}`}
                         value={decisionFor(r, decisions, fallback)}
-                        onValueChange={(next) => (next === 'update' || next === 'skip') && onDecide(r.key, next)}
+                        onValueChange={(next) => (next === 'update' || next === 'skip') && onDecide(r.written, next)}
                       >
                         <SegmentedControlIndicator />
                         <SegmentedControlItem value="update">Update</SegmentedControlItem>
