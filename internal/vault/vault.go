@@ -514,6 +514,14 @@ type ImportOptions struct {
 	SkipExisting bool
 	NoHint       bool
 	DryRun       bool
+	// Update and Skip decide existing keys one by one (final names) and win
+	// over Overwrite and SkipExisting. A name in both is an error; names that
+	// do not exist are ignored.
+	Update []string
+	Skip   []string
+	// Via tags the recorded events: "paste" or "import" becomes the detail
+	// "via paste" / "via import"; "" records no detail.
+	Via string
 }
 
 // ImportResult is what Import stored, or would store when DryRun is set.
@@ -522,6 +530,9 @@ type ImportResult struct {
 	Added   []string
 	Updated []string
 	Skipped []string
+	// Undecided lists existing keys that no option decided. A DryRun reports
+	// them; a real run fails when there are any.
+	Undecided []string
 }
 
 // Import stores entries in one transaction. New keys do not prompt. Replacing
@@ -532,6 +543,17 @@ type ImportResult struct {
 func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) (ImportResult, error) {
 	if opt.Overwrite && opt.SkipExisting {
 		return ImportResult{}, errors.New("import cannot both overwrite and skip existing keys")
+	}
+	skipSet := make(map[string]bool, len(opt.Skip))
+	for _, n := range opt.Skip {
+		skipSet[n] = true
+	}
+	updateSet := make(map[string]bool, len(opt.Update))
+	for _, n := range opt.Update {
+		if skipSet[n] {
+			return ImportResult{}, fmt.Errorf("import cannot both update and skip %q", n)
+		}
+		updateSet[n] = true
 	}
 	order := make([]string, 0, len(entries))
 	vals := make(map[string][]byte, len(entries))
@@ -557,12 +579,17 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 		_, err := v.Store.GetSecret(env, name)
 		switch {
 		case err == nil:
-			if opt.SkipExisting {
+			switch {
+			case skipSet[name]:
 				res.Skipped = append(res.Skipped, name)
 				continue
-			}
-			if !opt.Overwrite {
+			case updateSet[name] || opt.Overwrite:
+			case opt.SkipExisting:
+				res.Skipped = append(res.Skipped, name)
+				continue
+			default:
 				conflicts = append(conflicts, name)
+				res.Undecided = append(res.Undecided, name)
 				continue
 			}
 			plan = append(plan, planned{name, vals[name], true})
@@ -574,10 +601,13 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 			return ImportResult{}, err
 		}
 	}
+	if opt.DryRun {
+		return res, nil
+	}
 	if len(conflicts) > 0 {
 		return ImportResult{}, fmt.Errorf("import aborted, existing keys would be overwritten: %s", strings.Join(conflicts, ", "))
 	}
-	if opt.DryRun || len(plan) == 0 {
+	if len(plan) == 0 {
 		return res, nil
 	}
 	if n := len(res.Updated); n > 0 {
@@ -606,7 +636,11 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 		}
 		items[i] = store.ImportItem{Name: p.name, Ciphertext: ct, Hint: hint, Update: p.update}
 	}
-	if err := v.Store.ImportSecrets(env, items); err != nil {
+	detail := ""
+	if opt.Via != "" {
+		detail = "via " + opt.Via
+	}
+	if err := v.Store.ImportSecrets(env, items, detail); err != nil {
 		return ImportResult{}, err
 	}
 	return res, nil

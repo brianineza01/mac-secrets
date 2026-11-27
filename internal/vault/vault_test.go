@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -511,5 +512,110 @@ func TestRevealAuditFailClosed(t *testing.T) {
 	}
 	if len(evs) != 0 {
 		t.Fatalf("reveal events kept: %+v", evs)
+	}
+}
+
+func TestImportPerKeyDecisions(t *testing.T) {
+	v, a, _ := newTest(t)
+	env, err := v.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := []ImportEntry{{Name: "A", Value: []byte("a1")}, {Name: "B", Value: []byte("b1")}, {Name: "C", Value: []byte("c1")}}
+	if _, err := v.Import(env, seed, ImportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != 0 {
+		t.Fatalf("new keys prompted: %v", a.Reasons)
+	}
+	mix := []ImportEntry{
+		{Name: "A", Value: []byte("a2")}, {Name: "B", Value: []byte("b2")},
+		{Name: "C", Value: []byte("c2")}, {Name: "D", Value: []byte("d2")},
+	}
+
+	// Dry run reports undecided keys without error or prompt.
+	res, err := v.Import(env, mix, ImportOptions{DryRun: true, Update: []string{"A"}, Skip: []string{"B"}, Overwrite: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Updated, []string{"A"}) || !slices.Equal(res.Skipped, []string{"B"}) ||
+		!slices.Equal(res.Undecided, []string{"C"}) || !slices.Equal(res.Added, []string{"D"}) {
+		t.Fatalf("dry run = %+v", res)
+	}
+	if len(a.Reasons) != 0 {
+		t.Fatalf("dry run prompted: %v", a.Reasons)
+	}
+
+	// Real run with an undecided key aborts and writes nothing.
+	if _, err := v.Import(env, mix, ImportOptions{Update: []string{"A"}, Skip: []string{"B"}}); err == nil ||
+		!strings.Contains(err.Error(), "import aborted, existing keys would be overwritten: C") {
+		t.Fatalf("undecided real run: %v", err)
+	}
+	if _, err := v.Store.GetSecret(env, "D"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("aborted import wrote D")
+	}
+	if len(a.Reasons) != 0 {
+		t.Fatalf("aborted import prompted: %v", a.Reasons)
+	}
+
+	// Both lists naming one key is an error.
+	if _, err := v.Import(env, mix, ImportOptions{Update: []string{"A"}, Skip: []string{"A"}}); err == nil {
+		t.Fatal("name in both lists accepted")
+	}
+
+	// Per-key lists win over the flags; unknown names are ignored. One prompt.
+	res, err = v.Import(env, mix, ImportOptions{
+		Overwrite: true, Update: []string{"A", "ZZ"}, Skip: []string{"B", "C", "YY"}, Via: "paste",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.Updated, []string{"A"}) || !slices.Equal(res.Skipped, []string{"B", "C"}) ||
+		!slices.Equal(res.Added, []string{"D"}) || len(res.Undecided) != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+	if len(a.Reasons) != 1 || a.Reasons[0] != "overwrite 1 secret in default/default" {
+		t.Fatalf("reasons = %q", a.Reasons)
+	}
+	got, _ := v.Reveal(env, nil, "export")
+	if string(got["A"]) != "a2" || string(got["B"]) != "b1" || string(got["C"]) != "c1" || string(got["D"]) != "d2" {
+		t.Fatalf("values = %q", got)
+	}
+
+	// SkipExisting is overridden by Update for that key.
+	a.Reasons = nil
+	res, err = v.Import(env, []ImportEntry{{Name: "A", Value: []byte("a3")}, {Name: "B", Value: []byte("b3")}},
+		ImportOptions{SkipExisting: true, Update: []string{"B"}, Via: "import"})
+	if err != nil || !slices.Equal(res.Updated, []string{"B"}) || !slices.Equal(res.Skipped, []string{"A"}) {
+		t.Fatalf("skip-existing + update: %+v %v", res, err)
+	}
+	if len(a.Reasons) != 1 {
+		t.Fatalf("reasons = %q", a.Reasons)
+	}
+
+	// Everything skipped or new: zero prompts.
+	a.Reasons = nil
+	res, err = v.Import(env, []ImportEntry{{Name: "A", Value: []byte("x")}, {Name: "E", Value: []byte("e")}},
+		ImportOptions{Skip: []string{"A"}})
+	if err != nil || len(res.Skipped) != 1 || len(res.Added) != 1 {
+		t.Fatalf("skip+new: %+v %v", res, err)
+	}
+	if len(a.Reasons) != 0 {
+		t.Fatalf("skip/new prompted: %v", a.Reasons)
+	}
+
+	// Via is recorded as the event detail.
+	evs, err := v.Store.ListEvents(store.EventFilter{Actions: []string{store.ActionSecretUpdate, store.ActionSecretAdd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	details := map[string]string{}
+	for _, e := range evs {
+		details[e.Action+":"+e.Secret+":"+e.Detail] = e.Detail
+	}
+	for _, k := range []string{"secret.add:D:via paste", "secret.update:A:via paste", "secret.update:B:via import", "secret.add:E:"} {
+		if _, ok := details[k]; !ok {
+			t.Errorf("missing event %q in %v", k, details)
+		}
 	}
 }

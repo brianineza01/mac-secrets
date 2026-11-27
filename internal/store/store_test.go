@@ -357,7 +357,7 @@ func TestImportSecretsAtomic(t *testing.T) {
 	err = s.ImportSecrets(env, []ImportItem{
 		{Name: "A", Ciphertext: []byte("new"), Hint: "new", Update: true},
 		{Name: "B", Ciphertext: []byte("b"), Hint: "b"},
-	})
+	}, "via paste")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,11 +375,21 @@ func TestImportSecretsAtomic(t *testing.T) {
 		t.Fatalf("events = %v", gotActs)
 	}
 
+	evs, err := s.ListEvents(EventFilter{Actions: []string{ActionSecretUpdate, ActionSecretAdd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs[len(evs)-2:] {
+		if e.Detail != "via paste" {
+			t.Errorf("event %s:%s detail = %q", e.Action, e.Secret, e.Detail)
+		}
+	}
+
 	before, _ := s.GetSecret(env, "A")
 	err = s.ImportSecrets(env, []ImportItem{
 		{Name: "C", Ciphertext: []byte("c"), Hint: ""},
 		{Name: "C", Ciphertext: []byte("c2"), Hint: ""},
-	})
+	}, "")
 	if !errors.Is(err, ErrExists) {
 		t.Fatalf("duplicate insert: %v", err)
 	}
@@ -392,7 +402,7 @@ func TestImportSecretsAtomic(t *testing.T) {
 
 	stale := env
 	stale.ID = env.ID + 1000
-	if err := s.ImportSecrets(stale, []ImportItem{{Name: "Z", Ciphertext: []byte("z")}}); !errors.Is(err, ErrNotFound) {
+	if err := s.ImportSecrets(stale, []ImportItem{{Name: "Z", Ciphertext: []byte("z")}}, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stale env: %v", err)
 	}
 	if _, err := s.GetSecret(env, "Z"); !errors.Is(err, ErrNotFound) {

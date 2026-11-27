@@ -842,8 +842,8 @@ type ImportItem struct {
 
 // ImportSecrets inserts and updates items in a single transaction. Each item
 // gets its own add or update event. The environment's identity is re-checked,
-// and any error rolls the whole batch back.
-func (s *Store) ImportSecrets(env Env, items []ImportItem) error {
+// and any error rolls the whole batch back. detail is recorded on every event.
+func (s *Store) ImportSecrets(env Env, items []ImportItem, detail string) error {
 	for _, it := range items {
 		if !ValidName(it.Name) {
 			return fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", it.Name)
@@ -864,7 +864,7 @@ func (s *Store) ImportSecrets(env Env, items []ImportItem) error {
 				if n, _ := res.RowsAffected(); n == 0 {
 					return fmt.Errorf("secret %q in %s: %w", it.Name, env.Path(), ErrNotFound)
 				}
-				if err := s.logEvent(tx, ActionSecretUpdate, env.Project, env.Name, it.Name, ""); err != nil {
+				if err := s.logEvent(tx, ActionSecretUpdate, env.Project, env.Name, it.Name, detail); err != nil {
 					return err
 				}
 				continue
@@ -880,7 +880,7 @@ func (s *Store) ImportSecrets(env Env, items []ImportItem) error {
 				env.ID, it.Name, it.Ciphertext, it.Hint, now, now); err != nil {
 				return err
 			}
-			if err := s.logEvent(tx, ActionSecretAdd, env.Project, env.Name, it.Name, ""); err != nil {
+			if err := s.logEvent(tx, ActionSecretAdd, env.Project, env.Name, it.Name, detail); err != nil {
 				return err
 			}
 		}
