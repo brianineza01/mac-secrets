@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/brianineza/mac-secrets/internal/crypto"
+	"github.com/brianineza/mac-secrets/internal/importer"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
@@ -436,16 +437,40 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err := decode(r, &req); err != nil {
 			return nil, err
 		}
-		entries, warnings, err := s.parseImport(req)
+		if req.Source != "" && req.Source != "import" && req.Source != "paste" {
+			return nil, bad("unknown import source")
+		}
+		plan, err := importer.Prepare([]byte(req.Text), importer.Options{
+			Format: req.Format, Filename: req.Filename, Expand: req.Expand, Lookup: s.config.LookupEnv,
+			SkipInvalid: req.SkipInvalid, Prefix: req.Prefix, StripPrefix: req.StripPrefix,
+			Uppercase: req.Uppercase, UppercaseKeys: req.UppercaseKeys,
+		})
 		if err != nil {
 			return nil, err
+		}
+		if plan.Errors > 0 && !req.DryRun {
+			if plan.Errors == 1 {
+				return nil, bad("1 line can't be parsed")
+			}
+			return nil, bad(fmt.Sprintf("%d lines can't be parsed", plan.Errors))
 		}
 		e, err := s.target(req.selection)
 		if err != nil {
 			return nil, err
 		}
-		result, err := v.Import(e, entries, vault.ImportOptions{Overwrite: req.Overwrite, SkipExisting: req.SkipExisting, NoHint: req.NoHint, DryRun: req.DryRun})
-		return map[string]any{"added": nonnull(result.Added), "updated": nonnull(result.Updated), "skipped": nonnull(result.Skipped), "warnings": warnings, "dry_run": req.DryRun}, err
+		via := "import"
+		if req.Source == "paste" {
+			via = "paste"
+		}
+		result, err := v.Import(e, plan.Entries, vault.ImportOptions{
+			Overwrite: req.Overwrite, SkipExisting: req.SkipExisting, NoHint: req.NoHint, DryRun: req.DryRun,
+			Update: req.Update, Skip: req.Skip, Via: via,
+		})
+		if err != nil {
+			return nil, err
+		}
+		plan.Apply(result)
+		return map[string]any{"added": nonnull(result.Added), "updated": nonnull(result.Updated), "skipped": nonnull(result.Skipped), "undecided": nonnull(result.Undecided), "warnings": plan.Warnings, "dry_run": req.DryRun, "rows": plan.Rows}, nil
 	case "GET /api/history":
 		q := r.URL.Query()
 		limit := 50

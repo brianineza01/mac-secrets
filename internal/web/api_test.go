@@ -184,7 +184,7 @@ func TestImportPlanningOptionsAndValidation(t *testing.T) {
 	h := newHarness(t)
 	h.add("KEEP", "old-value-1234")
 	res := h.ok("POST", "/api/import", `{"project":"default","env":"default","text":"KEEP=replacement\nNEW=first\nNEW=last\n","overwrite":true,"dry_run":true}`)
-	assertJSON(t, res.Body.String(), `{"added":["NEW"],"updated":["KEEP"],"skipped":[],"warnings":["\"NEW\" defined again; using the later value"],"dry_run":true}`)
+	assertJSON(t, res.Body.String(), `{"added":["NEW"],"updated":["KEEP"],"skipped":[],"undecided":[],"warnings":["\"NEW\" defined again; using the later value"],"dry_run":true,"rows":[{"line":1,"key":"KEEP","written":"KEEP","status":"update","length":11,"decision":"update"},{"line":2,"key":"NEW","written":"NEW","status":"duplicate","length":5,"decision":""},{"line":3,"key":"NEW","written":"NEW","status":"new","length":4,"decision":""}]}`)
 	var secrets []secretInfo
 	h.get("/api/secrets?project=default&env=default", &secrets)
 	if len(secrets) != 1 || len(h.auth.Reasons) != 0 {
@@ -336,5 +336,109 @@ func TestCopyDelayOverride(t *testing.T) {
 	h.ok("POST", "/api/copy", `{"project":"default","env":"default","name":"A","clear_after":"0"}`)
 	if h.clears != 1 {
 		t.Fatal("zero launched clear helper")
+	}
+}
+
+func (h *harness) importRows(body string, code int) (out struct {
+	Added, Updated, Skipped, Undecided []string
+	Warnings                           []string
+	DryRun                             bool `json:"dry_run"`
+	Rows                               []struct {
+		Line     int
+		Key      string
+		Written  string
+		Status   string
+		Length   int
+		Error    string
+		Decision string
+	}
+}, raw string) {
+	h.t.Helper()
+	res := h.request("POST", "/api/import", body, true, nil)
+	if res.Code != code {
+		h.t.Fatalf("%s: %d %s", body, res.Code, res.Body)
+	}
+	raw = res.Body.String()
+	json.Unmarshal(res.Body.Bytes(), &out)
+	return
+}
+
+func TestImportPasteRowsAndDecisions(t *testing.T) {
+	h := newHarness(t)
+	h.add("KEEP", "old-value-1234")
+	h.add("CHANGE", "old-value-5678")
+	text := "export KEEP=a\nset CHANGE=b\n$Env:FRESH=\"c\"\n[default]\naws_x = d\n"
+	body := func(extra string) string {
+		b, _ := json.Marshal(text)
+		return `{"project":"default","env":"default","format":"env","source":"paste","text":` + string(b) + extra + `}`
+	}
+	out, raw := h.importRows(body(`,"dry_run":true`), 200)
+	if len(out.Undecided) != 2 || len(out.Rows) != 4 || out.Rows[2].Key != "FRESH" || out.Rows[2].Status != "new" || out.Rows[0].Status != "update" || out.Rows[0].Decision != "" {
+		t.Fatal(raw)
+	}
+	if strings.Contains(raw, `"a"`) || len(h.auth.Reasons) != 0 {
+		t.Fatal("value leaked or dry run prompted")
+	}
+	// real run with undecided keys keeps the abort error
+	before := h.snapshot()
+	if res := h.request("POST", "/api/import", body(``), true, nil); res.Code != 400 || !strings.Contains(res.Body.String(), "existing keys would be overwritten") || h.snapshot() != before {
+		t.Fatalf("%d %s", res.Code, res.Body)
+	}
+	// per-key decisions
+	out, raw = h.importRows(body(`,"dry_run":true,"update":["CHANGE"],"skip":["KEEP"]`), 200)
+	if len(out.Undecided) != 0 || out.Rows[0].Decision != "skip" || out.Rows[1].Decision != "update" {
+		t.Fatal(raw)
+	}
+	out, raw = h.importRows(body(`,"update":["CHANGE"],"skip":["KEEP"]`), 200)
+	if strings.Join(out.Added, ",") != "FRESH,aws_x" || strings.Join(out.Updated, ",") != "CHANGE" || strings.Join(out.Skipped, ",") != "KEEP" || len(h.auth.Reasons) != 1 {
+		t.Fatal(raw, h.auth.Reasons)
+	}
+	res := h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["KEEP","CHANGE","aws_x"]}`)
+	assertJSON(t, res.Body.String(), `{"KEEP":"old-value-1234","CHANGE":"b","aws_x":"d"}`)
+	var events []struct{ Action, Secret, Detail string }
+	h.get("/api/history?project=default&env=default&action=add,update", &events)
+	via := map[string]string{}
+	for _, e := range events {
+		via[e.Action+" "+e.Secret] = e.Detail
+	}
+	if via["secret.add FRESH"] != "via paste" || via["secret.update CHANGE"] != "via paste" {
+		t.Fatalf("%v", via)
+	}
+	// all-new batch: no prompt; default source is "import"
+	h.importRows(`{"project":"default","env":"default","text":"ONE=1\nTWO=2"}`, 200)
+	if len(h.auth.Reasons) != 2 {
+		t.Fatal("all-new batch prompted", h.auth.Reasons)
+	}
+	h.get("/api/history?project=default&env=default&secret=ONE", &events)
+	if len(events) == 0 || events[0].Detail != "via import" {
+		t.Fatalf("%v", events)
+	}
+}
+
+func TestImportErrorRowsSourceAndUppercase(t *testing.T) {
+	h := newHarness(t)
+	out, raw := h.importRows(`{"project":"default","env":"default","format":"env","text":"A=1\nbad key=2\nC=3\nD=\"open","dry_run":true}`, 200)
+	if len(out.Rows) != 4 || out.Rows[1].Status != "error" || !strings.HasPrefix(out.Rows[1].Error, "can't parse: ") || out.Rows[3].Status != "error" || strings.Contains(raw, "open") {
+		t.Fatal(raw)
+	}
+	before := h.snapshot()
+	res := h.request("POST", "/api/import", `{"project":"default","env":"default","format":"env","text":"A=1\nbad key=2\nC=3\nD=\"open"}`, true, nil)
+	if res.Code != 400 || !strings.Contains(res.Body.String(), "2 lines can't be parsed") || h.snapshot() != before {
+		t.Fatalf("%d %s", res.Code, res.Body)
+	}
+	res = h.request("POST", "/api/import", `{"project":"default","env":"default","text":"A=1\nbad key=2"}`, true, nil)
+	if res.Code != 400 || !strings.Contains(res.Body.String(), "1 line can't be parsed") {
+		t.Fatalf("%d %s", res.Code, res.Body)
+	}
+	if res := h.request("POST", "/api/import", `{"project":"default","env":"default","text":"A=1","source":"cli"}`, true, nil); res.Code != 400 || !strings.Contains(res.Body.String(), "source") {
+		t.Fatalf("%d %s", res.Code, res.Body)
+	}
+	out, raw = h.importRows(`{"project":"default","env":"default","text":"a=1\nA=2\nb=3","uppercase_keys":["a"],"dry_run":true}`, 200)
+	if out.Rows[0].Status != "duplicate" || out.Rows[0].Key != "A" || out.Rows[0].Written != "a" || out.Rows[2].Key != "b" {
+		t.Fatal(raw)
+	}
+	out, raw = h.importRows(`{"project":"default","env":"default","text":"a=1\nb=3","uppercase":true}`, 200)
+	if strings.Join(out.Added, ",") != "A,B" {
+		t.Fatal(raw)
 	}
 }

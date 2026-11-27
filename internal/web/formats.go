@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -107,73 +106,11 @@ type importRequest struct {
 	StripPrefix  string `json:"strip_prefix"`
 	SkipInvalid  bool   `json:"skip_invalid"`
 	NoHint       bool   `json:"no_hint"`
-}
-
-func (s *Server) parseImport(req importRequest) ([]vault.ImportEntry, []string, error) {
-	format := req.Format
-	if format == "" || format == "auto" {
-		switch name := strings.ToLower(filepath.Base(req.Filename)); {
-		case strings.HasSuffix(name, ".json"):
-			format = "json"
-		case strings.HasSuffix(name, ".tfvars"):
-			format = "tfvars"
-		default:
-			format = "dotenv"
-		}
-	}
-	if req.Expand && format != "dotenv" {
-		return nil, nil, bad("expand is only valid for dotenv input")
-	}
-	warnings := []string{}
-	var parsed []dotenv.Entry
-	switch format {
-	case "dotenv":
-		list, skipped, err := dotenv.ParseWith(strings.NewReader(req.Text), dotenv.ParseOptions{Expand: req.Expand, Lookup: s.config.LookupEnv, SkipInvalid: req.SkipInvalid})
-		if err != nil {
-			return nil, nil, err
-		}
-		parsed = list
-		for _, skip := range skipped {
-			warnings = append(warnings, fmt.Sprintf("line %d: %s", skip.Line, skip.Msg))
-		}
-	case "tfvars", "tfvars-json", "json":
-		syntax := tfvars.SyntaxHCL
-		if format != "tfvars" {
-			syntax = tfvars.SyntaxJSON
-		}
-		// Use a fixed diagnostic filename: never reflect an untrusted file path.
-		list, skipped, err := tfvars.ParseWith([]byte(req.Text), "import", tfvars.Options{Syntax: syntax, SkipNonString: req.SkipInvalid})
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, e := range list {
-			parsed = append(parsed, dotenv.Entry{Key: e.Key, Value: e.Value, Line: e.Line})
-		}
-		for _, skip := range skipped {
-			warnings = append(warnings, fmt.Sprintf("line %d: skipping %q: %s", skip.Line, skip.Key, skip.Reason))
-		}
-	default:
-		return nil, nil, bad("unknown import format")
-	}
-	entries := []vault.ImportEntry{}
-	seen := map[string]int{}
-	for _, e := range parsed {
-		name := req.Prefix + strings.TrimPrefix(e.Key, req.StripPrefix)
-		if !store.ValidName(name) {
-			if req.SkipInvalid {
-				warnings = append(warnings, fmt.Sprintf("skipping %q: invalid secret name", name))
-				continue
-			}
-			return nil, nil, fmt.Errorf("invalid secret name %q", name)
-		}
-		entry := vault.ImportEntry{Name: name, Value: []byte(e.Value)}
-		if index, ok := seen[name]; ok {
-			entries[index] = entry
-			warnings = append(warnings, fmt.Sprintf("%q defined again; using the later value", name))
-			continue
-		}
-		seen[name] = len(entries)
-		entries = append(entries, entry)
-	}
-	return entries, warnings, nil
+	// Update and Skip name existing keys (final names) to overwrite or leave.
+	Update        []string `json:"update"`
+	Skip          []string `json:"skip"`
+	Uppercase     bool     `json:"uppercase"`
+	UppercaseKeys []string `json:"uppercase_keys"`
+	// Source is "", "import" or "paste"; it tags the recorded events.
+	Source string `json:"source"`
 }
