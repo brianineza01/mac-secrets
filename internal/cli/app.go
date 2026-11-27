@@ -53,6 +53,7 @@ type App struct {
 	LookPath             func(string) (string, error)
 	Exec                 func(path string, argv, env []string) error
 	OpenBrowser          func(string) error
+	ReadClipboard        func() ([]byte, error) // import --clipboard; defaults to pbpaste
 
 	Auth auth.Authenticator
 	Keys keychain.Store
@@ -87,6 +88,7 @@ func NewApp() *App {
 		LookPath:             exec.LookPath,
 		Exec:                 syscall.Exec,
 		OpenBrowser:          openBrowser,
+		ReadClipboard:        func() ([]byte, error) { return exec.Command("pbpaste").Output() },
 		Auth:                 auth.New(),
 		Keys:                 keychain.New(),
 	}

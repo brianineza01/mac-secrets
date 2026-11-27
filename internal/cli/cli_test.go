@@ -40,6 +40,7 @@ type harness struct {
 	stdinReads     int
 	launchClearErr error
 	clearCalls     int
+	clip           func() ([]byte, error)
 }
 
 type countReader struct {
@@ -106,8 +107,9 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err 
 			h.execd = append(append([]string{path}, argv...), env...)
 			return nil
 		},
-		Auth: h.auth,
-		Keys: h.keys,
+		Auth:          h.auth,
+		Keys:          h.keys,
+		ReadClipboard: h.clip,
 	}
 	defer app.Close()
 	root := NewRootCmd(app)
@@ -959,5 +961,158 @@ func TestClipboardClearLaunchFailure(t *testing.T) {
 	}
 	if string(h.clipboard) != "secret-value" {
 		t.Fatalf("copy did not happen: %q", h.clipboard)
+	}
+}
+
+func listEvents(t *testing.T, h *harness) string {
+	t.Helper()
+	return h.ok("", "history", "--all")
+}
+
+func TestImportLenientFormatsViaStdin(t *testing.T) {
+	h := newHarness(t)
+	h.ok("export A1=one\nset A2=two\nsetx A3 three\n$Env:A4 = \"four\"\nset -x A5 five\n", "import")
+	h.ok("[default]\naws_access_key_id = AKIAX\naws_secret_access_key = sekret\n", "import")
+	prompts := len(h.auth.Reasons)
+	for k, want := range map[string]string{"A1": "one", "A2": "two", "A3": "three", "A4": "four", "A5": "five"} {
+		if got := h.ok("", "show", k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+	if prompts != 0 {
+		t.Fatalf("prompted: %v", h.auth.Reasons)
+	}
+}
+
+func TestImportClipboardAndUppercase(t *testing.T) {
+	h := newHarness(t)
+	h.clip = func() ([]byte, error) { return []byte("lower_key=v1\n"), nil }
+	h.ok("", "import", "--clipboard", "--uppercase")
+	if got := h.ok("", "show", "LOWER_KEY"); got != "v1" {
+		t.Fatalf("LOWER_KEY = %q", got)
+	}
+	_, _, err := h.run("", "import", "--clipboard", "x.env")
+	if err == nil || !strings.Contains(err.Error(), "--clipboard") {
+		t.Fatalf("conflict: %v", err)
+	}
+	h.clip = func() ([]byte, error) { return nil, errors.New("no pbpaste") }
+	if _, _, err := h.run("", "import", "--clipboard"); err == nil {
+		t.Fatal("clipboard error ignored")
+	}
+}
+
+func TestImportErrorRowsFailWithoutWriting(t *testing.T) {
+	h := newHarness(t)
+	for _, args := range [][]string{{"import"}, {"import", "--dry-run"}} {
+		_, stderr, err := h.run("GOOD=1\nthis is not valid\n", args...)
+		if err == nil || !strings.Contains(stderr, "line 2: can't parse") {
+			t.Fatalf("%v: err=%v stderr=%q", args, err, stderr)
+		}
+		h.fail("not found", "show", "GOOD")
+	}
+}
+
+func importTTYFixture(t *testing.T) (*harness, string) {
+	h := newHarness(t)
+	h.ok("", "add", "A", "old")
+	h.ok("", "add", "B", "old")
+	f := filepath.Join(t.TempDir(), "in.env")
+	if err := os.WriteFile(f, []byte("A=new\nB=new\nC=new\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.tty = true
+	h.auth.Reasons = nil
+	return h, f
+}
+
+func TestImportPromptDecisions(t *testing.T) {
+	cases := []struct {
+		name, answers string
+		a, b, c       string
+		prompts       int
+		fail          bool
+	}{
+		{"update all", "u\n", "new", "new", "new", 1, false},
+		{"skip existing", "s\n", "old", "old", "new", 0, false},
+		{"choose", "c\ny\nn\n", "new", "old", "new", 1, false},
+		{"invalid then valid", "x\n\nU\n", "new", "new", "new", 1, false},
+		{"choose invalid then valid", "c\nmaybe\nn\ny\n", "old", "new", "new", 1, false},
+		{"abort", "a\n", "old", "old", "", 0, true},
+		{"eof", "", "old", "old", "", 0, true},
+		{"eof mid choose", "c\ny\n", "old", "old", "", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f := importTTYFixture(t)
+			_, stderr, err := h.run(tc.answers, "import", f)
+			if tc.fail {
+				if err == nil || !strings.Contains(err.Error(), "import aborted") {
+					t.Fatalf("err = %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("%v\n%s", err, stderr)
+			}
+			if !strings.Contains(stderr, "2 existing keys: [u]pdate all / [s]kip existing / [c]hoose each / [a]bort? ") {
+				t.Fatalf("stderr = %q", stderr)
+			}
+			h.tty = false
+			prompts := len(h.auth.Reasons)
+			if got := h.ok("", "show", "A"); got != tc.a {
+				t.Errorf("A = %q, want %q", got, tc.a)
+			}
+			if got := h.ok("", "show", "B"); got != tc.b {
+				t.Errorf("B = %q, want %q", got, tc.b)
+			}
+			if tc.c == "" {
+				h.fail("not found", "show", "C")
+			} else if got := h.ok("", "show", "C"); got != tc.c {
+				t.Errorf("C = %q", got)
+			}
+			if prompts != tc.prompts {
+				t.Errorf("prompts = %d (%q), want %d", prompts, h.auth.Reasons, tc.prompts)
+			}
+		})
+	}
+}
+
+func TestImportChooseAsksPerKey(t *testing.T) {
+	h, f := importTTYFixture(t)
+	_, stderr, err := h.run("c\ny\nn\n", "import", f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Update A? [y/n] ", "Update B? [y/n] ", "Imported 1 new, updated 1, skipped 1"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q: %q", want, stderr)
+		}
+	}
+}
+
+func TestImportNoPromptWithoutTTYOrWithDryRun(t *testing.T) {
+	h, f := importTTYFixture(t)
+	h.tty = false
+	if _, _, err := h.run("u\n", "import", f); err == nil || !strings.Contains(err.Error(), "import aborted, existing keys would be overwritten") {
+		t.Fatalf("non-tty: %v", err)
+	}
+	h.tty = true
+	_, stderr, err := h.run("u\n", "import", "--dry-run", f)
+	if err != nil || strings.Contains(stderr, "[u]pdate all") {
+		t.Fatalf("dry run: %v %q", err, stderr)
+	}
+	if len(h.auth.Reasons) != 0 {
+		t.Fatalf("prompted: %v", h.auth.Reasons)
+	}
+	h.tty = false
+	if got := h.ok("", "show", "A"); got != "old" {
+		t.Fatalf("A = %q", got)
+	}
+	h.fail("not found", "show", "C")
+}
+
+func TestImportEventsTaggedViaImport(t *testing.T) {
+	h := newHarness(t)
+	h.ok("NEW_ONE=1\n", "import")
+	if out := listEvents(t, h); !strings.Contains(out, "via import") {
+		t.Fatalf("history:\n%s", out)
 	}
 }

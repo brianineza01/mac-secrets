@@ -1,74 +1,112 @@
 package cli
 
 import (
-	"bytes"
+	"bufio"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/brianineza/mac-secrets/internal/dotenv"
-	"github.com/brianineza/mac-secrets/internal/store"
-	"github.com/brianineza/mac-secrets/internal/tfvars"
+	"github.com/brianineza/mac-secrets/internal/importer"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
 func (a *App) importCmd() *cobra.Command {
 	var format, prefix, strip string
-	var overwrite, skipExisting, expand, skipInvalid, dryRun, noHint bool
+	var overwrite, skipExisting, expand, skipInvalid, dryRun, noHint, fromClipboard, uppercase bool
 	cmd := &cobra.Command{
-		Use:   "import [file]",
-		Short: "Import secrets from a dotenv, JSON or Terraform tfvars file",
+		Use:   "import [file|-]",
+		Short: "Import secrets from env, dotenv, JSON or Terraform tfvars text",
 		Long: `Import secrets into the selected environment.
 
-The file defaults to stdin ("-" is stdin too). --format auto picks dotenv,
-unless the name ends in .tfvars (Terraform) or .json / .tfvars.json (JSON).
+The input defaults to stdin ("-" is stdin too); --clipboard reads the
+clipboard instead. --format auto picks env, unless the name ends in .tfvars
+(Terraform) or .json / .tfvars.json (JSON). The env format also understands
+export, set, setx, $Env:NAME =, fish "set -x" and AWS credentials files;
+"dotenv" is the strict dotenv dialect.
 
-Every value is checked before anything is written. Without --overwrite or
---skip-existing, an existing key aborts the import and nothing is stored.
-The writes then happen in one database transaction.
+Every value is checked before anything is written. Lines that can't be
+parsed are printed as "line N: ..." and fail the import; nothing is stored.
 
-Importing only new keys does not prompt. Overwriting existing values prompts
-once, before the write. --dry-run prints the plan and does not prompt.`,
+When keys already exist, --overwrite replaces them and --skip-existing leaves
+them. With neither, an interactive terminal asks (update all, skip existing,
+choose each, or abort); without a terminal, or with --dry-run, existing keys
+abort the import and nothing is stored. The writes happen in one database
+transaction and updating existing keys prompts for Touch ID once.`,
 		Example: `  mac-secrets import .env
-  mac-secrets import --overwrite --expand - < .env.prod
+  mac-secrets import --clipboard --uppercase
+  mac-secrets import --overwrite --expand --format dotenv - < .env.prod
   mac-secrets import --strip-prefix TF_VAR_ secrets.auto.tfvars
   mac-secrets import --dry-run .env`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			data, filename, err := a.readImport(args)
+			if fromClipboard && len(args) > 0 {
+				return fmt.Errorf("--clipboard can't be combined with a file argument")
+			}
+			var data []byte
+			var filename string
+			var err error
+			if fromClipboard {
+				data, err = a.readClipboard()
+			} else {
+				data, filename, err = a.readImport(args)
+			}
 			if err != nil {
 				return err
 			}
-			format, err = resolveImportFormat(format, filename)
-			if err != nil {
-				return err
-			}
-			if expand && format != "dotenv" {
+			if expand && (format == "json" || format == "tfvars" || format == "tfvars-json") {
 				return fmt.Errorf("--expand is only valid for dotenv input")
 			}
-			parsed, skipped, err := a.parseImport(format, filename, data, expand, skipInvalid)
+			plan, err := importer.Prepare(data, importer.Options{
+				Format: format, Filename: filename, Expand: expand, Lookup: a.lookupEnv,
+				SkipInvalid: skipInvalid, Prefix: prefix, StripPrefix: strip, Uppercase: uppercase,
+			})
 			if err != nil {
+				if strings.Contains(err.Error(), "expand is only valid") {
+					return fmt.Errorf("--expand is only valid for dotenv input")
+				}
 				return err
 			}
-			entries, invalid, err := a.prepareImport(parsed, prefix, strip, skipInvalid)
-			if err != nil {
-				return err
+			for _, w := range plan.Warnings {
+				a.note("warning: %s", w)
 			}
-			skipped += invalid
+			if plan.Errors > 0 {
+				for _, r := range plan.Rows {
+					if r.Status == "error" {
+						a.note("line %d: %s", r.Line, r.Error)
+					}
+				}
+				return fmt.Errorf("%d line%s can't be imported; nothing was stored", plan.Errors, plural(plan.Errors))
+			}
 			v, env, err := a.target()
 			if err != nil {
 				return err
 			}
-			res, err := v.Import(env, entries, vault.ImportOptions{
-				Overwrite:    overwrite,
-				SkipExisting: skipExisting,
-				NoHint:       noHint,
-				DryRun:       dryRun,
-			})
+			opt := vault.ImportOptions{
+				Overwrite: overwrite, SkipExisting: skipExisting, NoHint: noHint, DryRun: dryRun, Via: "import",
+			}
+			if !overwrite && !skipExisting {
+				// Find out which keys exist before deciding how to proceed.
+				probe := opt
+				probe.DryRun = true
+				pre, err := v.Import(env, plan.Entries, probe)
+				if err != nil {
+					return err
+				}
+				if len(pre.Undecided) > 0 && !dryRun && a.StdinTTY && a.StdoutTTY {
+					plan.Apply(pre)
+					update, skip, err := a.askImportDecisions(plan, pre)
+					if err != nil {
+						return err
+					}
+					opt.Update, opt.Skip = update, skip
+				}
+			}
+			res, err := v.Import(env, plan.Entries, opt)
 			if err != nil {
 				return err
 			}
@@ -82,17 +120,23 @@ once, before the write. --dry-run prints the plan and does not prompt.`,
 				for _, n := range res.Skipped {
 					a.note("would skip %s", n)
 				}
+				for _, n := range res.Undecided {
+					a.note("would need a decision for %s", n)
+				}
 			}
 			tail := ""
 			if dryRun {
 				tail = " (dry run)"
 			}
 			a.note("Imported %d new, updated %d, skipped %d into %s%s",
-				len(res.Added), len(res.Updated), len(res.Skipped)+skipped, env.Path(), tail)
+				len(res.Added), len(res.Updated), len(res.Skipped), env.Path(), tail)
+			if !dryRun && len(res.Updated) > 0 {
+				a.note("Updated: %s", strings.Join(res.Updated, ", "))
+			}
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&format, "format", "f", "auto", "input format: auto, dotenv, tfvars, tfvars-json, json")
+	cmd.Flags().StringVarP(&format, "format", "f", "auto", "input format: auto, env, dotenv, tfvars, tfvars-json, json")
 	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "replace secrets that already exist")
 	cmd.Flags().BoolVar(&skipExisting, "skip-existing", false, "leave existing secrets unchanged")
 	cmd.Flags().BoolVar(&expand, "expand", false, "expand ${VAR}, $VAR and ${VAR:-default} in dotenv values")
@@ -101,8 +145,74 @@ once, before the write. --dry-run prints the plan and does not prompt.`,
 	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each key")
 	cmd.Flags().StringVar(&strip, "strip-prefix", "", "remove this prefix from each key before --prefix is added")
 	cmd.Flags().BoolVar(&noHint, "no-hint", false, "don't keep the first 3 characters as a plaintext hint")
+	cmd.Flags().BoolVar(&fromClipboard, "clipboard", false, "read the input from the clipboard instead of a file or stdin")
+	cmd.Flags().BoolVar(&uppercase, "uppercase", false, "convert every key to upper case")
 	cmd.MarkFlagsMutuallyExclusive("overwrite", "skip-existing")
 	return cmd
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+func (a *App) readClipboard() ([]byte, error) {
+	if a.ReadClipboard != nil {
+		return a.ReadClipboard()
+	}
+	return exec.Command("pbpaste").Output()
+}
+
+// askImportDecisions prints the plan and asks what to do with existing keys.
+// It returns the keys to update and to skip; abort and EOF are errors.
+func (a *App) askImportDecisions(plan *importer.Plan, pre vault.ImportResult) (update, skip []string, err error) {
+	if len(pre.Added) > 0 {
+		a.note("New: %s", strings.Join(pre.Added, ", "))
+	}
+	a.note("Existing: %s", strings.Join(pre.Undecided, ", "))
+	in := bufio.NewReader(a.Stdin)
+	ask := func(prompt string, valid func(string) bool) (string, error) {
+		for {
+			fmt.Fprint(a.Stderr, prompt)
+			line, rerr := in.ReadString('\n')
+			ans := strings.ToLower(strings.TrimSpace(line))
+			if valid(ans) {
+				return ans, nil
+			}
+			if rerr != nil { // EOF (or a read failure) without a valid answer
+				fmt.Fprintln(a.Stderr)
+				return "", fmt.Errorf("import aborted")
+			}
+		}
+	}
+	n := len(pre.Undecided)
+	ans, err := ask(fmt.Sprintf("%d existing key%s: [u]pdate all / [s]kip existing / [c]hoose each / [a]bort? ", n, plural(n)),
+		func(s string) bool { return slices.Contains([]string{"u", "s", "c", "a"}, s) })
+	if err != nil {
+		return nil, nil, err
+	}
+	switch ans {
+	case "u":
+		return slices.Clone(pre.Undecided), nil, nil
+	case "s":
+		return nil, slices.Clone(pre.Undecided), nil
+	case "a":
+		return nil, nil, fmt.Errorf("import aborted")
+	}
+	for _, k := range pre.Undecided {
+		yn, err := ask(fmt.Sprintf("Update %s? [y/n] ", k), func(s string) bool { return s == "y" || s == "n" })
+		if err != nil {
+			return nil, nil, err
+		}
+		if yn == "y" {
+			update = append(update, k)
+		} else {
+			skip = append(skip, k)
+		}
+	}
+	return update, skip, nil
 }
 
 func (a *App) readImport(args []string) ([]byte, string, error) {
@@ -112,119 +222,6 @@ func (a *App) readImport(args []string) ([]byte, string, error) {
 	}
 	data, err := os.ReadFile(args[0])
 	return data, args[0], err
-}
-
-func resolveImportFormat(format, filename string) (string, error) {
-	switch format {
-	case "dotenv", "tfvars", "tfvars-json", "json":
-		return format, nil
-	case "auto":
-		if filename == "" {
-			return "dotenv", nil
-		}
-		base := strings.ToLower(filepath.Base(filename))
-		switch {
-		case strings.HasSuffix(base, ".json"):
-			return "json", nil
-		case strings.HasSuffix(base, ".tfvars"):
-			return "tfvars", nil
-		default:
-			return "dotenv", nil
-		}
-	default:
-		return "", fmt.Errorf("unknown format %q (auto, dotenv, tfvars, tfvars-json, json)", format)
-	}
-}
-
-type parsedKV struct {
-	key, value string
-	line       int
-}
-
-func (a *App) parseImport(format, filename string, data []byte, expand, skipInvalid bool) ([]parsedKV, int, error) {
-	switch format {
-	case "dotenv":
-		entries, skipped, err := dotenv.ParseWith(bytes.NewReader(data), dotenv.ParseOptions{
-			Expand:      expand,
-			Lookup:      a.lookupEnv,
-			SkipInvalid: skipInvalid,
-		})
-		if err != nil {
-			return nil, 0, err
-		}
-		for _, s := range skipped {
-			a.note("warning: line %d: %s", s.Line, s.Msg)
-		}
-		out := make([]parsedKV, len(entries))
-		for i, e := range entries {
-			out[i] = parsedKV{e.Key, e.Value, e.Line}
-		}
-		return out, len(skipped), nil
-	case "tfvars", "json", "tfvars-json":
-		name := filename
-		syntax := tfvars.SyntaxHCL
-		if format != "tfvars" {
-			syntax = tfvars.SyntaxJSON
-			if name == "" {
-				name = "stdin.json"
-			}
-		} else if name == "" {
-			name = "stdin.tfvars"
-		}
-		entries, skipped, err := tfvars.ParseWith(data, name, tfvars.Options{Syntax: syntax, SkipNonString: skipInvalid})
-		if err != nil {
-			return nil, 0, err
-		}
-		for _, s := range skipped {
-			a.note("warning: %s:%d: skipping %q: %s", name, s.Line, s.Key, s.Reason)
-		}
-		out := make([]parsedKV, len(entries))
-		for i, e := range entries {
-			out[i] = parsedKV{e.Key, e.Value, e.Line}
-		}
-		return out, len(skipped), nil
-	default:
-		return nil, 0, fmt.Errorf("unknown format %q", format)
-	}
-}
-
-// prepareImport applies the prefix flags, rejects or skips bad names, and
-// collapses duplicate keys so the last value wins.
-func (a *App) prepareImport(parsed []parsedKV, prefix, strip string, skipInvalid bool) ([]vault.ImportEntry, int, error) {
-	seen := map[string]int{}
-	var out []vault.ImportEntry
-	skipped := 0
-	for _, e := range parsed {
-		key := applyInputName(e.key, strip, prefix)
-		if !store.ValidName(key) {
-			shown := key
-			if shown == "" {
-				shown = e.key
-			}
-			if skipInvalid {
-				a.note("warning: skipping %q: invalid secret name", shown)
-				skipped++
-				continue
-			}
-			return nil, 0, fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", shown)
-		}
-		if i, ok := seen[key]; ok {
-			a.note("warning: %q defined again on line %d; using the later value", key, e.line)
-			out[i] = vault.ImportEntry{Name: key, Value: []byte(e.value)}
-			continue
-		}
-		seen[key] = len(out)
-		out = append(out, vault.ImportEntry{Name: key, Value: []byte(e.value)})
-	}
-	return out, skipped, nil
-}
-
-// applyInputName removes strip when the key has that prefix, then prepends prefix.
-func applyInputName(key, strip, prefix string) string {
-	if strip != "" && strings.HasPrefix(key, strip) {
-		key = strings.TrimPrefix(key, strip)
-	}
-	return prefix + key
 }
 
 // lookupEnv resolves a dotenv reference from the process environment.
