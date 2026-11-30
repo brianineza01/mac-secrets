@@ -1,0 +1,192 @@
+---
+name: mac-secrets
+description: Use the user's mac-secrets vault (a macOS CLI secrets manager unlocked with Touch ID) to find, use, store and rotate API keys, tokens, passwords and other credentials without exposing them. Use whenever a task needs a secret or environment variable such as an API key, DATABASE_URL or token, when running a command that needs credentials, when the user mentions mac-secrets, .env files, Terraform variables or "my secrets", or when you would otherwise ask the user to paste a credential.
+---
+
+# mac-secrets
+
+`mac-secrets` stores secrets per **project** and **environment** (`myapp/dev`,
+`myapp/prod`) in an encrypted database on the user's Mac. Reading a value
+shows a **Touch ID / password sheet on the user's screen**, and the command
+waits until the user answers. Listing names never prompts.
+
+The goal is to get secrets into the programs that need them **without the
+values entering your context, the transcript, files in the repo or shell
+history**.
+
+Full reference: `man mac-secrets` (if installed) or `mac-secrets <command> --help`.
+
+## Rules
+
+1. **Never print a value into your context.** Don't run `show` or `export` and read
+   the output. Hand secrets to programs
+   with `run` (best), or pipe `show` into the consumer
+   (`mac-secrets show KEY | consumer`) so the value never reaches your output.
+   If you ever see a plaintext value, don't repeat it, and tell the user.
+2. **Never put a value on a command line.** `add KEY value` lands in shell
+   history and `ps`. Pipe it in from the program that produced it, or
+   generate it with `-g`.
+3. **Always pass the target explicitly**: `-p project/env`. Don't run `use`
+   (it changes the user's default for every later command) unless asked.
+4. **Say before you trigger a prompt.** Tell the user which command will
+   show a sheet and why ("this will ask for Touch ID to read
+   `myapp/dev` for `npm run migrate`"). Batch: one `run` with several `-k`
+   keys is one prompt; several `show` calls are several prompts.
+5. **"Authentication canceled" means no.** Don't retry in a loop. Stop and
+   ask the user what they want.
+6. **Don't change security settings on your own**: `env policy --unlock`,
+   `unlock`, `rm`, `rename`, `update`, `project rm`, `env rm`, `--force` and
+   `import --overwrite` need the user's request. You may always run `lock`
+   (it never prompts and only reduces access).
+7. **Never write secrets to files in the repo.** `export > .env` only when
+   the user asks, to a path that is gitignored, and say it is plaintext.
+   Prefer `run` over writing files.
+
+## Find out what exists (never prompts)
+
+```sh
+command -v mac-secrets        # installed? if not, ask the user where it is
+mac-secrets status            # db, saved context, active env, policy, unlock, Touch ID availability
+mac-secrets project ls        # project names
+mac-secrets -p myapp env ls   # environment names
+mac-secrets env ls --all      # every project/env
+mac-secrets -p myapp/dev ls   # secret names, one per line
+mac-secrets -p myapp/dev ls -L    # table: NAME HINT CREATED UPDATED
+mac-secrets -p myapp/dev env policy   # "always", "timed (4h)" or a duration
+mac-secrets -p myapp/dev history -n 20
+```
+
+Piped output (which is what you get) is plain names, one per line; add `-L`
+for the table. Hints are the first 3 characters (`sk-…`) and tell you the
+*kind* of credential; they are not the value.
+
+If several environments could fit, list them and ask instead of guessing,
+especially before anything touches `prod`.
+
+## Use secrets
+
+```sh
+# Run a command with secrets as environment variables (one prompt)
+mac-secrets -p myapp/dev run -- npm run migrate
+mac-secrets -p myapp/dev run -k DATABASE_URL -k REDIS_URL -- ./script.sh
+mac-secrets -p myapp/dev run -k PGPASSWORD -- psql -h db.internal -U app
+
+# A tool that only takes the value as an argument: expand it inside the child.
+# Single quotes keep your shell from expanding it; the value is still visible in ps.
+mac-secrets -p myapp/dev run -k DATABASE_URL -- sh -c 'psql "$DATABASE_URL" -c "select 1"'
+
+# Terraform: lowercased TF_VAR_ names
+mac-secrets -p infra/prod run --prefix TF_VAR_ --lowercase -- terraform plan
+mac-secrets -p infra/prod run --tf -- terraform plan   # also adds TF_VAR_<lowercase>
+
+# Layer several environments with one prompt; a later -e wins on shared keys
+mac-secrets -p myapp -e shared -e dev run -- npm start
+mac-secrets -p myapp -e dev,infra/shared run -k DATABASE_URL -k AWS_KEY -- ./script.sh
+
+# Pipe one value straight into a consumer that reads stdin
+mac-secrets -p myapp/dev show GH_TOKEN | gh auth login --with-token
+mac-secrets -p myapp/dev show NPM_TOKEN | docker login -u me --password-stdin
+```
+
+- `run` passes every secret in the environment unless you give `-k`; prefer
+  `-k` with just the keys the command needs.
+- `run` replaces itself with the command, so its exit status is the
+  command's. Secrets override inherited variables of the same name.
+- Several `-e` entries (repeated or comma-separated, each `env` or
+  `project/env`) are layered in order for `run` and `export`, with a single
+  prompt for all of them. Don't chain one `mac-secrets run` inside another.
+  Overridden key names are noted on stderr. `-k` keys need to exist in at
+  least one of the environments. Commands that act on one environment (`show`,
+  `ls`, `add`, …) reject a list.
+- `show` adds no trailing newline when piped.
+- Prefer stdin or environment variables over arguments when the consumer
+  supports them; arguments are visible in `ps`.
+
+`shell`, `inject` and `eject` are for the user's interactive terminal; don't
+use them from an agent.
+
+## Store and generate secrets
+
+```sh
+# Generate a new random secret (no prompt, never shown, no hint stored)
+mac-secrets -p myapp/dev add SESSION_SECRET -g                 # 32 alphanumerics
+mac-secrets -p myapp/dev add JWT_KEY -g -c hex -l 32           # like openssl rand -hex 32
+mac-secrets -p myapp/dev add PIN -g -c numeric -l 6
+
+# Store a value another program produced, without seeing it
+some-cli create-token --json | jq -j .token | mac-secrets -p myapp/dev add SERVICE_TOKEN
+
+# Load a .env (preview first; new keys never prompt)
+mac-secrets -p myapp/dev import --dry-run .env
+mac-secrets -p myapp/dev import .env
+```
+
+- **Always give a value source** (`-g`, a pipe, or a file). With no value and
+  no terminal, `add`/`set`/`update` read stdin to the end: an empty stdin
+  stores an empty secret, and an open one hangs.
+- Use `jq -j` / `printf %s` so no stray newline is stored: values are stored
+  byte for byte.
+- `add` fails if the key exists; adding new keys never prompts. `update`, and
+  `set` of an existing key, always prompt — only with the user's go-ahead.
+- Add `--no-hint` for short or human-chosen values.
+- Key names: letters, digits, `.`, `-`, `_`.
+- `import` aborts on any existing key unless `--skip-existing` (safe) or
+  `--overwrite` (prompts once; needs the user's go-ahead). Formats: dotenv,
+  JSON, `.tfvars`, `.tfvars.json`; `--strip-prefix TF_VAR_` on the way in.
+- `mac-secrets generate -l 24` prints a random value without storing it —
+  but then it is in your context; prefer `add -g`.
+
+## Prompts and unlocks
+
+| Prompts | Commands |
+|---|---|
+| never | `status`, `ls`, `history`, `project ls`, `env ls`, `env policy` (show), `add`/`set` of a new key, `import` of new keys, `import --dry-run`, `generate`, `lock` |
+| per read policy | `show`, `cp`, `export`, `run` |
+| always | `update`, `set` of an existing key, `rename`, `rm`, `import --overwrite`, `unlock`, `env policy --unlock`, removing a non-empty project/env |
+
+Each environment has a read policy:
+
+- `always` (default): every read command prompts once.
+- `timed` (4h) or a duration (`1m`–`24h`): the first read prompts to unlock
+  the environment, then reads from any process are silent until it expires.
+
+`status` and `env ls -L` show whether an environment is unlocked and until
+when. If the user wants you to work unattended, suggest they set up an
+agent environment themselves (these prompt, so the user runs or approves
+them):
+
+```sh
+mac-secrets -p myapp env add ai                 # copy only what the agent needs into it
+mac-secrets -p myapp/ai env policy --unlock 1h
+mac-secrets -p myapp/ai unlock                  # or let the first read unlock it
+mac-secrets lock --all                          # when done; no prompt
+```
+
+When your task is finished, offer to run `mac-secrets lock` for any
+environment you unlocked.
+
+## Errors
+
+| Message (stderr, exit 1) | Meaning / what to do |
+|---|---|
+| `Authentication canceled` | The user declined or the sheet failed. Nothing changed. Ask; don't retry. |
+| `Secret "X" in p/e: not found.` | Check `ls` for the right name and environment. |
+| `Secret "X" in p/e: already exists.` | Use a new name, or ask before `update`. |
+| `Project "p" has several environments (a, b): pick one …` | Pass `-p p/env`. |
+| `Project "p": not found.` | `project ls`; ask before creating projects. |
+| `specify a key of letters, digits, dots, dashes and underscores.` | Rename the key. |
+| `p/e asks for Touch ID on every read; change it with: …` | `unlock` on an `always` environment. Each read prompts; changing the policy is the user's call. |
+| `unlock duration must be between 1m and the policy (…)` | `unlock --for` longer than the policy allows. |
+| `This command uses one environment, got 2 (…)` | Only `run`, `export`, `shell`, `inject`, `unlock`, `lock` and `status` take several `-e`; pass one. |
+
+If `status` shows `Authentication: unavailable` (for example
+over SSH with no GUI session), reads and protected writes cannot succeed;
+tell the user.
+
+## Environment variables
+
+`MAC_SECRETS_PROJECT` / `MAC_SECRETS_ENV` select the target like `-p`/`-e`
+(flags win); `MAC_SECRETS_ENV` may be a comma-separated list. `MAC_SECRETS_DB` and `MAC_SECRETS_KEYCHAIN_SERVICE` choose a
+different vault — don't set them unless the user asks. Inside a
+`mac-secrets shell`, `MAC_SECRETS_SESSION` holds the loaded `project/env` (comma-separated
+when several were loaded).

@@ -21,7 +21,23 @@ Requires macOS and Go 1.27+ (see `go.mod`) with cgo (the Xcode command-line tool
 ```sh
 make build             # -> bin/mac-secrets
 make install           # go install ./cmd/mac-secrets
+make install-man       # docs/mac-secrets.1 -> <GOBIN>/../share/man/man1
+make install-skill     # link the agent skill into ~/.claude/skills and ~/.agents/skills
 ```
+
+`man mac-secrets` then works whenever the install directory (`~/go/bin` by
+default) is on `PATH`; otherwise run `man ./docs/mac-secrets.1`. Set
+`MANDIR=...` or `SKILL_DIRS="..."` to install elsewhere.
+
+### Using it from AI agents
+
+[`skills/mac-secrets/SKILL.md`](skills/mac-secrets/SKILL.md) is an agent skill
+(Claude Code, Codex and other tools that read `SKILL.md`) that teaches an agent
+to discover secrets without prompting, hand them to programs with `run` instead
+of reading them, store generated or piped values, warn you before a Touch ID
+sheet, and stop when you cancel one. `make install-skill` links it for every
+project; `make uninstall-skill` removes the links. See also
+[Unlock policies](#unlock-policies-and-letting-an-ai-agent-read).
 
 ## Usage
 
@@ -314,6 +330,31 @@ to Terraform names. Two secrets that map to the same name are an error.
 `run` replaces any inherited variable of the mapped name. `--tf` is for
 environment variables; `export --tf -f tfvars` and `-f tfvars-json` are
 errors.
+
+#### Several environments at once
+
+Repeat `-e`, or give it a comma-separated list, to layer environments
+instead of nesting one `mac-secrets run` inside another. Each entry is an
+environment of the selected project or `project/env`; `MAC_SECRETS_ENV`
+takes the same comma-separated list.
+
+```sh
+mac-secrets -p myapp -e shared -e dev run -- ./server
+mac-secrets -p myapp -e dev,infra/shared export > .env
+mac-secrets -p myapp -e shared,dev inject
+```
+
+`run`, `export`, `shell` and `inject` read the environments in order, and a
+key in a later environment overrides the same key in an earlier one. The
+overridden names, never the values, are printed to stderr, for example
+`myapp/dev overrides API_URL`. The whole set needs **one** Touch ID /
+password sheet, such as "inject 14 secrets from myapp/shared, myapp/dev".
+Environments that are already unlocked add nothing to it, and the sheet
+unlocks every timed environment it covers. `-k` keys must exist in at least
+one environment. `unlock` (one sheet), `lock` and `status` act on every
+listed environment. Every other command takes one environment and rejects a
+list. Name mapping and collision checks apply to the merged set, and
+`MAC_SECRETS_SESSION` lists every loaded environment, comma-separated.
 
 #### Dotenv
 

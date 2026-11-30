@@ -1,5 +1,12 @@
 # Agent notes
 
+## CLI docs
+
+When you add, rename or remove a command or flag, update the man page
+(`docs/mac-secrets.1`, mdoc; check with `mandoc -Tlint`) and, if agents would
+use it, the skill in `skills/mac-secrets/SKILL.md`. `TestManPageCoversCommandTree`
+fails when a command or flag is missing from the man page.
+
 ## Web UI (`ui/`)
 
 The web UI is a React 19 + Vite app in `ui/` built with ui-sdk. `npm run build`
