@@ -1,4 +1,40 @@
+# Build output
 bin/
-*.db
-.DS_Store
+release/
+dist-ssr/
+*.test
+*.out
+coverage.*
+
+# Dependencies
 node_modules/
+
+# Vault databases and anything that could hold real secrets
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+*.tfvars
+*.tfvars.json
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# Logs
+*.log
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Local agent settings
+.claude/settings.local.json

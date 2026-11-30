@@ -243,7 +243,7 @@ Costs: one clipboard overwrite, several Touch ID prompts, a few Keychain dialogs
 ### Setup
 
 ```sh
-cd /Volumes/Dev/projects/go/mac-secrets
+cd mac-secrets                            # your checkout
 make build
 export PATH="$PWD/bin:$PATH"             # so `mac-secrets` and the hook's `command mac-secrets` resolve to this build
 export MAC_SECRETS_DB="$(mktemp -d)/secrets.db"
