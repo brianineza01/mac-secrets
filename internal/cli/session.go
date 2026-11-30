@@ -84,12 +84,36 @@ func (f *sessionFlags) register(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&f.tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
 }
 
-func (a *App) sessionSecrets(f sessionFlags, purpose string) ([]outputPair, string, error) {
-	v, env, err := a.target()
+// revealLayered decrypts the selected environments with one prompt and layers
+// them in order, so a later environment's value wins. It returns the merged
+// values and the environment paths joined with commas.
+func (a *App) revealLayered(keys []string, purpose string) (map[string][]byte, string, error) {
+	v, envs, err := a.targets()
 	if err != nil {
 		return nil, "", err
 	}
-	vals, err := v.Reveal(env, f.keys, purpose)
+	sets, err := v.RevealMany(envs, keys, purpose)
+	if err != nil {
+		return nil, "", err
+	}
+	merged := map[string][]byte{}
+	for _, set := range sets {
+		var overridden []string
+		for _, name := range vault.SortedNames(set.Values) {
+			if _, ok := merged[name]; ok {
+				overridden = append(overridden, name)
+			}
+			merged[name] = set.Values[name]
+		}
+		if len(overridden) > 0 {
+			a.note("%s overrides %s", set.Env.Path(), strings.Join(overridden, ", "))
+		}
+	}
+	return merged, envPaths(envs), nil
+}
+
+func (a *App) sessionSecrets(f sessionFlags, purpose string) ([]outputPair, string, error) {
+	vals, target, err := a.revealLayered(f.keys, purpose)
 	if err != nil {
 		return nil, "", err
 	}
@@ -111,7 +135,7 @@ func (a *App) sessionSecrets(f sessionFlags, purpose string) ([]outputPair, stri
 			return nil, "", fmt.Errorf("secret maps to reserved session variable %q", p.name)
 		}
 	}
-	return pairs, env.Path(), nil
+	return pairs, target, nil
 }
 
 // deniedShellName is the shell and inject deny-list. run and export do not use it.

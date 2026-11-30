@@ -60,7 +60,7 @@ type App struct {
 	// flags
 	dbPath  string
 	project string
-	env     string
+	env     []string
 
 	vault *vault.Vault
 }
@@ -141,31 +141,70 @@ func (a *App) Close() error {
 	return err
 }
 
-// selection returns the project/env requested via flags or env vars.
+// selections returns the project and environment entries requested via flags
+// or env vars. Each entry is an environment name or project/env.
 //
-// Precedence per component: -e flag, the env part of -p project/env, then
-// MAC_SECRETS_PROJECT (which may also be project/env), then MAC_SECRETS_ENV.
-func (a *App) selection() (project, env string) {
+// Precedence per component: -e flag (repeatable or comma-separated), the env
+// part of -p project/env, then MAC_SECRETS_PROJECT (which may also be
+// project/env), then MAC_SECRETS_ENV (comma-separated).
+func (a *App) selections() (project string, envs []string) {
 	split := func(s string) (string, string) {
 		p, e, _ := strings.Cut(s, "/")
 		return p, e
 	}
+	list := func(values ...string) []string {
+		var out []string
+		for _, v := range values {
+			for _, e := range strings.Split(v, ",") {
+				if e = strings.TrimSpace(e); e != "" {
+					out = append(out, e)
+				}
+			}
+		}
+		return out
+	}
 	project, flagEnv := split(a.project)
-	env = a.env
-	if env == "" {
-		env = flagEnv
+	envs = list(a.env...)
+	if len(envs) == 0 {
+		envs = list(flagEnv)
 	}
 	if project == "" {
 		var varEnv string
 		project, varEnv = split(a.Getenv(EnvProject))
-		if env == "" {
-			env = varEnv
+		if len(envs) == 0 {
+			envs = list(varEnv)
 		}
 	}
-	if env == "" {
-		env = a.Getenv(EnvEnv)
+	if len(envs) == 0 {
+		envs = list(a.Getenv(EnvEnv))
 	}
-	return project, env
+	return project, envs
+}
+
+// splitEntry turns an environment entry into its project (project if the
+// entry has none) and environment name.
+func splitEntry(project, entry string) (string, string, error) {
+	p, e, qualified := strings.Cut(entry, "/")
+	if !qualified {
+		return project, entry, nil
+	}
+	if p == "" || e == "" || strings.Contains(e, "/") {
+		return "", "", fmt.Errorf("invalid environment %q: use <env> or <project>/<env>", entry)
+	}
+	return p, e, nil
+}
+
+// selection returns the single project/env requested via flags or env vars.
+// An empty env means the project's default.
+func (a *App) selection() (project, env string, err error) {
+	project, envs := a.selections()
+	switch len(envs) {
+	case 0:
+		return project, "", nil
+	case 1:
+		return splitEntry(project, envs[0])
+	}
+	return "", "", fmt.Errorf("this command uses one environment, got %d (%s); only run, export, shell, inject, unlock, lock and status take several", len(envs), strings.Join(envs, ", "))
 }
 
 // target resolves the environment a secret command operates on.
@@ -174,9 +213,53 @@ func (a *App) target() (*vault.Vault, store.Env, error) {
 	if err != nil {
 		return nil, store.Env{}, err
 	}
-	p, e := a.selection()
+	p, e, err := a.selection()
+	if err != nil {
+		return nil, store.Env{}, err
+	}
 	env, err := v.Resolve(p, e)
 	return v, env, err
+}
+
+// targets resolves every selected environment, in order, without repeats.
+func (a *App) targets() (*vault.Vault, []store.Env, error) {
+	v, err := a.Vault()
+	if err != nil {
+		return nil, nil, err
+	}
+	project, entries := a.selections()
+	if len(entries) == 0 {
+		env, err := v.Resolve(project, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		return v, []store.Env{env}, nil
+	}
+	var envs []store.Env
+	seen := map[int64]bool{}
+	for _, entry := range entries {
+		p, e, err := splitEntry(project, entry)
+		if err != nil {
+			return nil, nil, err
+		}
+		env, err := v.Resolve(p, e)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !seen[env.ID] {
+			seen[env.ID] = true
+			envs = append(envs, env)
+		}
+	}
+	return v, envs, nil
+}
+
+func envPaths(envs []store.Env) string {
+	paths := make([]string, len(envs))
+	for i, e := range envs {
+		paths[i] = e.Path()
+	}
+	return strings.Join(paths, ",")
 }
 
 func (a *App) printf(format string, args ...any) { fmt.Fprintf(a.Stdout, format, args...) }

@@ -2,11 +2,13 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/vault"
 
 	"github.com/spf13/cobra"
 )
@@ -126,7 +128,7 @@ func (a *App) envProject() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if p, _ := a.selection(); p != "" {
+	if p, _ := a.selections(); p != "" {
 		return p, nil
 	}
 	cur, err := v.Current()
@@ -316,21 +318,14 @@ func (a *App) statusCmd() *cobra.Command {
 				saved = cur.Project + "/" + cur.Env
 			}
 			fmt.Fprintf(tw, "Saved context:\t%s\n", saved)
-			p, e := a.selection()
-			if env, err := v.Resolve(p, e); err != nil {
+			if _, envs, err := a.targets(); err != nil {
 				fmt.Fprintf(tw, "Active:\t%s\n", err)
 			} else {
-				fmt.Fprintf(tw, "Active:\t%s (%d secret(s))\n", env.Path(), env.SecretCount)
-				fmt.Fprintf(tw, "Unlock policy:\t%s\n", store.FormatUnlockPolicy(env.UnlockTTLSeconds))
-				until, err := v.UnlockedUntil(env)
-				if err != nil {
-					return err
+				for _, env := range envs {
+					if err := a.printActive(tw, v, env); err != nil {
+						return err
+					}
 				}
-				unlocked := "-"
-				if until != nil {
-					unlocked = until.Local().Format(time.RFC3339)
-				}
-				fmt.Fprintf(tw, "Unlocked until:\t%s\n", unlocked)
 			}
 
 			if session := a.Getenv(EnvSession); session != "" {
@@ -400,4 +395,20 @@ This is optional: both are created automatically on first use.`,
 			return nil
 		},
 	}
+}
+
+// printActive writes one selected environment's status rows.
+func (a *App) printActive(tw io.Writer, v *vault.Vault, env store.Env) error {
+	fmt.Fprintf(tw, "Active:\t%s (%d secret(s))\n", env.Path(), env.SecretCount)
+	fmt.Fprintf(tw, "Unlock policy:\t%s\n", store.FormatUnlockPolicy(env.UnlockTTLSeconds))
+	until, err := v.UnlockedUntil(env)
+	if err != nil {
+		return err
+	}
+	unlocked := "-"
+	if until != nil {
+		unlocked = until.Local().Format(time.RFC3339)
+	}
+	fmt.Fprintf(tw, "Unlocked until:\t%s\n", unlocked)
+	return nil
 }

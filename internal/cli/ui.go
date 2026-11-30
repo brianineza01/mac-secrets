@@ -44,7 +44,10 @@ func (a *App) uiCmd() *cobra.Command {
 			return err
 		}
 		defer listener.Close()
-		project, env := a.selection()
+		project, env, err := a.selection()
+		if err != nil {
+			return err
+		}
 		path, err := a.resolvedDBPath()
 		if err != nil {
 			return err

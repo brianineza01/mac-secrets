@@ -394,101 +394,205 @@ func (v *Vault) RemoveProject(name string) error {
 	return v.ForgetIfCurrent(name, "")
 }
 
+// Revealed is the plaintext RevealMany decrypted from one environment.
+type Revealed struct {
+	Env    store.Env
+	Values map[string][]byte
+}
+
 // Reveal authenticates once or verifies a timed unlock, then decrypts secrets (all
 // active secrets of env when names is empty). purpose is recorded in the
 // audit log and shown in the prompt (e.g. "show", "copy", "export").
 func (v *Vault) Reveal(env store.Env, names []string, purpose string) (map[string][]byte, error) {
-	var err error
-	env, err = v.currentEnv(env)
+	sets, err := v.RevealMany([]store.Env{env}, names, purpose)
 	if err != nil {
 		return nil, err
 	}
-	var secrets []store.Secret
-	if len(names) == 0 {
-		all, err := v.Store.ListSecrets(env, false)
+	return sets[0].Values, nil
+}
+
+// revealPlan is one environment's part of a RevealMany call.
+type revealPlan struct {
+	env     store.Env
+	secrets []store.Secret
+	auth    bool // needs the owner prompt
+	grant   int  // seconds of timed unlock the prompt grants
+}
+
+// RevealMany is Reveal across several environments, returned in the order
+// given (repeats dropped), with at most one owner prompt for all of them.
+// Every environment with an "always" policy, or a timed policy and no active
+// unlock, shares that prompt; the timed ones are then unlocked for their
+// policy. With names, each name must exist in at least one environment and is
+// read from every environment that has it.
+func (v *Vault) RevealMany(envs []store.Env, names []string, purpose string) ([]Revealed, error) {
+	if len(envs) == 0 {
+		return nil, errors.New("no environment selected")
+	}
+	plans := make([]revealPlan, 0, len(envs))
+	seen := map[int64]bool{}
+	for _, env := range envs {
+		env, err := v.currentEnv(env)
 		if err != nil {
 			return nil, err
 		}
-		secrets = all
-	} else {
+		if seen[env.ID] {
+			continue
+		}
+		seen[env.ID] = true
+		var secrets []store.Secret
+		if len(names) == 0 {
+			if secrets, err = v.Store.ListSecrets(env, false); err != nil {
+				return nil, err
+			}
+		}
 		for _, n := range names {
 			if !store.ValidName(n) {
 				return nil, fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", n)
 			}
 			s, err := v.Store.GetSecret(env, n)
+			if errors.Is(err, store.ErrNotFound) && len(envs) > 1 {
+				continue // checked across every environment below
+			}
 			if err != nil {
 				return nil, err
 			}
 			secrets = append(secrets, s)
 		}
+		plans = append(plans, revealPlan{env: env, secrets: secrets})
 	}
-	if len(secrets) == 0 {
-		return map[string][]byte{}, nil
+	if len(envs) > 1 {
+		for _, n := range names {
+			found := slices.ContainsFunc(plans, func(p revealPlan) bool {
+				return slices.ContainsFunc(p.secrets, func(s store.Secret) bool { return s.Name == n })
+			})
+			if !found {
+				return nil, fmt.Errorf("secret %q in %s: %w", n, planPaths(plans), store.ErrNotFound)
+			}
+		}
 	}
 
 	var key []byte
 	var access store.UnlockAuth
-	authenticated := false
-	grantSeconds := 0
-	if env.UnlockTTLSeconds == 0 {
-		if err := v.Auth.Authenticate(revealReason(env, secrets, purpose)); err != nil {
-			return nil, err
+	var err error
+	for i := range plans {
+		p := &plans[i]
+		if len(p.secrets) == 0 {
+			continue
 		}
-		authenticated = true
-	} else {
-		key, err = v.masterKey(false) // Keychain reads do not open an auth sheet.
-		if err != nil {
-			return nil, err
+		if p.env.UnlockTTLSeconds == 0 {
+			p.auth = true
+			continue
 		}
-		access, err = v.unlockAuthForKey(key)
-		if err != nil {
-			return nil, err
+		if key == nil {
+			key, err = v.masterKey(false) // Keychain reads do not open an auth sheet.
+			if err != nil {
+				return nil, err
+			}
+			access, err = v.unlockAuthForKey(key)
+			if err != nil {
+				return nil, err
+			}
 		}
-		until, err := v.Store.UnlockedUntil(env, access)
+		until, err := v.Store.UnlockedUntil(p.env, access)
 		if err != nil {
 			return nil, err
 		}
 		if until == nil {
-			if err := v.Auth.Authenticate(unlockReason(env, env.UnlockTTLSeconds)); err != nil {
-				return nil, err
-			}
-			authenticated = true
-			grantSeconds = env.UnlockTTLSeconds
+			p.auth, p.grant = true, p.env.UnlockTTLSeconds
 		}
 	}
-	if key == nil {
-		key, err = v.masterKey(false)
-		if err != nil {
+	if reason := revealManyReason(plans, purpose); reason != "" {
+		if err := v.Auth.Authenticate(reason); err != nil {
 			return nil, err
 		}
 	}
-	out := make(map[string][]byte, len(secrets))
-	revealed := make([]string, len(secrets))
-	for i, s := range secrets {
-		pt, err := crypto.Open(key, s.Ciphertext, aad(env, s.Name))
-		if err != nil {
-			return nil, fmt.Errorf("secret %q in %s: %w", s.Name, env.Path(), err)
+	out := make([]Revealed, len(plans))
+	for i, p := range plans {
+		out[i] = Revealed{Env: p.env, Values: make(map[string][]byte, len(p.secrets))}
+		if len(p.secrets) > 0 && key == nil {
+			if key, err = v.masterKey(false); err != nil {
+				return nil, err
+			}
 		}
-		out[s.Name] = pt
-		revealed[i] = s.Name
+		for _, s := range p.secrets {
+			pt, err := crypto.Open(key, s.Ciphertext, aad(p.env, s.Name))
+			if err != nil {
+				return nil, fmt.Errorf("secret %q in %s: %w", s.Name, p.env.Path(), err)
+			}
+			out[i].Values[s.Name] = pt
+		}
 	}
 	// Fail closed: plaintext is returned only after every reveal is recorded.
-	if err := v.Store.RecordReveal(env, access, revealed, purpose, authenticated, grantSeconds); err != nil {
-		return nil, err
+	for _, p := range plans {
+		if len(p.secrets) == 0 {
+			continue
+		}
+		revealed := make([]string, len(p.secrets))
+		for i, s := range p.secrets {
+			revealed[i] = s.Name
+		}
+		if err := v.Store.RecordReveal(p.env, access, revealed, purpose, p.auth, p.grant); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
 
-func revealReason(env store.Env, secrets []store.Secret, purpose string) string {
+func planPaths(plans []revealPlan) string {
+	paths := make([]string, len(plans))
+	for i, p := range plans {
+		paths[i] = p.env.Path()
+	}
+	return strings.Join(paths, ", ")
+}
+
+// revealManyReason is the one prompt for a RevealMany call, or "" when no
+// environment needs it. A single environment keeps its usual reason.
+func revealManyReason(plans []revealPlan, purpose string) string {
+	var active, grants []revealPlan
+	var secrets []store.Secret
+	prompt := false
+	for _, p := range plans {
+		if len(p.secrets) == 0 {
+			continue
+		}
+		active = append(active, p)
+		secrets = append(secrets, p.secrets...)
+		prompt = prompt || p.auth
+		if p.grant > 0 {
+			grants = append(grants, p)
+		}
+	}
+	switch {
+	case !prompt:
+		return ""
+	case len(active) == 1 && len(grants) == 1:
+		return unlockReason(active[0].env, active[0].grant)
+	case len(active) == 1:
+		return revealReason(active[0].env.Path(), secrets, purpose)
+	}
+	reason := revealReason(planPaths(active), secrets, purpose)
+	if len(grants) > 0 {
+		parts := make([]string, len(grants))
+		for i, p := range grants {
+			parts[i] = p.env.Path() + " for " + store.FormatUnlockPolicy(p.grant)
+		}
+		reason += " and unlock " + strings.Join(parts, ", ") + " (reads only)"
+	}
+	return reason
+}
+
+func revealReason(path string, secrets []store.Secret, purpose string) string {
 	if purpose == "shell" || purpose == "inject" {
 		verb, suffix := "load", " into a shell"
 		if purpose == "inject" {
 			verb, suffix = "inject", " into this shell"
 		}
 		if len(secrets) == 1 {
-			return fmt.Sprintf("%s secret %q from %s%s", verb, secrets[0].Name, env.Path(), suffix)
+			return fmt.Sprintf("%s secret %q from %s%s", verb, secrets[0].Name, path, suffix)
 		}
-		return fmt.Sprintf("%s %d secrets from %s%s", verb, len(secrets), env.Path(), suffix)
+		return fmt.Sprintf("%s %d secrets from %s%s", verb, len(secrets), path, suffix)
 	}
 	verb := map[string]string{"copy": "copy", "show": "reveal", "export": "export", "run": "inject",
 		"ui-show": "reveal", "ui-copy": "copy", "ui-export": "export"}[purpose]
@@ -496,9 +600,9 @@ func revealReason(env store.Env, secrets []store.Secret, purpose string) string 
 		verb = "reveal"
 	}
 	if len(secrets) == 1 {
-		return fmt.Sprintf("%s secret %q from %s", verb, secrets[0].Name, env.Path())
+		return fmt.Sprintf("%s secret %q from %s", verb, secrets[0].Name, path)
 	}
-	return fmt.Sprintf("%s %d secrets from %s", verb, len(secrets), env.Path())
+	return fmt.Sprintf("%s %d secrets from %s", verb, len(secrets), path)
 }
 
 // ImportEntry is one plaintext secret to store.

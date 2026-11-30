@@ -1,7 +1,9 @@
 package vault
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/brianineza/mac-secrets/internal/crypto"
@@ -77,31 +79,80 @@ func (v *Vault) SetUnlockPolicy(env store.Env, raw string) (store.Env, error) {
 
 // Unlock explicitly replaces the grant, even if the environment is unlocked.
 func (v *Vault) Unlock(env store.Env, raw string) (time.Time, error) {
-	e, err := v.currentEnv(env)
+	until, err := v.UnlockMany([]store.Env{env}, raw)
 	if err != nil {
 		return time.Time{}, err
 	}
-	if e.UnlockTTLSeconds == 0 {
-		return time.Time{}, fmt.Errorf("%s asks for Touch ID on every read; change it with: mac-secrets env policy --unlock timed", e.Path())
+	return until[0].Until, nil
+}
+
+// Unlocked is one environment's grant from UnlockMany.
+type Unlocked struct {
+	Env   store.Env
+	Until time.Time
+}
+
+// UnlockMany unlocks several environments, in the order given (repeats
+// dropped), after one owner prompt. Every environment is checked before the
+// prompt; raw (when set) must fit each environment's policy.
+func (v *Vault) UnlockMany(envs []store.Env, raw string) ([]Unlocked, error) {
+	if len(envs) == 0 {
+		return nil, errors.New("no environment selected")
 	}
-	seconds := e.UnlockTTLSeconds
-	if raw != "" {
-		seconds, err = store.ParseUnlockPolicy(raw)
+	type grant struct {
+		env     store.Env
+		seconds int
+	}
+	var grants []grant
+	seen := map[int64]bool{}
+	for _, env := range envs {
+		e, err := v.currentEnv(env)
 		if err != nil {
-			return time.Time{}, err
+			return nil, err
 		}
+		if seen[e.ID] {
+			continue
+		}
+		seen[e.ID] = true
+		if e.UnlockTTLSeconds == 0 {
+			return nil, fmt.Errorf("%s asks for Touch ID on every read; change it with: mac-secrets env policy --unlock timed", e.Path())
+		}
+		seconds := e.UnlockTTLSeconds
+		if raw != "" {
+			seconds, err = store.ParseUnlockPolicy(raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if seconds < 60 || seconds > e.UnlockTTLSeconds {
+			return nil, fmt.Errorf("unlock duration must be between 1m and the policy (%s)", store.FormatUnlockPolicy(e.UnlockTTLSeconds))
+		}
+		grants = append(grants, grant{e, seconds})
 	}
-	if seconds < 60 || seconds > e.UnlockTTLSeconds {
-		return time.Time{}, fmt.Errorf("unlock duration must be between 1m and the policy (%s)", store.FormatUnlockPolicy(e.UnlockTTLSeconds))
+	reason := unlockReason(grants[0].env, grants[0].seconds)
+	if len(grants) > 1 {
+		parts := make([]string, len(grants))
+		for i, g := range grants {
+			parts[i] = g.env.Path() + " for " + store.FormatUnlockPolicy(g.seconds)
+		}
+		reason = "unlock " + strings.Join(parts, ", ") + " (reads only)"
 	}
-	if err := v.Auth.Authenticate(unlockReason(e, seconds)); err != nil {
-		return time.Time{}, err
+	if err := v.Auth.Authenticate(reason); err != nil {
+		return nil, err
 	}
 	a, err := v.unlockAuth(true)
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
-	return v.Store.GrantUnlock(e, a, seconds, "manual")
+	out := make([]Unlocked, len(grants))
+	for i, g := range grants {
+		until, err := v.Store.GrantUnlock(g.env, a, g.seconds, "manual")
+		if err != nil {
+			return nil, err
+		}
+		out[i] = Unlocked{g.env, until}
+	}
+	return out, nil
 }
 
 func unlockReason(e store.Env, seconds int) string {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -40,7 +41,7 @@ Listing names, hints and history never prompts.`,
 
 	pf := root.PersistentFlags()
 	pf.StringVarP(&app.project, "project", "p", "", "project to use (or project/env; env: "+EnvProject+")")
-	pf.StringVarP(&app.env, "env", "e", "", "environment to use (env: "+EnvEnv+")")
+	pf.StringSliceVarP(&app.env, "env", "e", nil, "environment to use; repeat or comma-separate to layer several, later wins (<env> or <project>/<env>; env: "+EnvEnv+")")
 	pf.StringVar(&app.dbPath, "db", "", "database path (env: "+EnvDB+")")
 	root.RegisterFlagCompletionFunc("project", app.completeProjects)
 	root.RegisterFlagCompletionFunc("env", app.completeEnvs)
@@ -84,14 +85,18 @@ func capitalize(s string) string {
 // ---- completion ----
 
 func (a *App) completeSecrets(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	_, env, err := a.target()
+	_, envs, err := a.targets()
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	secs, _ := a.vault.Store.ListSecrets(env, false)
 	var out []string
-	for _, s := range secs {
-		out = append(out, s.Name)
+	for _, env := range envs {
+		secs, _ := a.vault.Store.ListSecrets(env, false)
+		for _, s := range secs {
+			if !slices.Contains(out, s.Name) {
+				out = append(out, s.Name)
+			}
+		}
 	}
 	return out, cobra.ShellCompDirectiveNoFileComp
 }
@@ -114,15 +119,23 @@ func (a *App) completeEnvs(cmd *cobra.Command, args []string, toComplete string)
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	p, _ := a.selection()
+	p, _ := a.selections()
 	if p == "" {
 		cur, _ := v.Current()
 		p = cur.Project
 	}
+	// -e takes a comma-separated list whose entries may be project/env.
+	head, last := "", toComplete
+	if i := strings.LastIndex(toComplete, ","); i >= 0 {
+		head, last = toComplete[:i+1], toComplete[i+1:]
+	}
+	if project, _, ok := strings.Cut(last, "/"); ok {
+		p, head = project, head+project+"/"
+	}
 	envs, _ := v.Store.ListEnvs(p)
 	var out []string
 	for _, e := range envs {
-		out = append(out, e.Name)
+		out = append(out, head+e.Name)
 	}
 	return out, cobra.ShellCompDirectiveNoFileComp
 }

@@ -197,6 +197,7 @@ mac-secrets inject fail
 mac-secrets eject || exit 6
 [ -z "${SECOND+x}" ] && [ -z "${EXTRA2+x}" ] && [ -z "${MAC_SECRETS_INJECTED+x}" ] && [ -z "${MAC_SECRETS_SESSION+x}" ] || exit 7
 mac-secrets eject || exit 8
+mac-secrets -p p -e a -e b,c --env=d inject || exit 10
 mac-secrets status 'a b' '' 'c*d'
 [ $? -eq 37 ] || exit 9
 `
@@ -218,7 +219,7 @@ mac-secrets status 'a b' '' 'c*d'
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := []string{"__inject-script", "one", "arg with space", "__inject-script", "two", "__inject-script", "fail", "status", "a b", "", "c*d"}
+			want := []string{"__inject-script", "one", "arg with space", "__inject-script", "two", "__inject-script", "fail", "__inject-script", "-p", "p", "-e", "a", "-e", "b,c", "--env=d", "status", "a b", "", "c*d"}
 			got := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
 			if !slices.Equal(got, want) {
 				t.Fatalf("args = %q, want %q", got, want)

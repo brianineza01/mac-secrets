@@ -358,7 +358,10 @@ Events are kept after secrets, environments or projects are removed.`,
 			}
 			var f store.EventFilter
 			if !all {
-				p, e := a.selection()
+				p, e, err := a.selection()
+				if err != nil {
+					return err
+				}
 				if p != "" && e != "" {
 					// explicit names work even for removed environments
 					f.Project, f.Env = p, e
@@ -463,6 +466,7 @@ func (a *App) exportCmd() *cobra.Command {
 		Short: "Print secrets as dotenv, shell, JSON or Terraform tfvars (one Touch ID / password prompt)",
 		Example: `  mac-secrets export > .env
   eval "$(mac-secrets -e dev export --format shell)"
+  mac-secrets -e shared,dev export > .env
   mac-secrets export --format json API_KEY DB_URL
   mac-secrets export -f tfvars > secrets.auto.tfvars
   mac-secrets export --prefix TF_VAR_ --lowercase`,
@@ -476,11 +480,7 @@ func (a *App) exportCmd() *cobra.Command {
 			if tf && (format == "tfvars" || format == "tfvars-json") {
 				return errors.New("--tf is for environment variables; use -f tfvars for Terraform variable files")
 			}
-			v, env, err := a.target()
-			if err != nil {
-				return err
-			}
-			vals, err := v.Reveal(env, args, "export")
+			vals, _, err := a.revealLayered(args, "export")
 			if err != nil {
 				return err
 			}
@@ -541,6 +541,7 @@ func (a *App) runCmd() *cobra.Command {
 		Use:   "run [flags] -- <command> [args]...",
 		Short: "Run a command with the environment's secrets as env vars (one prompt)",
 		Example: `  mac-secrets -p myapp -e prod run -- ./deploy.sh
+  mac-secrets -e shared -e dev run -- ./server
   mac-secrets run -k DATABASE_URL -- psql
   mac-secrets run --prefix TF_VAR_ --lowercase -- terraform plan`,
 		Args: cobra.MinimumNArgs(1),
@@ -549,11 +550,7 @@ func (a *App) runCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			v, env, err := a.target()
-			if err != nil {
-				return err
-			}
-			vals, err := v.Reveal(env, keys, "run")
+			vals, _, err := a.revealLayered(keys, "run")
 			if err != nil {
 				return err
 			}

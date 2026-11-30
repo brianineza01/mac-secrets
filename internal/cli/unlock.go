@@ -16,9 +16,15 @@ func (a *App) envPolicyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			p, e := a.selection()
+			var p, e string
 			if len(args) != 0 {
-				e = args[0]
+				project, _ := a.selections()
+				p, e, err = splitEntry(project, args[0])
+			} else {
+				p, e, err = a.selection()
+			}
+			if err != nil {
+				return err
 			}
 			env, err := v.Resolve(p, e)
 			if err != nil {
@@ -39,21 +45,25 @@ func (a *App) envPolicyCmd() *cobra.Command {
 
 func (a *App) unlockCmd() *cobra.Command {
 	var duration string
-	cmd := &cobra.Command{Use: "unlock", Short: "Authenticate to unlock the selected environment for reads", Args: cobra.NoArgs,
+	cmd := &cobra.Command{Use: "unlock", Short: "Authenticate once to unlock the selected environments for reads", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("for") && duration == "" {
 				return fmt.Errorf("--for requires a duration")
 			}
-			v, env, err := a.target()
+			v, envs, err := a.targets()
 			if err != nil {
 				return err
 			}
-			until, err := v.Unlock(env, duration)
+			unlocked, err := v.UnlockMany(envs, duration)
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(a.Stdout, "Unlocked %s until %s\n", env.Path(), until.Local().Format(time.RFC3339))
-			return err
+			for _, u := range unlocked {
+				if _, err := fmt.Fprintf(a.Stdout, "Unlocked %s until %s\n", u.Env.Path(), u.Until.Local().Format(time.RFC3339)); err != nil {
+					return err
+				}
+			}
+			return nil
 		}}
 	cmd.Flags().StringVar(&duration, "for", "", "duration (defaults to the environment's policy)")
 	return cmd
@@ -67,17 +77,23 @@ func (a *App) lockCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var env *store.Env
-			if !all {
-				_, e, err := a.target()
+			var locked []string
+			if all {
+				if locked, err = v.Lock(nil); err != nil {
+					return err
+				}
+			} else {
+				_, envs, err := a.targets()
 				if err != nil {
 					return err
 				}
-				env = &e
-			}
-			locked, err := v.Lock(env)
-			if err != nil {
-				return err
+				for _, e := range envs {
+					paths, err := v.Lock(&e)
+					if err != nil {
+						return err
+					}
+					locked = append(locked, paths...)
+				}
 			}
 			if len(locked) == 0 {
 				_, err = fmt.Fprintln(a.Stdout, "Nothing was unlocked")
