@@ -78,6 +78,9 @@ type Cloudflared struct {
 
 func (Cloudflared) TrustsForwardedIP() bool { return true }
 
+// ErrRateLimited means Cloudflare refused another quick tunnel for now.
+var ErrRateLimited = errors.New("Cloudflare is rate-limiting new quick tunnels from this network (HTTP 429); wait a few minutes and try again")
+
 // ErrNoCloudflared means the binary isn't installed.
 var ErrNoCloudflared = errors.New("cloudflared is not installed: run \"brew install cloudflared\", or pass --tunnel none to share on this machine only")
 
@@ -115,7 +118,7 @@ func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost f
 		err := cmd.Wait()
 		e.mu.Lock()
 		if !e.closing {
-			e.err = fmt.Errorf("cloudflared exited (%v): %s", err, out.lastLines(3))
+			e.err = fmt.Errorf("cloudflared exited (%v): %s", err, out.problem())
 		}
 		e.mu.Unlock()
 		forgetTunnel(cmd.Process.Pid)
@@ -173,9 +176,13 @@ func (c Cloudflared) waitReady(ctx context.Context, e *cloudflaredEndpoint, metr
 		}
 		select {
 		case <-e.done:
-			return "", fmt.Errorf("cloudflared stopped before the tunnel was ready: %s", e.out.lastLines(3))
+			if p := e.out.problem(); strings.Contains(p, "status 429") {
+				return "", ErrRateLimited
+			} else {
+				return "", fmt.Errorf("cloudflared stopped before the tunnel was ready: %s", p)
+			}
 		case <-ctx.Done():
-			return "", fmt.Errorf("the tunnel did not come up in time: %s", e.out.lastLines(3))
+			return "", fmt.Errorf("the tunnel did not come up in time: %s", e.out.problem())
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -236,9 +243,12 @@ func (c Cloudflared) waitReachable(ctx context.Context, e *cloudflaredEndpoint, 
 			}
 			last = fmt.Errorf("probe returned %s", resp.Status)
 		}
+		if c.Log != nil {
+			c.Log("mac-secrets: link not reachable yet: " + last.Error())
+		}
 		select {
 		case <-e.done:
-			return fmt.Errorf("cloudflared stopped before the link worked: %s", e.out.lastLines(3))
+			return fmt.Errorf("cloudflared stopped before the link worked: %s", e.out.problem())
 		case <-ctx.Done():
 			return fmt.Errorf("the link %s did not become reachable in time (%v)", "https://"+host, last)
 		case <-time.After(time.Second):
@@ -351,6 +361,37 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// problem returns cloudflared's most recent error lines (ERR/failed/error),
+// without its log prefix, or its last line when none look like errors.
+func (t *tailBuffer) problem() string {
+	t.mu.Lock()
+	lines := strings.Split(strings.TrimSpace(string(t.buf)), "\n")
+	t.mu.Unlock()
+	var picked []string
+	for _, l := range lines {
+		low := strings.ToLower(l)
+		if strings.Contains(l, " ERR ") || strings.Contains(low, "failed") || strings.Contains(low, "error") {
+			picked = append(picked, cleanLogLine(l))
+		}
+	}
+	if len(picked) == 0 && len(lines) > 0 {
+		picked = []string{cleanLogLine(lines[len(lines)-1])}
+	}
+	if len(picked) > 2 {
+		picked = picked[len(picked)-2:]
+	}
+	return strings.Join(picked, " | ")
+}
+
+// cleanLogLine drops cloudflared's "2026-01-02T03:04:05Z ERR " prefix.
+func cleanLogLine(l string) string {
+	f := strings.SplitN(strings.TrimSpace(l), " ", 3)
+	if len(f) == 3 && strings.HasSuffix(f[0], "Z") && len(f[1]) == 3 {
+		return f[2]
+	}
+	return strings.TrimSpace(l)
 }
 
 func (t *tailBuffer) lastLines(n int) string {

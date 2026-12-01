@@ -431,7 +431,14 @@ func fakeCloudflared() {
 	}
 	fmt.Fprintln(os.Stderr, "INF fake cloudflared starting")
 	if os.Getenv("ONESHOT_FAKE_CLOUDFLARED") == "fail" {
-		fmt.Fprintln(os.Stderr, "ERR failed to request quick tunnel")
+		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:39Z INF Thank you for trying Cloudflare Tunnel.")
+		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:39Z ERR failed to request quick tunnel")
+		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:40Z INF bye")
+		os.Exit(1)
+	}
+	if os.Getenv("ONESHOT_FAKE_CLOUDFLARED") == "429" {
+		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:39Z INF Requesting new quick Tunnel on trycloudflare.com...")
+		fmt.Fprintln(os.Stderr, "quick tunnel provisioning failed with status 429")
 		os.Exit(1)
 	}
 	mux := http.NewServeMux()
@@ -491,8 +498,12 @@ func TestCloudflaredLifecycle(t *testing.T) {
 func TestCloudflaredFailsToStart(t *testing.T) {
 	s, _ := Seal(Payload{Name: "K", Value: []byte("v")}, false)
 	_, err := Start(context.Background(), s, Options{Tunnel: fakeTunnel(t, "fail"), Page: testPage})
-	if err == nil || !strings.Contains(err.Error(), "failed to request quick tunnel") {
+	if err == nil || !strings.HasSuffix(err.Error(), "ready: failed to request quick tunnel") {
 		t.Fatalf("err %v", err)
+	}
+	_, err = Start(context.Background(), s, Options{Tunnel: fakeTunnel(t, "429"), Page: testPage})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("429: %v", err)
 	}
 }
 
