@@ -208,19 +208,17 @@ func (w *ws) eval(js string) (string, error) {
 	return fmt.Sprint(r.Result.Value), nil
 }
 
-// driveChrome starts headless Chrome with a DevTools port, opens url, clicks the
-// sidebar item `nav`, and saves a screenshot. It returns the page text.
-func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
+func startChrome(t *testing.T, chrome string) *ws {
 	t.Helper()
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel)
 	c := exec.CommandContext(ctx, chrome, append(chromeFlags(dir), "--remote-debugging-port=0", "about:blank")...)
 	c.Stdout, c.Stderr = io.Discard, io.Discard
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { cancel(); c.Wait() }()
+	t.Cleanup(func() { cancel(); c.Wait() })
 	var port string
 	if !waitFor(20*time.Second, func() bool {
 		b, err := os.ReadFile(filepath.Join(dir, "DevToolsActivePort"))
@@ -265,18 +263,28 @@ func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.conn.Close()
+	t.Cleanup(func() { conn.conn.Close() })
 	for _, step := range []struct {
 		method string
 		params any
 	}{
 		{"Page.enable", nil},
 		{"Emulation.setDeviceMetricsOverride", map[string]any{"width": 1400, "height": 900, "deviceScaleFactor": 1, "mobile": false}},
-		{"Page.navigate", map[string]any{"url": url}},
 	} {
 		if _, err := conn.call(step.method, step.params); err != nil {
 			t.Fatal(err)
 		}
+	}
+	return conn
+}
+
+// driveChrome starts headless Chrome with a DevTools port, opens url, clicks the
+// sidebar item `nav`, and saves a screenshot. It returns the page text.
+func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
+	t.Helper()
+	conn := startChrome(t, chrome)
+	if _, err := conn.call("Page.navigate", map[string]any{"url": url}); err != nil {
+		t.Fatal(err)
 	}
 	page := func(want string) string {
 		var text string
@@ -297,6 +305,12 @@ func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
 	if !strings.Contains(text, wantText) {
 		t.Fatalf("page %q lacks %q:\n%s", nav, wantText, text)
 	}
+	saveChromeScreenshot(t, conn, png)
+	return text
+}
+
+func saveChromeScreenshot(t *testing.T, conn *ws, png string) {
+	t.Helper()
 	res, err := conn.call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
 		t.Fatal(err)
@@ -314,7 +328,6 @@ func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
 	if err := os.WriteFile(png, b, 0600); err != nil {
 		t.Fatal(err)
 	}
-	return text
 }
 
 // K: the real UI in headless Chrome. Login links are single-use, so each page

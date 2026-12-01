@@ -34,8 +34,13 @@ type server struct {
 // auth mode for its whole life.
 func (h *harness) startUI(idle string, global ...string) *server {
 	h.t.Helper()
+	return h.startUIWithFlags(idle, nil, global...)
+}
+
+func (h *harness) startUIWithFlags(idle string, flags []string, global ...string) *server {
+	h.t.Helper()
 	args := append(append([]string{}, global...), "ui", "--no-open", "--port", "0", "--idle-timeout", idle)
-	c := exec.Command(binary, args...)
+	c := exec.Command(binary, append(args, flags...)...)
 	c.Env = h.env()
 	stderr, err := c.StderrPipe()
 	if err != nil {
