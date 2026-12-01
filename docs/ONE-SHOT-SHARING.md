@@ -34,6 +34,9 @@ shut down server, SIGTERM cloudflared's process group, audit "share.close delive
 | Ctrl-C, `DELETE /api/shares`, closing the web UI | `revoked` | no |
 | cloudflared exits on its own | `failed` | no |
 
+Once a share closes its server is gone, so reloading the link shows the
+browser's or Cloudflare's own "can't reach" error page, not a mac-secrets page.
+
 Loading the page or `/meta` never uses a share up, so chat-app link previews are
 harmless. Bots never see the fragment, so they can't produce a claim token.
 
@@ -119,6 +122,11 @@ Quick tunnels need no Cloudflare account, but Cloudflare describes them as for
 testing and development, with no uptime guarantee and a 200 in-flight request
 limit, and without Server-Sent Events (nothing here uses SSE). Some corporate
 filters block `trycloudflare.com`.
+
+Cloudflare also rate-limits creating quick tunnels: after about 20 in a few
+minutes (during development), new ones failed with HTTP 429 for over 40
+minutes. `share` then fails at once with a message saying so. Normal use (a
+few shares a day) doesn't come close; a named tunnel would avoid it entirely.
 
 `--tunnel none` (CLI) skips the tunnel; the link is the loopback URL, useful on
 the same machine or in tests.
