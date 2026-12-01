@@ -1902,3 +1902,134 @@ code.hint {
     animation: none;
   }
 }
+
+.nav-count {
+  margin-inline-start: auto;
+}
+
+.share-dialog {
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+}
+
+.share-dialog .dialog-head {
+  overflow-wrap: anywhere;
+}
+
+.share-dialog-title:focus {
+  outline: none;
+}
+
+.share-dialog .share-password-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.share-copy-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8.5rem;
+  align-items: center;
+  gap: 8px;
+}
+
+.share-copy-value {
+  display: block;
+  overflow: hidden;
+  padding: 7px 10px;
+  border: var(--bw) solid var(--line);
+  border-radius: 10px;
+  background: var(--well);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.share-expiry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 0.8125rem;
+
+  & svg {
+    width: 15px;
+    height: 15px;
+    flex: none;
+  }
+
+  & time {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.share-trust {
+  border-top: var(--bw) solid var(--line);
+  padding-top: 12px;
+}
+
+.share-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+
+  & .badge {
+    margin-left: 0;
+  }
+}
+
+.shares-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.8fr) auto;
+}
+
+.share-list-row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: start;
+  gap: 12px 20px;
+  padding: 16px 20px;
+  overflow-wrap: anywhere;
+
+  & + & {
+    border-top: var(--bw) solid var(--line);
+  }
+
+  & h2 {
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+}
+
+.share-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: 0.75rem;
+}
+
+.share-list-status p {
+  margin-top: 4px;
+  font-size: 0.8125rem;
+}
+
+.share-list-actions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 1000px) {
+  .shares-list {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .share-list-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}

@@ -42,6 +42,29 @@ export type HistoryEvent = {
   detail: string
 }
 
+export type ShareStatus = Selection & {
+  id: string
+  name: string
+  state: 'starting' | 'live' | 'closed'
+  url?: string
+  password?: string
+  created_at: string
+  expires_at?: string
+  closed_at?: string
+  visited: boolean
+  claimed: boolean
+  wrong_tries: number
+  reason?: 'delivered' | 'claimed' | 'expired' | 'burned' | 'revoked' | 'failed'
+  error?: string
+}
+
+export type CreateShare = Selection & {
+  name: string
+  expires?: string
+  no_password?: boolean
+  note?: string
+}
+
 export type ImportResult = {
   added: string[]
   updated: string[]
@@ -60,7 +83,7 @@ export class ApiError extends Error {
 
 let csrf = ''
 
-const READ_PATHS = new Set(['reveal', 'copy', 'export'])
+const READ_PATHS = new Set(['reveal', 'copy', 'export', 'shares'])
 type ReadListener = (body: Record<string, unknown>) => void
 const readListeners = new Set<ReadListener>()
 
@@ -76,8 +99,8 @@ export function setCsrf(token: string) {
   csrf = token
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const init: RequestInit = { method, credentials: 'same-origin', cache: 'no-store' }
+export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  const init: RequestInit = { method, credentials: 'same-origin', cache: 'no-store', signal }
   if (method !== 'GET') {
     init.headers = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }
     init.body = JSON.stringify(body ?? {})
@@ -88,6 +111,15 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   if (method === 'POST' && READ_PATHS.has(path)) readListeners.forEach((listener) => listener((body ?? {}) as Record<string, unknown>))
   return result as T
 }
+
+export const listShares = (signal?: AbortSignal) =>
+  api<ShareStatus[]>('shares', 'GET', undefined, signal)
+
+export const createShare = (options: CreateShare) =>
+  api<ShareStatus>('shares', 'POST', options)
+
+export const revokeShare = (id: string) =>
+  api<{ ok: boolean }>('shares', 'DELETE', { id })
 
 export const setUnlockPolicy = (sel: Selection, unlock: string) =>
   api<Env>('environments/policy', 'POST', { ...sel, unlock })
@@ -107,7 +139,7 @@ export const query = (params: Record<string, string | boolean | number>) =>
 export const formatDate = (text: string | null | undefined) =>
   text ? new Date(text).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 
-export function relativeTime(text: string | null | undefined) {
+export function relativeTime(text: string | null | undefined, underMinute = 'just now') {
   if (!text) return '—'
   const seconds = (Date.now() - new Date(text).getTime()) / 1000
   const units: [Intl.RelativeTimeFormatUnit, number][] = [
@@ -117,7 +149,7 @@ export function relativeTime(text: string | null | undefined) {
   for (const [unit, size] of units) {
     if (Math.abs(seconds) >= size) return format.format(-Math.round(seconds / size), unit)
   }
-  return 'just now'
+  return underMinute
 }
 
 export const splitList = (text: string) => text.split(',').map((x) => x.trim()).filter(Boolean)

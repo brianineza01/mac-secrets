@@ -2,12 +2,14 @@ import { OverlayHost } from '@ui-sdk/react/overlays'
 import { Backdrop } from './components/Backdrop'
 import { ContextBar } from './components/ContextBar'
 import { RevealDialog } from './components/RevealDialog'
+import { SharesProvider } from './components/SharesProvider'
 import { Sidebar } from './components/Sidebar'
 import { LockIcon } from './icons'
 import { VaultProvider, useVault } from './vault'
 import { ActivityView } from './views/ActivityView'
 import { GeneratorView } from './views/GeneratorView'
 import { SecretsView } from './views/SecretsView'
+import { SharesView } from './views/SharesView'
 import { TransferView } from './views/TransferView'
 import { VaultView } from './views/VaultView'
 
@@ -25,18 +27,21 @@ function Shell() {
   }
 
   return (
-    <div className="app">
-      <ContextBar />
-      <Sidebar />
-      <main className="main">
-        {view === 'secrets' && <SecretsView />}
-        {view === 'transfer' && <TransferView />}
-        {view === 'activity' && <ActivityView />}
-        {view === 'generate' && <GeneratorView />}
-        {view === 'vault' && <VaultView />}
-      </main>
-      <RevealDialog />
-    </div>
+    <SharesProvider>
+      <div className="app">
+        <ContextBar />
+        <Sidebar />
+        <main className="main">
+          {view === 'secrets' && <SecretsView />}
+          {view === 'shares' && <SharesView />}
+          {view === 'transfer' && <TransferView />}
+          {view === 'activity' && <ActivityView />}
+          {view === 'generate' && <GeneratorView />}
+          {view === 'vault' && <VaultView />}
+        </main>
+        <RevealDialog />
+      </div>
+    </SharesProvider>
   )
 }
 

@@ -8,12 +8,13 @@ import { toast } from '@ui-sdk/react/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { copyOnMac, removeEnvironment } from '../actions'
-import { api, formatDate, query, relativeTime, type Secret } from '../api'
+import { api, formatDate, query, relativeTime, type Secret, type Selection } from '../api'
 import { AccessStrip } from '../components/Access'
 import { ChooseContext } from '../components/ChooseContext'
 import { Empty, PageHeader, Panel, Stat } from '../components/Page'
 import { PromptStatus } from '../components/Prompt'
 import { RenameDialog, SecretDialog, type SecretTarget } from '../components/SecretDialogs'
+import { ShareDialog } from '../components/ShareDialog'
 import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, MoreIcon, PlusIcon, SearchIcon, SpinnerIcon, TrashIcon } from '../icons'
 import { CONFIRM_DETAIL, usePrompting } from '../prompt'
 import { errorMessage, useVault } from '../vault'
@@ -27,6 +28,7 @@ export function SecretsView() {
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [editing, setEditing] = useState<SecretTarget | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
+  const [sharing, setSharing] = useState<(Selection & { name: string }) | null>(null)
   const [busy, setBusy] = useState('')
   const waiting = usePrompting(busy !== '')
   const hasContext = Boolean(currentEnv)
@@ -251,13 +253,15 @@ export function SecretsView() {
                           </Tooltip>
                           <Menu
                             onAction={(value) => {
+                              if (value === 'share') setSharing({ ...selection, name: secret.name })
                               if (value === 'update') setEditing({ mode: 'update', name: secret.name })
                               if (value === 'rename') setRenaming(secret.name)
                               if (value === 'remove') return remove([secret.name])
                             }}
                           >
-                            <MenuTrigger className="icon-button ghost" aria-label={`More actions for ${secret.name}`}><MoreIcon /></MenuTrigger>
+                            <MenuTrigger className="icon-button ghost" data-secret-menu={secret.name} aria-label={`More actions for ${secret.name}`}><MoreIcon /></MenuTrigger>
                             <MenuContent align="end">
+                              <MenuItem value="share">Share…</MenuItem>
                               <MenuItem value="update">Replace value…</MenuItem>
                               <MenuItem value="rename">Rename…</MenuItem>
                               <MenuSeparator />
@@ -275,6 +279,13 @@ export function SecretsView() {
         )}
       </Panel>
 
+      {sharing && (
+        <ShareDialog
+          target={sharing}
+          onClose={() => setSharing(null)}
+          finalFocus={() => document.querySelector<HTMLElement>(`[data-secret-menu="${CSS.escape(sharing.name)}"]`)}
+        />
+      )}
       <SecretDialog target={editing} selection={selection} onClose={() => setEditing(null)} onSaved={afterChange} />
       <RenameDialog name={renaming} selection={selection} onClose={() => setRenaming(null)} onSaved={afterChange} />
     </div>
