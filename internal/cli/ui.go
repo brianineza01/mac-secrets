@@ -23,6 +23,7 @@ func (a *App) uiCmd() *cobra.Command {
 	var port int
 	var noOpen bool
 	var idle time.Duration
+	var shareTunnel string
 	cmd := &cobra.Command{Use: "ui", Short: "Open the local web UI", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		if port < 0 || port > 65535 {
 			return fmt.Errorf("port must be between 0 and 65535")
@@ -55,7 +56,7 @@ func (a *App) uiCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		shares, err := a.uiShares(v)
+		shares, err := a.uiShares(v, shareTunnel)
 		if err != nil {
 			return err
 		}
@@ -81,14 +82,15 @@ func (a *App) uiCmd() *cobra.Command {
 	}}
 	cmd.Flags().IntVar(&port, "port", 0, "loopback port (0 selects a random port)")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the login link without opening a browser")
+	cmd.Flags().StringVar(&shareTunnel, "share-tunnel", "cloudflare", "tunnel for share links made in the UI (cloudflare or none for local links)")
 	cmd.Flags().DurationVar(&idle, "idle-timeout", 15*time.Minute, "stop after no requests for this duration (0 disables)")
 	return cmd
 }
 
 // uiShares runs the web UI's share links through Cloudflare quick tunnels and
 // records them in the audit log like the share command does.
-func (a *App) uiShares(v *vault.Vault) (*oneshot.Manager, error) {
-	tunnel, err := a.shareTunnel("cloudflare")
+func (a *App) uiShares(v *vault.Vault, kind string) (*oneshot.Manager, error) {
+	tunnel, err := a.shareTunnel(kind)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +100,7 @@ func (a *App) uiShares(v *vault.Vault) (*oneshot.Manager, error) {
 			env := store.Env{Project: l.Project, Name: l.Env}
 			switch e.Kind {
 			case oneshot.EventReady:
-				v.Store.LogEvent(store.ActionShareCreate, env, l.Name, "web UI, cloudflare")
+				v.Store.LogEvent(store.ActionShareCreate, env, l.Name, "web UI, "+kind)
 			case oneshot.EventClaimed:
 				v.Store.LogEvent(store.ActionShareClaim, env, l.Name, "from "+e.IP)
 			case oneshot.EventClosed:
