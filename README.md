@@ -180,6 +180,11 @@ page and could in principle alter its code to read the key and plaintext.
 that risk. Use `receive --save` to add the secret to the selected environment
 without printing its value.
 
+The web UI does both too: **Share** on a secret (expiry, password, wrong
+passwords allowed, note), and **Receive a link** in the Shares view, which
+fetches and decrypts on your Mac like `receive` and saves into the current
+environment.
+
 ### Web UI
 
 ```sh

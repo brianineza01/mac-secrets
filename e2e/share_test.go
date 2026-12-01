@@ -514,4 +514,48 @@ func TestOShareWebUI(t *testing.T) {
 		t.Errorf("closed share: claimed=%t reason=%q, hasURL=%t hasPassword=%t",
 			closed.Claimed, closed.Reason, closed.URL != "", closed.Password != "")
 	}
+
+	// Receive a CLI share through this UI: decrypted by the server, saved here.
+	post := func(path string, payload map[string]any) (int, map[string]any) {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			Status int            `json:"status"`
+			Body   map[string]any `json:"body"`
+		}
+		chromeEval(t, conn, fmt.Sprintf(`(async () => {
+			const session = await fetch('/api/session', {signal: AbortSignal.timeout(5000)})
+			const {csrf_token} = await session.json()
+			const response = await fetch(%q, {
+				method: 'POST',
+				headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf_token},
+				body: JSON.stringify(%s),
+				signal: AbortSignal.timeout(30000)
+			})
+			return {status: response.status, body: await response.json()}
+		})()`, path, body), &out)
+		return out.Status, out.Body
+	}
+	s := h.startShare("--attempts", "2")
+	if status, info := post("/api/receive/inspect", map[string]any{"link": s.URL}); status != 200 || info["password"] != true || info["attempts_left"] != float64(2) {
+		t.Fatalf("inspect: %d %v", status, info)
+	}
+	if status, body := post("/api/receive", map[string]any{"link": s.URL, "password": "AAAA-AAAA-AAAA"}); status != 422 || !strings.Contains(fmt.Sprint(body["error"]), "1 attempts left") {
+		t.Fatalf("wrong password: %d %v", status, body)
+	}
+	before = h.count()
+	status, got := post("/api/receive", map[string]any{"link": s.URL, "password": s.Password, "save": true, "project": "default", "env": "default", "name": "WEB_RECEIVED"})
+	if status != 200 || got["saved"] != true || got["name"] != "WEB_RECEIVED" || got["value"] != nil {
+		t.Fatalf("receive: %d %v", status, got)
+	}
+	if h.count() != before {
+		t.Error("receiving prompted for Touch ID")
+	}
+	s.wait("")
+	if value := h.check("", 1, revealReason("WEB_RECEIVED"), "show", "WEB_RECEIVED"); value != shareValue {
+		t.Errorf("saved value = %q, want %q", value, shareValue)
+	}
 }

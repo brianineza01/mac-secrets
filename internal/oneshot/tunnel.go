@@ -456,17 +456,25 @@ func isCloudflared(pid int) bool {
 }
 
 // parseLink splits a share link into its base URL, id and fragment.
+// ErrBadLink matches errors for text that isn't a complete share link.
+var ErrBadLink = errors.New("not a share link")
+
+type badLinkError string
+
+func (e badLinkError) Error() string        { return string(e) }
+func (e badLinkError) Is(target error) bool { return target == ErrBadLink }
+
 func parseLink(link string) (base, id, fragment string, err error) {
 	u, err := url.Parse(strings.TrimSpace(link))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return "", "", "", errors.New("not a share link")
+		return "", "", "", badLinkError("not a share link")
 	}
 	id = strings.Trim(u.Path, "/")
 	if id == "" || strings.Contains(id, "/") {
-		return "", "", "", errors.New("not a share link: expected https://<host>/<id>#<key>")
+		return "", "", "", badLinkError("not a share link: expected https://<host>/<id>#<key>")
 	}
 	if u.Fragment == "" {
-		return "", "", "", errors.New("the link is incomplete: the part after # is missing (some apps cut it off; copy the whole link)")
+		return "", "", "", badLinkError("the link is incomplete: the part after # is missing (some apps cut it off; copy the whole link)")
 	}
 	return u.Scheme + "://" + u.Host, id, u.Fragment, nil
 }

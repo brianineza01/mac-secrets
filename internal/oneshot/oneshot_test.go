@@ -371,10 +371,10 @@ func TestManager(t *testing.T) {
 	defer m.Close()
 	s1, _ := Seal(Payload{Name: "ONE", Value: []byte("1")}, false)
 	s2, _ := Seal(Payload{Name: "TWO", Value: []byte("2")}, true)
-	if _, err := m.Launch(s1, Label{Name: "ONE"}, time.Minute); err != nil {
+	if _, err := m.Launch(s1, Label{Name: "ONE"}, time.Minute, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Launch(s2, Label{Name: "TWO"}, time.Minute); err != nil {
+	if _, err := m.Launch(s2, Label{Name: "TWO"}, time.Minute, 0); err != nil {
 		t.Fatal(err)
 	}
 	wait := func(cond func([]Status) bool) []Status {

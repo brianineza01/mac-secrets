@@ -17,6 +17,7 @@ const (
 	DefaultTTL         = 15 * time.Minute
 	MaxTTL             = 24 * time.Hour
 	DefaultMaxAttempts = 5
+	MaxMaxAttempts     = 20
 )
 
 // Options configure one share.

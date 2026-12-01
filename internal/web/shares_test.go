@@ -49,6 +49,8 @@ func TestSharesAPI(t *testing.T) {
 		`{"project":"default","env":"default","name":"API_KEY","expires":"25h"}`,
 		`{"project":"default","env":"default","name":"API_KEY","expires":"soon"}`,
 		`{"project":"default","env":"default","name":"API_KEY","note":"` + strings.Repeat("x", 501) + `"}`,
+		`{"project":"default","env":"default","name":"API_KEY","attempts":21}`,
+		`{"project":"default","env":"default","name":"API_KEY","attempts":-1}`,
 	} {
 		if res := h.request("POST", "/api/shares", bad, true, nil); res.Code != 400 {
 			t.Fatalf("%s: %d %s", bad, res.Code, res.Body)
@@ -74,7 +76,7 @@ func TestSharesAPI(t *testing.T) {
 		t.Fatal("response contains the plaintext")
 	}
 	live := waitShare(t, h, created.ID, oneshot.StateLive)
-	if live.Password == "" || !strings.Contains(live.URL, "#") || live.Name != "API_KEY" || live.Project != "default" {
+	if live.Password == "" || live.Attempts != 5 || !strings.Contains(live.URL, "#") || live.Name != "API_KEY" || live.Project != "default" {
 		t.Fatalf("live share: %+v", live)
 	}
 	if d := time.Until(live.ExpiresAt); d < 4*time.Minute || d > 5*time.Minute {
@@ -90,9 +92,12 @@ func TestSharesAPI(t *testing.T) {
 	}
 
 	// Revoke a second one; no password this time.
-	res = h.request("POST", "/api/shares", `{"project":"default","env":"default","name":"API_KEY","no_password":true}`, true, nil)
+	res = h.request("POST", "/api/shares", `{"project":"default","env":"default","name":"API_KEY","no_password":true,"attempts":2}`, true, nil)
 	json.Unmarshal(res.Body.Bytes(), &created)
 	live = waitShare(t, h, created.ID, oneshot.StateLive)
+	if live.Attempts != 2 {
+		t.Fatalf("attempts: %+v", live)
+	}
 	if live.Password != "" {
 		t.Fatalf("no_password share has one: %+v", live)
 	}

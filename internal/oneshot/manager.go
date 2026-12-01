@@ -37,6 +37,7 @@ type Status struct {
 	Visited    bool      `json:"visited"`
 	Claimed    bool      `json:"claimed"`
 	WrongTries int       `json:"wrong_tries"`
+	Attempts   int       `json:"attempts"` // wrong passwords allowed before the share is destroyed
 	Reason     Reason    `json:"reason,omitempty"`
 	Error      string    `json:"error,omitempty"`
 }
@@ -78,27 +79,36 @@ func (m *Manager) init() {
 }
 
 // Launch starts sealed in the background and returns its id at once. The
-// share shows as starting until its link works.
-func (m *Manager) Launch(sealed Sealed, label Label, ttl time.Duration) (string, error) {
+// share shows as starting until its link works. Zero ttl or attempts use the
+// manager's Options, then the package defaults.
+func (m *Manager) Launch(sealed Sealed, label Label, ttl time.Duration, attempts int) (string, error) {
 	m.mu.Lock()
 	m.init()
 	if m.closed {
 		m.mu.Unlock()
 		return "", errors.New("sharing has stopped")
 	}
+	opt := m.Options
+	if ttl != 0 {
+		opt.TTL = ttl
+	}
+	if attempts != 0 {
+		opt.MaxAttempts = attempts
+	}
+	if opt.MaxAttempts <= 0 {
+		opt.MaxAttempts = DefaultMaxAttempts
+	}
 	now := m.now()
 	ctx, cancel := context.WithCancel(m.ctx)
 	e := &entry{label: label, cancel: cancel, status: Status{
 		ID: sealed.ID, Name: label.Name, Project: label.Project, Env: label.Env,
-		State: StateStarting, CreatedAt: now, Password: sealed.Password,
+		State: StateStarting, CreatedAt: now, Password: sealed.Password, Attempts: opt.MaxAttempts,
 	}}
 	m.entries[sealed.ID] = e
 	m.order = append(m.order, sealed.ID)
 	m.wg.Add(1)
 	m.mu.Unlock()
 
-	opt := m.Options
-	opt.TTL = ttl
 	opt.OnEvent = func(ev Event) { m.event(sealed.ID, ev) }
 	go func() {
 		defer m.wg.Done()

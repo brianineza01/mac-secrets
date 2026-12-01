@@ -46,8 +46,8 @@ func (a *App) shareCmd() *cobra.Command {
 			if ttl <= 0 || ttl > oneshot.MaxTTL {
 				return errors.New("--expires must be greater than zero and at most 24h")
 			}
-			if attempts < 1 || attempts > 20 {
-				return errors.New("--attempts must be between 1 and 20")
+			if attempts < 1 || attempts > oneshot.MaxMaxAttempts {
+				return fmt.Errorf("--attempts must be between 1 and %d", oneshot.MaxMaxAttempts)
 			}
 			tunnel, err := a.shareTunnel(tunnelKind)
 			if err != nil {

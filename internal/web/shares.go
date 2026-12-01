@@ -40,6 +40,7 @@ func (s *Server) shares(r *http.Request) (any, error) {
 		Expires    string `json:"expires"`
 		NoPassword bool   `json:"no_password"`
 		Note       string `json:"note"`
+		Attempts   int    `json:"attempts"`
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
@@ -51,6 +52,9 @@ func (s *Server) shares(r *http.Request) (any, error) {
 			return nil, bad(fmt.Sprintf("expires must be a duration between 1s and %s", oneshot.MaxTTL))
 		}
 		ttl = d
+	}
+	if req.Attempts != 0 && (req.Attempts < 1 || req.Attempts > oneshot.MaxMaxAttempts) {
+		return nil, bad(fmt.Sprintf("attempts must be between 1 and %d", oneshot.MaxMaxAttempts))
 	}
 	if len(req.Note) > 500 {
 		return nil, bad("note must be at most 500 characters")
@@ -69,7 +73,7 @@ func (s *Server) shares(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, err := m.Launch(sealed, oneshot.Label{Name: req.Name, Project: e.Project, Env: e.Name}, ttl)
+	id, err := m.Launch(sealed, oneshot.Label{Name: req.Name, Project: e.Project, Env: e.Name}, ttl, req.Attempts)
 	if err != nil {
 		return nil, err
 	}

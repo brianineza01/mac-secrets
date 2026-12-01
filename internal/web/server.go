@@ -52,6 +52,8 @@ type Config struct {
 	// Shares runs one-shot share links; nil disables /api/shares. Live
 	// shares keep the UI from stopping on idle.
 	Shares *oneshot.Manager
+	// Receiver opens share links pasted into the UI (/api/receive).
+	Receiver oneshot.Receiver
 }
 
 type Server struct {
@@ -180,6 +182,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			limit = importLimit
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		if r.Method == http.MethodPost && (r.URL.Path == "/api/receive" || r.URL.Path == "/api/receive/inspect") {
+			// Takes vaultMu itself, only around vault access.
+			result, err := s.receive(r)
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+			respond(w, 200, result)
+			return
+		}
 		s.vaultMu.Lock()
 		defer s.vaultMu.Unlock()
 		if r.Context().Err() != nil {

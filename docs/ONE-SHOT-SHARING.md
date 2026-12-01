@@ -30,7 +30,7 @@ shut down server, SIGTERM cloudflared's process group, audit "share.close delive
 | Recipient decrypted and acknowledged | `delivered` | yes |
 | Claimed, no ack within 30s (lost response; a retry with the same token works meanwhile) | `claimed` | yes |
 | Expiry (default 15m, max 24h, counted from when the link works) | `expired` | no |
-| 5 wrong claims (`--attempts`) | `burned` | no |
+| 5 wrong claims (`--attempts` 1–20, or the dialog's "Wrong passwords allowed") | `burned` | no |
 | Ctrl-C, `DELETE /api/shares`, closing the web UI | `revoked` | no |
 | cloudflared exits on its own | `failed` | no |
 
@@ -75,7 +75,19 @@ blob  = nonce || AES-256-GCM(enc, {"v":1,"name","value","note"}, aad "mac-secret
 
 TLS ends at Cloudflare's edge, and the tunnel serves the recipient page. No
 in-page check can defend against a page that has been altered. For high-value
-secrets, have the recipient use `mac-secrets receive` (it also builds for Linux).
+secrets, have the recipient use `mac-secrets receive` (it also builds for Linux)
+or **Receive a link** in their own web UI.
+
+### Receiving in the web UI
+
+`POST /api/receive/inspect {link}` reads `/meta` (doesn't use the link up).
+`POST /api/receive {link, password, save, project, env, name}` claims and
+decrypts with the same Go `Receiver` as the CLI, so no code from the sender's
+tunnel runs. With `save` it checks the target environment and name before
+claiming (409, link untouched); if saving still fails after the claim, the
+response carries the value and `save_error` so it isn't lost. Wrong password
+is 422 with the attempts left; a closed share 410 (or 502 once its server is
+gone). These requests don't hold the vault lock while on the network.
 
 Every share is in the audit log (`share.create`, `share.claim` with the
 client IP from `CF-Connecting-IP`, `share.close` with the reason). The link,
@@ -135,10 +147,11 @@ the same machine or in tests.
 
 | | |
 |---|---|
-| `internal/oneshot` | crypto, per-share server, `Start`/`Share`, `Manager` (web UI), `Receiver` (CLI recipient), tunnels |
+| `internal/oneshot` | crypto, per-share server, `Start`/`Share`, `Manager` (web UI), `Receiver` (CLI and web UI recipient), tunnels |
 | `internal/oneshot/page` | built recipient page (Vite, `ui/vite.share.config.ts`) |
 | `internal/cli/share.go` | `share`, `receive` |
-| `internal/web/shares.go` | `GET/POST/DELETE /api/shares` |
+| `internal/web/shares.go` | `GET/POST/DELETE /api/shares` (`expires`, `no_password`, `note`, `attempts`) |
+| `internal/web/receive.go` | `POST /api/receive/inspect`, `POST /api/receive` |
 | `ui/src/share/` | recipient page source |
 
 ## Not built (yet)
