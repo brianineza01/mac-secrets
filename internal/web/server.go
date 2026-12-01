@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
@@ -48,6 +49,9 @@ type Config struct {
 	LaunchClipboardClear func(int64, time.Duration) error
 	ClearAfter           time.Duration
 	LookupEnv            func(string) (string, bool)
+	// Shares runs one-shot share links; nil disables /api/shares. Live
+	// shares keep the UI from stopping on idle.
+	Shares *oneshot.Manager
 }
 
 type Server struct {
@@ -317,7 +321,7 @@ func (s *Server) Run(ctx context.Context, listener net.Listener, idle time.Durat
 					return
 				case <-ticker.C:
 					s.activityMu.Lock()
-					expired := s.active == 0 && time.Since(s.lastActivity) >= idle
+					expired := s.active == 0 && time.Since(s.lastActivity) >= idle && (s.config.Shares == nil || s.config.Shares.Active() == 0)
 					s.activityMu.Unlock()
 					if expired {
 						cancel()

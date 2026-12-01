@@ -105,6 +105,15 @@ mac-secrets -p myapp/dev show NPM_TOKEN | docker login -u me --password-stdin
 `shell`, `inject` and `eject` are for the user's interactive terminal; don't
 use them from an agent.
 
+## Receive and share
+
+Use `receive <link>` when the user gives you a share link. Pipe the value
+straight to the consumer or use `-p project/env receive --save <link>` if the
+user wants it in the vault. Only run `share <key>` when the user explicitly
+asks to share a secret with someone. Show the link and generated password
+only to the user and keep both out of logs. Tell the user to send them
+through different channels.
+
 ## Store and generate secrets
 
 ```sh

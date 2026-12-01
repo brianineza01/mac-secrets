@@ -35,6 +35,9 @@ const (
 	ActionSecretRemove  = "secret.remove"
 	ActionSecretReveal  = "secret.reveal"
 	ActionSecretRename  = "secret.rename"
+	ActionShareCreate   = "share.create"
+	ActionShareClaim    = "share.claim"
+	ActionShareClose    = "share.close"
 )
 
 // Meta keys.

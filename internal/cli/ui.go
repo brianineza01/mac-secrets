@@ -10,6 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/brianineza/mac-secrets/internal/oneshot"
+	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/vault"
 	"github.com/brianineza/mac-secrets/internal/web"
 	"github.com/spf13/cobra"
 )
@@ -52,7 +55,12 @@ func (a *App) uiCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv}, "http://"+listener.Addr().String())
+		shares, err := a.uiShares(v)
+		if err != nil {
+			return err
+		}
+		defer shares.Close() // closing the UI revokes its live shares
+		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv, Shares: shares}, "http://"+listener.Addr().String())
 		if err != nil {
 			return err
 		}
@@ -75,4 +83,31 @@ func (a *App) uiCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the login link without opening a browser")
 	cmd.Flags().DurationVar(&idle, "idle-timeout", 15*time.Minute, "stop after no requests for this duration (0 disables)")
 	return cmd
+}
+
+// uiShares runs the web UI's share links through Cloudflare quick tunnels and
+// records them in the audit log like the share command does.
+func (a *App) uiShares(v *vault.Vault) (*oneshot.Manager, error) {
+	tunnel, err := a.shareTunnel("cloudflare")
+	if err != nil {
+		return nil, err
+	}
+	return &oneshot.Manager{
+		Options: oneshot.Options{Tunnel: tunnel, Page: oneshot.Page(), KeepAwake: a.KeepAwake, Now: a.Now},
+		OnEvent: func(l oneshot.Label, e oneshot.Event) {
+			env := store.Env{Project: l.Project, Name: l.Env}
+			switch e.Kind {
+			case oneshot.EventReady:
+				v.Store.LogEvent(store.ActionShareCreate, env, l.Name, "web UI, cloudflare")
+			case oneshot.EventClaimed:
+				v.Store.LogEvent(store.ActionShareClaim, env, l.Name, "from "+e.IP)
+			case oneshot.EventClosed:
+				detail := string(e.Reason)
+				if e.Err != nil && e.Reason == oneshot.ReasonFailed {
+					detail += ": " + e.Err.Error()
+				}
+				v.Store.LogEvent(store.ActionShareClose, env, l.Name, detail)
+			}
+		},
+	}, nil
 }

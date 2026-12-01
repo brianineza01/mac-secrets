@@ -496,6 +496,8 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		value, err := generated(req.Charset, req.Length)
 		return map[string]string{"value": value}, err
+	case "GET /api/shares", "POST /api/shares", "DELETE /api/shares":
+		return s.shares(r)
 	}
 	// A sensitive route cannot accidentally fall through to a GET handler.
 	return nil, &httpError{http.StatusMethodNotAllowed, "unknown endpoint or method"}
