@@ -17,14 +17,12 @@ export function ShareChips({ share, canceling = false }: { share: ShareStatus; c
       ) : share.state === 'starting' ? (
         <span className="badge accent">Starting</span>
       ) : (
-        <>
-          <span className={`badge ${share.claimed ? 'ok' : 'accent'}`}>
-            {share.claimed ? 'Claimed' : share.visited ? 'Link opened' : 'Waiting'}
-          </span>
-          {share.wrong_tries > 0 && (
-            <span className="badge warn">{share.wrong_tries} wrong {share.wrong_tries === 1 ? 'password' : 'passwords'}</span>
-          )}
-        </>
+        <span className={`badge ${share.claimed ? 'ok' : 'accent'}`}>
+          {share.claimed ? 'Claimed' : share.visited ? 'Link opened' : 'Waiting'}
+        </span>
+      )}
+      {share.wrong_tries > 0 && (
+        <span className="badge warn">{share.wrong_tries} of {share.attempts} wrong {share.attempts === 1 ? 'password' : 'passwords'}</span>
       )}
     </div>
   )

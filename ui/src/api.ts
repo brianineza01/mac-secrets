@@ -54,6 +54,7 @@ export type ShareStatus = Selection & {
   visited: boolean
   claimed: boolean
   wrong_tries: number
+  attempts: number
   reason?: 'delivered' | 'claimed' | 'expired' | 'burned' | 'revoked' | 'failed'
   error?: string
 }
@@ -62,8 +63,25 @@ export type CreateShare = Selection & {
   name: string
   expires?: string
   no_password?: boolean
+  attempts?: number
   note?: string
 }
+
+export type ReceiveInfo = {
+  password: boolean
+  expires_at: string
+  attempts_left: number
+}
+
+export type ReceiveRequest = {
+  link: string
+  password: string
+} & ({ save: false } | ({ save: true; name?: string } & Selection))
+
+export type ReceiveResult = {
+  name: string
+  note?: string
+} & ({ saved: true } & Selection | { saved: false; value?: string; save_error?: string })
 
 export type ImportResult = {
   added: string[]
@@ -120,6 +138,12 @@ export const createShare = (options: CreateShare) =>
 
 export const revokeShare = (id: string) =>
   api<{ ok: boolean }>('shares', 'DELETE', { id })
+
+export const inspectShare = (link: string) =>
+  api<ReceiveInfo>('receive/inspect', 'POST', { link })
+
+export const receiveShare = (options: ReceiveRequest) =>
+  api<ReceiveResult>('receive', 'POST', options)
 
 export const setUnlockPolicy = (sel: Selection, unlock: string) =>
   api<Env>('environments/policy', 'POST', { ...sel, unlock })

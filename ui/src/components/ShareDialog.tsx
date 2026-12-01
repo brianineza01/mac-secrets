@@ -1,6 +1,7 @@
 import { Button } from '@ui-sdk/react/button'
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@ui-sdk/react/dialog'
-import { Field, FieldDescription, FieldLabel } from '@ui-sdk/react/field'
+import { Field, FieldDescription, FieldError, FieldLabel } from '@ui-sdk/react/field'
+import { Input } from '@ui-sdk/react/input'
 import { Select, SelectContent, SelectItem, SelectItemIndicator, SelectTrigger, SelectValue } from '@ui-sdk/react/select'
 import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { Textarea } from '@ui-sdk/react/textarea'
@@ -8,6 +9,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { Selection } from '../api'
 import { ClockIcon, LinkIcon, SpinnerIcon, XIcon } from '../icons'
 import { CONFIRM_ON_MAC, usePrompting } from '../prompt'
+import { parseShareExpiry } from '../share-options'
 import { shareOutcome, useCancelShare, useShares } from '../shares'
 import { errorMessage } from '../vault'
 import { PromptStatus } from './Prompt'
@@ -18,7 +20,10 @@ const EXPIRIES = [
   { value: '15m', label: '15 minutes' },
   { value: '1h', label: '1 hour' },
   { value: '24h', label: '24 hours' },
+  { value: 'custom', label: 'Custom…' },
 ]
+
+const ATTEMPTS = [1, 3, 5, 10, 20].map((count) => ({ value: String(count), label: String(count) }))
 
 function ExpiryCountdown({ expiresAt }: { expiresAt: string }) {
   const expiry = new Date(expiresAt).getTime()
@@ -60,7 +65,9 @@ export function ShareDialog({ target, onClose, finalFocus }: {
   const { shares, create, error: statusError, refresh } = useShares()
   const [id, setId] = useState<string>()
   const [expires, setExpires] = useState('15m')
+  const [customExpiry, setCustomExpiry] = useState('')
   const [password, setPassword] = useState(true)
+  const [attempts, setAttempts] = useState('5')
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
@@ -70,6 +77,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
   const phase = share?.state ?? (id ? 'missing' : 'options')
   const { cancel, canceling } = useCancelShare(id)
   const noteTooLong = new TextEncoder().encode(note).length > 500
+  const duration = expires === 'custom' ? parseShareExpiry(customExpiry) : expires
   const outcome = share?.state === 'closed' ? shareOutcome(share).message : ''
   const opening = phase === 'starting' && !canceling
   const unavailable = phase === 'missing' && !statusError
@@ -81,11 +89,13 @@ export function ShareDialog({ target, onClose, finalFocus }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending || noteTooLong) return
+    if (pending || noteTooLong || !duration) return
     setPending(true)
     setError('')
     try {
-      setId(await create({ ...target, expires, no_password: !password, note }))
+      setId(await create({
+        ...target, expires: duration, no_password: !password, attempts: password ? Number(attempts) : undefined, note,
+      }))
       setNote('')
     } catch (error) {
       setError(errorMessage(error))
@@ -125,13 +135,34 @@ export function ShareDialog({ target, onClose, finalFocus }: {
                 </SelectContent>
               </Select>
             </Field>
-            <Field className="share-password-field">
+            {expires === 'custom' && (
+              <Field invalid={customExpiry && !duration ? true : undefined}>
+                <FieldLabel>Custom expiry</FieldLabel>
+                <Input required value={customExpiry} onValueChange={setCustomExpiry} disabled={pending} placeholder="e.g. 90m or 2h" />
+                <FieldDescription>Use whole minutes (m) or hours (h), up to 24 hours.</FieldDescription>
+                <FieldError match className="form-error">Enter a duration between 1 minute and 24 hours.</FieldError>
+              </Field>
+            )}
+            <Field className="dialog-switch-field">
               <div>
                 <FieldLabel>Require a password</FieldLabel>
                 <FieldDescription>Send the password through a different channel than the link.</FieldDescription>
               </div>
               <Switch checked={password} onCheckedChange={setPassword} disabled={pending}><SwitchThumb /></Switch>
             </Field>
+            {password && (
+              <Field>
+                <FieldLabel>Wrong passwords allowed</FieldLabel>
+                <Select items={ATTEMPTS} value={attempts} onValueChange={(next) => next && setAttempts(String(next))} disabled={pending}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {ATTEMPTS.map(({ value, label }) => (
+                      <SelectItem key={value} value={value}>{label}<SelectItemIndicator /></SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+            )}
             <Field>
               <FieldLabel>Note to recipient (optional)</FieldLabel>
               <Textarea rows={2} maxLength={500} value={note} onValueChange={setNote} disabled={pending} data-agent-secret />
@@ -143,7 +174,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
             <TrustNote />
             <div className="dialog-actions">
               <DialogClose disabled={pending}>Cancel</DialogClose>
-              <Button type="submit" data-variant="solid" disabled={pending || noteTooLong} aria-busy={pending || undefined}
+              <Button type="submit" data-variant="solid" disabled={pending || noteTooLong || !duration} aria-busy={pending || undefined}
                 data-agent-confirm={`Create a single-use sharing link for ${target.name}.`}>
                 {waiting ? CONFIRM_ON_MAC : 'Create share'}
               </Button>
@@ -195,7 +226,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
 function TrustNote() {
   return (
     <p className="share-trust note">
-      The recipient’s browser decrypts the secret. For sensitive secrets, they can run <code>{"mac-secrets receive '<link>'"}</code> to decrypt it locally.
+      The recipient can decrypt the secret on their Mac with <strong>Receive a link</strong> or <code>{"mac-secrets receive '<link>'"}</code>.
     </p>
   )
 }

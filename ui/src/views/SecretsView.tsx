@@ -6,13 +6,14 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@ui-sdk
 import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { toast } from '@ui-sdk/react/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { copyOnMac, removeEnvironment } from '../actions'
 import { api, formatDate, query, relativeTime, type Secret, type Selection } from '../api'
 import { AccessStrip } from '../components/Access'
 import { ChooseContext } from '../components/ChooseContext'
 import { Empty, PageHeader, Panel, Stat } from '../components/Page'
 import { PromptStatus } from '../components/Prompt'
+import { ReceiveDialog } from '../components/ReceiveDialog'
 import { RenameDialog, SecretDialog, type SecretTarget } from '../components/SecretDialogs'
 import { ShareDialog } from '../components/ShareDialog'
 import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, MoreIcon, PlusIcon, SearchIcon, SpinnerIcon, TrashIcon } from '../icons'
@@ -29,6 +30,8 @@ export function SecretsView() {
   const [editing, setEditing] = useState<SecretTarget | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
   const [sharing, setSharing] = useState<(Selection & { name: string }) | null>(null)
+  const [receiving, setReceiving] = useState(false)
+  const environmentMenu = useRef<HTMLButtonElement>(null)
   const [busy, setBusy] = useState('')
   const waiting = usePrompting(busy !== '')
   const hasContext = Boolean(currentEnv)
@@ -133,10 +136,12 @@ export function SecretsView() {
               onAction={(value) => {
                 if (value === 'remove') return removeEnvironment(selection, () => refresh())
                 if (value === 'export') setView('transfer')
+                if (value === 'receive') setReceiving(true)
               }}
             >
-              <MenuTrigger aria-label="Environment actions"><MoreIcon /></MenuTrigger>
+              <MenuTrigger ref={environmentMenu} aria-label="Environment actions"><MoreIcon /></MenuTrigger>
               <MenuContent align="end">
+                <MenuItem value="receive">Receive a link…</MenuItem>
                 <MenuItem value="export">Import or export…</MenuItem>
                 <MenuSeparator />
                 <MenuItem value="remove" className="danger">Remove environment…</MenuItem>
@@ -284,6 +289,14 @@ export function SecretsView() {
           target={sharing}
           onClose={() => setSharing(null)}
           finalFocus={() => document.querySelector<HTMLElement>(`[data-secret-menu="${CSS.escape(sharing.name)}"]`)}
+        />
+      )}
+      {receiving && (
+        <ReceiveDialog
+          target={selection}
+          onClose={() => setReceiving(false)}
+          onSaved={afterChange}
+          finalFocus={() => environmentMenu.current}
         />
       )}
       <SecretDialog target={editing} selection={selection} onClose={() => setEditing(null)} onSaved={afterChange} />

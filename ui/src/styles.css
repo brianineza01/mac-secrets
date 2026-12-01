@@ -1907,24 +1907,38 @@ code.hint {
   margin-inline-start: auto;
 }
 
-.share-dialog {
+.share-dialog,
+.receive-dialog {
   max-height: calc(100dvh - 2rem);
   overflow-y: auto;
 }
 
-.share-dialog .dialog-head {
+.share-dialog .dialog-head,
+.receive-dialog .dialog-head {
   overflow-wrap: anywhere;
 }
 
-.share-dialog-title:focus {
+.share-dialog-title:focus,
+.receive-dialog [data-slot="dialog-title"]:focus,
+.receive-link-info:focus {
   outline: none;
 }
 
-.share-dialog .share-password-field {
+.dialog-switch-field[data-slot="field"] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
+}
+
+.receive-link-info {
+  color: var(--text-2);
+  font-size: 0.8125rem;
+}
+
+.receive-note {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .share-copy-row {

@@ -1,16 +1,26 @@
 import { Button } from '@ui-sdk/react/button'
+import { useRef, useState } from 'react'
 import { formatDate, relativeTime, type ShareStatus } from '../api'
 import { Empty, PageHeader, Panel } from '../components/Page'
+import { ReceiveDialog } from '../components/ReceiveDialog'
 import { ShareChips, ShareCopy } from '../components/ShareStatus'
-import { LinkIcon } from '../icons'
+import { DownloadIcon, LinkIcon } from '../icons'
 import { shareOutcome, useCancelShare, useShares } from '../shares'
+import { useVault } from '../vault'
 
 export function SharesView() {
   const { shares, loading, error, refresh } = useShares()
+  const { currentEnv, selection, refresh: refreshVault } = useVault()
+  const [receiving, setReceiving] = useState(false)
+  const receiveButton = useRef<HTMLButtonElement>(null)
 
   return (
     <div className="page">
-      <PageHeader title="Shares" description="Live and recent single-use links from this session." />
+      <PageHeader
+        title="Shares"
+        description="Live and recent single-use links from this session."
+        actions={<Button ref={receiveButton} data-variant="solid" onClick={() => setReceiving(true)}><DownloadIcon />Receive a link</Button>}
+      />
       <Panel className="table-panel">
         {error && (
           <div className="table-toolbar">
@@ -28,6 +38,14 @@ export function SharesView() {
           </Empty>
         )}
       </Panel>
+      {receiving && (
+        <ReceiveDialog
+          target={currentEnv ? selection : undefined}
+          onClose={() => setReceiving(false)}
+          onSaved={refreshVault}
+          finalFocus={() => receiveButton.current}
+        />
+      )}
     </div>
   )
 }
