@@ -38,8 +38,8 @@ Mac                                              Cloudflare edge           Recip
 ───                                              ───────────────           ─────────
 Touch ID → read secret
 seal: AES-256-GCM, key from K (+ password)
-http.Server on /tmp/ms-<random>/s.sock    ── holds ciphertext + hashes of claim and link_auth
-cloudflared tunnel --unix-socket /tmp/ms-<random>/s.sock
+http.Server on 127.0.0.1:<free>   ── holds ciphertext + hashes of claim and link_auth
+cloudflared tunnel --url http://127.0.0.1:<free>  (+ pipe watchdog bound to sender)
 wait: /quicktunnel → hostname, /ready → 200,
       1.1.1.1 resolves it, GET https://<host>/<id>/ping → 204
 print https://<words>.trycloudflare.com/<id>#<K>   (+ password)
@@ -62,9 +62,10 @@ If no acknowledgement arrives before the grace period expires, it closes
 permanently as `claimed`, including when the original TTL passed during the
 lease. A failed local save before acknowledgement calls `/release`: this
 reopens the share for another attempt while its original TTL remains. If the
-TTL has passed, `/release` closes it as `expired` and returns 410, so the
-receiver keeps the decrypted data for recovery instead of claiming the link
-is still usable.
+TTL has passed, `/release` closes it as `expired` and returns 410: the web UI
+keeps the decrypted data for manual recovery instead of claiming the link is
+still usable, while `receive --save` reports the closure without printing
+secret values to stdout.
 
 | Ends because | Reason | Counts as shared |
 |---|---|---|
@@ -233,12 +234,15 @@ constrain requests; at most 1,024 client buckets are retained per share.
 `oneshot.Cloudflared` runs, per share:
 
 ```
-cloudflared tunnel --no-autoupdate --loglevel info --metrics 127.0.0.1:<free> --unix-socket /tmp/ms-<random>/s.sock
+cloudflared tunnel --no-autoupdate --loglevel info --metrics 127.0.0.1:<free> --url http://127.0.0.1:<free>
 ```
 
-- The per-share socket lives in a private `0700` directory with a short path
-  and is removed on shutdown. A sender crash cannot expose a different service
-  that later reuses a TCP port. Local/test tunnels still use loopback TCP.
+- A lightweight pipe-EOF watchdog is bound to the sender process: if the sender
+  crashes abruptly (even via `SIGKILL`), the kernel closes the pipe immediately
+  and the watchdog terminates `cloudflared`'s process group and removes its
+  temp config so the public hostname cannot linger over a port later reused by
+  another local service. Recorded PIDs are also reaped on the next share as
+  defense in depth.
 - In its own process group (Ctrl-C in the terminal doesn't race it); closed
   with SIGTERM, then SIGKILL after 3s.
 - `TUNNEL_*` environment variables are dropped, so a configured token can't

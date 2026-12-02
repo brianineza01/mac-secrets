@@ -146,12 +146,18 @@ func (a *App) uiShares(v *vault.Vault, kind string, vaultMu *sync.Mutex) (*onesh
 			vaultMu.Unlock()
 		}
 	}()
+	var queueMu sync.Mutex
+	var queueClosed bool
 	m := &oneshot.Manager{
 		Options: oneshot.Options{Tunnel: tunnel, Page: oneshot.Page(), KeepAwake: a.KeepAwake, Now: a.Now},
 		OnEvent: func(l oneshot.Label, e oneshot.Event) {
 			switch e.Kind {
 			case oneshot.EventReady, oneshot.EventClaimed, oneshot.EventClosed:
-				queue <- auditEvent{label: l, event: e}
+				queueMu.Lock()
+				if !queueClosed {
+					queue <- auditEvent{label: l, event: e}
+				}
+				queueMu.Unlock()
 			}
 		},
 	}
@@ -159,7 +165,10 @@ func (a *App) uiShares(v *vault.Vault, kind string, vaultMu *sync.Mutex) (*onesh
 	return m, func() {
 		once.Do(func() {
 			m.Close()
+			queueMu.Lock()
+			queueClosed = true
 			close(queue)
+			queueMu.Unlock()
 			<-drained
 		})
 	}, nil

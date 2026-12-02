@@ -377,7 +377,11 @@ func (a *App) receiveCmd() *cobra.Command {
 			}
 			release := func() {
 				if err := finish(claimed.Release); err != nil {
-					a.note("Could not release the share; it may no longer be usable")
+					if errors.Is(err, oneshot.ErrGone) {
+						a.note("The share expired before it could be released; the link is now closed and the secret was not printed (--save)")
+					} else {
+						a.note("Could not release the share; the link may now be closed and the secret was not printed (--save)")
+					}
 				}
 			}
 

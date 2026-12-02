@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -880,33 +879,26 @@ func TestTruncateTitle(t *testing.T) {
 	}
 }
 
-func TestCloudflaredUsesPrivateSocket(t *testing.T) {
+func TestCloudflaredKilledWhenParentPipeCloses(t *testing.T) {
 	sh, _, _ := start(t, false, Options{Tunnel: fakeTunnel(t, "1")})
 	ep := sh.endpoint.(*cloudflaredEndpoint)
-	var socket string
-	for i, arg := range ep.cmd.Args {
-		if arg == "--url" {
-			t.Fatal("cloudflared still points at a reusable TCP port")
-		}
-		if arg == "--unix-socket" && i+1 < len(ep.cmd.Args) {
-			socket = ep.cmd.Args[i+1]
-		}
+	if ep.watchPipe == nil {
+		t.Fatal("missing parent-death watchdog pipe")
 	}
-	if socket == "" || len(socket) >= 104 {
-		t.Fatalf("invalid socket path %q", socket)
+	// Simulate abrupt sender death (SIGKILL closing the pipe write end) without calling Close().
+	ep.closeWatchdog()
+	select {
+	case <-ep.Done():
+	case <-time.After(5 * time.Second):
+		sh.Revoke()
+		t.Fatal("watchdog did not terminate cloudflared after parent pipe closed")
 	}
-	dir := filepath.Dir(socket)
-	info, err := os.Stat(dir)
-	if err != nil || info.Mode().Perm() != 0700 {
-		t.Fatalf("socket directory permissions: %v, %v", info, err)
+	select {
+	case <-sh.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("share did not close after watchdog terminated cloudflared")
 	}
-	info, err = os.Stat(socket)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("missing socket: %v, %v", info, err)
-	}
-	sh.Revoke()
-	<-sh.Done()
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatalf("socket directory leaked: %v", err)
+	if _, err := os.Stat(ep.config); !os.IsNotExist(err) {
+		t.Fatalf("temp cloudflared config leaked: %v", err)
 	}
 }

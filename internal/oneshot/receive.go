@@ -158,13 +158,15 @@ func goneStatus(status int) bool {
 	}
 	return false
 }
+var errResponseTooLarge = errors.New("share response exceeds size limit")
+
 func readBounded(body io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, errors.New("share response exceeds size limit")
+		return nil, errResponseTooLarge
 	}
 	return data, nil
 }
@@ -253,9 +255,9 @@ func (r Receiver) Claim(ctx context.Context, link, password string) (*Claimed, e
 	var out claimResponse
 	endpoint := base + "/" + id
 	status, e, err := r.post(ctx, endpoint+"/claim", body, &out)
-	if err != nil && status == 0 && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// An accepted claim may have lost its response. Reuse the exact proof
-		// and client ID so the sender returns the existing lease.
+	if err != nil && (status == 0 || status == 200) && !errors.Is(err, errResponseTooLarge) && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// An accepted claim may have lost or truncated its response. Reuse the
+		// exact proof and client ID so the sender returns the existing lease.
 		status, e, err = r.post(ctx, endpoint+"/claim", body, &out)
 	}
 	if err != nil {

@@ -30,13 +30,6 @@ type Tunnel interface {
 	TrustsForwardedIP() bool
 }
 
-// SocketTunnel publishes a Unix domain socket instead of a reusable TCP port.
-// Start supplies an HTTP Host of localhost for the private socket origin.
-type SocketTunnel interface {
-	Tunnel
-	OpenSocket(ctx context.Context, socket, probe string, allowHost func(string)) (Endpoint, error)
-}
-
 // Endpoint is an open tunnel.
 type Endpoint interface {
 	URL() string           // public base URL, no trailing slash
@@ -93,14 +86,6 @@ var ErrRateLimited = errors.New("Cloudflare is rate-limiting new quick tunnels f
 var ErrNoCloudflared = errors.New("cloudflared is not installed: run \"brew install cloudflared\", or pass --tunnel none to share on this machine only")
 
 func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost func(string)) (Endpoint, error) {
-	return c.open(ctx, origin, probe, allowHost, false)
-}
-
-func (c Cloudflared) OpenSocket(ctx context.Context, socket, probe string, allowHost func(string)) (Endpoint, error) {
-	return c.open(ctx, socket, probe, allowHost, true)
-}
-
-func (c Cloudflared) open(ctx context.Context, origin, probe string, allowHost func(string), socket bool) (Endpoint, error) {
 	bin := c.Path
 	if bin == "" {
 		var err error
@@ -132,11 +117,7 @@ func (c Cloudflared) open(ctx context.Context, origin, probe string, allowHost f
 			os.Remove(configPath)
 		}
 	}()
-	originFlag := "--url"
-	if socket {
-		originFlag = "--unix-socket"
-	}
-	args := append(append([]string(nil), c.args...), "tunnel", "--config", configPath, "--no-autoupdate", "--loglevel", "info", "--metrics", metrics, originFlag, origin)
+	args := append(append([]string(nil), c.args...), "tunnel", "--config", configPath, "--no-autoupdate", "--loglevel", "info", "--metrics", metrics, "--url", origin)
 	cmd := exec.Command(bin, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = cloudflaredEnv()
@@ -146,7 +127,8 @@ func (c Cloudflared) open(ctx context.Context, origin, probe string, allowHost f
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start cloudflared: %w", err)
 	}
-	e := &cloudflaredEndpoint{cmd: cmd, done: make(chan struct{}), out: out, config: configPath}
+	watchPipe := startTunnelWatchdog(cmd.Process.Pid, configPath)
+	e := &cloudflaredEndpoint{cmd: cmd, done: make(chan struct{}), out: out, config: configPath, watchPipe: watchPipe}
 	recordTunnel(cmd.Process.Pid)
 	go func() {
 		err := cmd.Wait()
@@ -156,6 +138,7 @@ func (c Cloudflared) open(ctx context.Context, origin, probe string, allowHost f
 		}
 		e.mu.Unlock()
 		os.Remove(configPath)
+		e.closeWatchdog()
 		forgetTunnel(cmd.Process.Pid)
 		close(e.done)
 	}()
@@ -363,16 +346,55 @@ func lookupWithFallback(ctx context.Context, r *net.Resolver, host string) ([]st
 	return net.DefaultResolver.LookupHost(ctx, host)
 }
 
+// startTunnelWatchdog binds cloudflared's process group lifetime to this
+// process via an OS pipe. If the sender crashes abruptly (including SIGKILL),
+// the kernel closes the pipe write end immediately; the watchdog sees EOF,
+// terminates cloudflared's process group so the public tunnel cannot point at
+// a port later reused by another local service, and removes the temp config.
+// On normal shutdown, Close reaps cloudflared before closing the pipe so
+// kill -s TERM fails with ESRCH and the watchdog exits immediately.
+func startTunnelWatchdog(pgid int, configPath string) *os.File {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil
+	}
+	const script = `cat >/dev/null 2>&1; kill -s TERM -- -"$1" 2>/dev/null || exit 0; sleep 2; kill -s KILL -- -"$1" 2>/dev/null; rm -f -- "$2"`
+	watch := exec.Command("/bin/sh", "-c", script, "mac-secrets-tunnel-watchdog", strconv.Itoa(pgid), configPath)
+	watch.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	watch.Stdin = pr
+	watch.Stdout, watch.Stderr = io.Discard, io.Discard
+	watch.Env = []string{"PATH=/usr/bin:/bin"}
+	if err := watch.Start(); err != nil {
+		pr.Close()
+		pw.Close()
+		return nil
+	}
+	pr.Close()
+	go watch.Wait()
+	return pw
+}
+
 type cloudflaredEndpoint struct {
-	config string
-	cmd    *exec.Cmd
-	url    string
-	done   chan struct{}
-	out    *tailBuffer
+	config    string
+	cmd       *exec.Cmd
+	url       string
+	done      chan struct{}
+	out       *tailBuffer
+	watchPipe *os.File
 
 	mu      sync.Mutex
 	closing bool
 	err     error
+}
+
+func (e *cloudflaredEndpoint) closeWatchdog() {
+	e.mu.Lock()
+	pw := e.watchPipe
+	e.watchPipe = nil
+	e.mu.Unlock()
+	if pw != nil {
+		pw.Close()
+	}
 }
 
 func (e *cloudflaredEndpoint) URL() string           { return e.url }
@@ -402,6 +424,7 @@ func (e *cloudflaredEndpoint) Close() error {
 		}
 	}
 	os.Remove(e.config)
+	e.closeWatchdog()
 	return nil
 }
 
