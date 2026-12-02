@@ -116,6 +116,7 @@ export type ImportResult = {
   skipped: string[]
   warnings: string[]
   dry_run: boolean
+  format?: string
 }
 
 export type ApiErrorDetails = { code?: string; attemptsLeft?: number; burned?: boolean; conflicts?: string[] }

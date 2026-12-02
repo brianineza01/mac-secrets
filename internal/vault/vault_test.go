@@ -305,6 +305,63 @@ func TestImport(t *testing.T) {
 	}
 }
 
+func TestImportSkipKeys(t *testing.T) {
+	v, a, _ := newTest(t)
+	env, err := v.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Import(env, []ImportEntry{
+		{Name: "A", Value: []byte("a-old")},
+		{Name: "B", Value: []byte("b-old")},
+		{Name: "C", Value: []byte("c-old")},
+	}, ImportOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	entries := []ImportEntry{
+		{Name: "A", Value: []byte("a-new")},
+		{Name: "B", Value: []byte("b-new")},
+		{Name: "C", Value: []byte("c-new")},
+		{Name: "D", Value: []byte("d-new")},
+		{Name: "E", Value: []byte("e-new")},
+	}
+	skip := []string{"A", "C", "E", "MISSING"}
+	want := ImportResult{Added: []string{"D"}, Updated: []string{"B"}, Skipped: []string{"A", "C", "E"}}
+
+	a.Reasons = nil
+	res, err := v.Import(env, entries, ImportOptions{Overwrite: true, SkipKeys: skip, DryRun: true})
+	if err != nil || !reflect.DeepEqual(res, want) || len(a.Reasons) != 0 {
+		t.Fatalf("dry run: %+v %v reasons %q", res, err, a.Reasons)
+	}
+	if _, err := v.Store.GetSecret(env, "D"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("dry run wrote D")
+	}
+
+	res, err = v.Import(env, entries, ImportOptions{Overwrite: true, SkipKeys: skip})
+	if err != nil || !reflect.DeepEqual(res, want) {
+		t.Fatalf("import: %+v %v", res, err)
+	}
+	if len(a.Reasons) != 1 || a.Reasons[0] != "overwrite 1 secret in default/default" {
+		t.Fatalf("reasons = %q", a.Reasons)
+	}
+	got, err := v.Reveal(env, nil, "export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got["A"]) != "a-old" || string(got["B"]) != "b-new" || string(got["C"]) != "c-old" || string(got["D"]) != "d-new" || got["E"] != nil {
+		t.Fatalf("after import: %q", got)
+	}
+
+	a.Reasons = nil
+	res, err = v.Import(env, entries[:2], ImportOptions{SkipKeys: []string{"A", "B"}})
+	if err != nil || len(res.Skipped) != 2 || len(a.Reasons) != 0 {
+		t.Fatalf("skipping every conflict without overwrite: %+v %v reasons %q", res, err, a.Reasons)
+	}
+	if _, err := v.Import(env, entries[:2], ImportOptions{SkipKeys: []string{"A"}}); err == nil || !strings.Contains(err.Error(), "B") {
+		t.Fatalf("an unskipped conflict still aborts: %v", err)
+	}
+}
+
 func TestConcurrentFirstUseKeepsOneKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secrets.db")
 	keys := &gatedKeys{Memory: keychain.NewMemory(), added: make(chan struct{}, 2), release: make(chan struct{})}

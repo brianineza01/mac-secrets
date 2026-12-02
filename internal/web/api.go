@@ -436,7 +436,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err := decode(r, &req); err != nil {
 			return nil, err
 		}
-		entries, warnings, err := s.parseImport(req)
+		entries, warnings, format, err := s.parseImport(req)
 		if err != nil {
 			return nil, err
 		}
@@ -444,8 +444,8 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		result, err := v.Import(e, entries, vault.ImportOptions{Overwrite: req.Overwrite, SkipExisting: req.SkipExisting, NoHint: req.NoHint, DryRun: req.DryRun})
-		return map[string]any{"added": nonnull(result.Added), "updated": nonnull(result.Updated), "skipped": nonnull(result.Skipped), "warnings": warnings, "dry_run": req.DryRun}, err
+		result, err := v.Import(e, entries, vault.ImportOptions{Overwrite: req.Overwrite, SkipExisting: req.SkipExisting, SkipKeys: req.SkipKeys, NoHint: req.NoHint, DryRun: req.DryRun})
+		return map[string]any{"added": nonnull(result.Added), "updated": nonnull(result.Updated), "skipped": nonnull(result.Skipped), "warnings": warnings, "dry_run": req.DryRun, "format": format}, err
 	case "GET /api/history":
 		q := r.URL.Query()
 		limit := 50

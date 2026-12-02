@@ -29,6 +29,11 @@ make install-skill     # link the agent skill into ~/.claude/skills and ~/.agent
 default) is on `PATH`; otherwise run `man ./docs/mac-secrets.1`. Set
 `MANDIR=...` or `SKILL_DIRS="..."` to install elsewhere.
 
+[`docs/LOCAL_SETUP.md`](docs/LOCAL_SETUP.md) walks through the full setup:
+requirements, three ways to put the binary on your `PATH` (`go install`, a
+symlink to `bin/`, or versioned builds under `release/`), the Keychain prompt
+after a rebuild, updating, uninstalling and troubleshooting.
+
 ### Using it from AI agents
 
 [`skills/mac-secrets/SKILL.md`](skills/mac-secrets/SKILL.md) is an agent skill
@@ -726,7 +731,7 @@ The manual checklist is section 6 of `docs/ANALYSIS.md`.
 ```sh
 make test     # go vet + go test ./...
 MAC_SECRETS_KEYCHAIN_TEST=1 go test ./internal/keychain/   # also exercise the real login Keychain
-make ui       # npm ci + build ui/ into internal/web/dist (Node 20+)
+make ui       # npm ci + build ui/ into internal/web/dist (Node 20.19+ or 22.12+)
 ```
 
 The web UI source lives in `ui/` (React 19, Vite, [ui-sdk](https://ui-sdk.dev)).

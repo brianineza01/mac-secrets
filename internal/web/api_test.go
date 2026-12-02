@@ -184,7 +184,7 @@ func TestImportPlanningOptionsAndValidation(t *testing.T) {
 	h := newHarness(t)
 	h.add("KEEP", "old-value-1234")
 	res := h.ok("POST", "/api/import", `{"project":"default","env":"default","text":"KEEP=replacement\nNEW=first\nNEW=last\n","overwrite":true,"dry_run":true}`)
-	assertJSON(t, res.Body.String(), `{"added":["NEW"],"updated":["KEEP"],"skipped":[],"warnings":["\"NEW\" defined again; using the later value"],"dry_run":true}`)
+	assertJSON(t, res.Body.String(), `{"added":["NEW"],"updated":["KEEP"],"skipped":[],"warnings":["\"NEW\" defined again; using the later value"],"dry_run":true,"format":"dotenv"}`)
 	var secrets []secretInfo
 	h.get("/api/secrets?project=default&env=default", &secrets)
 	if len(secrets) != 1 || len(h.auth.Reasons) != 0 {
@@ -226,6 +226,58 @@ func TestImportPlanningOptionsAndValidation(t *testing.T) {
 		res = h.request("POST", "/api/import", body, true, nil)
 		if res.Code != 400 || h.snapshot() != before {
 			t.Fatalf("invalid import: %s: %d %s", body, res.Code, res.Body)
+		}
+	}
+}
+
+func TestImportSkipKeysAndDetectedFormat(t *testing.T) {
+	h := newHarness(t)
+	h.add("KEEP", "old-keep-1234")
+	h.add("SWAP", "old-swap-1234")
+	const text = `{"KEEP":"new-keep","SWAP":"new-swap","FRESH":"fresh","LATER":"later"}`
+	body := func(dryRun bool) string {
+		b, _ := json.Marshal(map[string]any{
+			"project": "default", "env": "default", "text": "  " + text, "format": "auto",
+			"overwrite": true, "skip_keys": []string{"KEEP", "LATER", "ABSENT"}, "dry_run": dryRun,
+		})
+		return string(b)
+	}
+	want := `{"added":["FRESH"],"updated":["SWAP"],"skipped":["KEEP","LATER"],"warnings":[],"dry_run":%t,"format":"json"}`
+	res := h.ok("POST", "/api/import", body(true))
+	assertJSON(t, res.Body.String(), fmt.Sprintf(want, true))
+	if len(h.auth.Reasons) != 0 {
+		t.Fatalf("dry run prompted: %q", h.auth.Reasons)
+	}
+	res = h.ok("POST", "/api/import", body(false))
+	assertJSON(t, res.Body.String(), fmt.Sprintf(want, false))
+	if len(h.auth.Reasons) != 1 || h.auth.Reasons[0] != "overwrite 1 secret in default/default" {
+		t.Fatalf("reasons = %q", h.auth.Reasons)
+	}
+	res = h.ok("POST", "/api/reveal", `{"project":"default","env":"default","names":["KEEP","SWAP","FRESH"]}`)
+	assertJSON(t, res.Body.String(), `{"KEEP":"old-keep-1234","SWAP":"new-swap","FRESH":"fresh"}`)
+	if res := h.request("POST", "/api/reveal", `{"project":"default","env":"default","names":["LATER"]}`, true, nil); res.Code == 200 {
+		t.Fatal("skipped new key was written")
+	}
+
+	h.auth.Reasons = nil
+	res = h.ok("POST", "/api/import", `{"project":"default","env":"default","text":"KEEP=x\nSWAP=y","skip_keys":["KEEP","SWAP"]}`)
+	assertJSON(t, res.Body.String(), `{"added":[],"updated":[],"skipped":["KEEP","SWAP"],"warnings":[],"dry_run":false,"format":"dotenv"}`)
+	if len(h.auth.Reasons) != 0 {
+		t.Fatal("skipping every existing key prompted")
+	}
+
+	for _, test := range []struct{ filename, text, format string }{
+		{"values.tfvars", `TF = "terraform"`, "tfvars"},
+		{"values.tfvars.json", `{"J":"j"}`, "json"},
+		{"settings.JSON", `{"J":"j"}`, "json"},
+		{".env", `A=1`, "dotenv"},
+		{"", "\n\t{\"J\":\"j\"}", "json"},
+		{"", `A=1`, "dotenv"},
+	} {
+		b, _ := json.Marshal(map[string]any{"project": "default", "env": "default", "filename": test.filename, "text": test.text, "dry_run": true, "overwrite": true})
+		var got struct{ Format string }
+		if err := json.Unmarshal(h.ok("POST", "/api/import", string(b)).Body.Bytes(), &got); err != nil || got.Format != test.format {
+			t.Errorf("%q %q detected as %q, want %q (%v)", test.filename, test.text, got.Format, test.format, err)
 		}
 	}
 }
