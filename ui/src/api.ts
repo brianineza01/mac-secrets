@@ -42,6 +42,76 @@ export type HistoryEvent = {
   detail: string
 }
 
+export type ShareStatus = Selection & {
+  id: string
+  name: string
+  state: 'starting' | 'live' | 'closed'
+  url?: string
+  password?: string
+  created_at: string
+  expires_at?: string
+  closed_at?: string
+  visited: boolean
+  claimed: boolean
+  wrong_tries: number
+  attempts: number
+  names?: string[]
+  count?: number
+  all_env?: boolean
+  reason?: 'delivered' | 'claimed' | 'expired' | 'burned' | 'revoked' | 'failed'
+  error?: string
+}
+
+export type ShareTarget = { name: string } | { names: string[] } | { all: true }
+
+export type CreateShare = Selection & ShareTarget & {
+  expires?: string
+  no_password?: boolean
+  attempts?: number
+  note?: string
+}
+
+export type ReceiveInfo = {
+  password: boolean
+  expires_at: string
+  attempts_left: number
+}
+
+export type ReceiveRequest = {
+  link: string
+  password: string
+} & ({ save: false } | ({ save: true; name?: string; overwrite?: boolean } & Selection))
+
+export type ReceiveSecretItem = {
+  name: string
+  value?: string
+  value_base64?: string
+  binary?: boolean
+}
+
+export type ReceiveResult = {
+  name: string
+  title?: string
+  note?: string
+  count?: number
+  saved_names?: string[]
+  secrets?: ReceiveSecretItem[]
+  // The secret was received (and saved, if asked), but the sender could not confirm the link was closed.
+  ack_unconfirmed?: boolean
+} & ({ saved: true } & Selection | {
+  saved: false
+  value?: string
+  value_base64?: string
+  binary?: boolean
+  save_error?: string
+})
+
+export type SessionInfo = {
+  csrf_token: string
+  clear_after: string
+  share_tunnel?: 'cloudflared' | 'none' | (string & {})
+}
+
 export type ImportResult = {
   added: string[]
   updated: string[]
@@ -51,17 +121,27 @@ export type ImportResult = {
   format?: string
 }
 
+export type ApiErrorDetails = { code?: string; attemptsLeft?: number; burned?: boolean; conflicts?: string[] }
+
 export class ApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  code?: string
+  attemptsLeft?: number
+  burned?: boolean
+  conflicts?: string[]
+  constructor(message: string, status: number, details: ApiErrorDetails = {}) {
     super(message)
     this.status = status
+    this.code = details.code
+    this.attemptsLeft = details.attemptsLeft
+    this.burned = details.burned
+    this.conflicts = details.conflicts
   }
 }
 
 let csrf = ''
 
-const READ_PATHS = new Set(['reveal', 'copy', 'export'])
+const READ_PATHS = new Set(['reveal', 'copy', 'export', 'shares'])
 type ReadListener = (body: Record<string, unknown>) => void
 const readListeners = new Set<ReadListener>()
 
@@ -77,18 +157,41 @@ export function setCsrf(token: string) {
   csrf = token
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  const init: RequestInit = { method, credentials: 'same-origin', cache: 'no-store' }
+export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
+  const init: RequestInit = { method, credentials: 'same-origin', cache: 'no-store', signal }
   if (method !== 'GET') {
     init.headers = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }
     init.body = JSON.stringify(body ?? {})
   }
   const response = await fetch('/api/' + path, init)
   const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw new ApiError(result.error || `Request failed (${response.status})`, response.status)
+  if (!response.ok) {
+    throw new ApiError(result.error || `Request failed (${response.status})`, response.status, {
+      code: typeof result.code === 'string' ? result.code : undefined,
+      attemptsLeft: typeof result.attempts_left === 'number' ? result.attempts_left : undefined,
+      burned: typeof result.burned === 'boolean' ? result.burned : undefined,
+      conflicts: Array.isArray(result.conflicts) ? result.conflicts.filter((name: unknown) => typeof name === 'string') : undefined,
+    })
+  }
   if (method === 'POST' && READ_PATHS.has(path)) readListeners.forEach((listener) => listener((body ?? {}) as Record<string, unknown>))
   return result as T
 }
+
+// Background polling is marked so the server does not count it as activity that keeps the UI open.
+export const listShares = (signal?: AbortSignal, { poll = false }: { poll?: boolean } = {}) =>
+  api<ShareStatus[]>(poll ? 'shares?poll=1' : 'shares', 'GET', undefined, signal)
+
+export const createShare = (options: CreateShare) =>
+  api<ShareStatus>('shares', 'POST', options)
+
+export const revokeShare = (id: string) =>
+  api<{ ok: boolean }>('shares', 'DELETE', { id })
+
+export const inspectShare = (link: string) =>
+  api<ReceiveInfo>('receive/inspect', 'POST', { link })
+
+export const receiveShare = (options: ReceiveRequest) =>
+  api<ReceiveResult>('receive', 'POST', options)
 
 export const setUnlockPolicy = (sel: Selection, unlock: string) =>
   api<Env>('environments/policy', 'POST', { ...sel, unlock })
@@ -108,7 +211,7 @@ export const query = (params: Record<string, string | boolean | number>) =>
 export const formatDate = (text: string | null | undefined) =>
   text ? new Date(text).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 
-export function relativeTime(text: string | null | undefined) {
+export function relativeTime(text: string | null | undefined, underMinute = 'just now') {
   if (!text) return '—'
   const seconds = (Date.now() - new Date(text).getTime()) / 1000
   const units: [Intl.RelativeTimeFormatUnit, number][] = [
@@ -118,7 +221,7 @@ export function relativeTime(text: string | null | undefined) {
   for (const [unit, size] of units) {
     if (Math.abs(seconds) >= size) return format.format(-Math.round(seconds / size), unit)
   }
-  return 'just now'
+  return underMinute
 }
 
 export const splitList = (text: string) => text.split(',').map((x) => x.trim()).filter(Boolean)

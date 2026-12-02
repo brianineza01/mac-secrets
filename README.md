@@ -162,6 +162,34 @@ if the clipboard has not changed in the meantime. Use `--clear-after 2m` to
 change the delay, or `--clear-after 0` to disable clearing. The
 `MAC_SECRETS_CLIP_TIME` environment variable sets the default; the flag wins.
 
+### Share a secret once
+
+```sh
+mac-secrets -p myapp/dev share API_KEY --note "For the deployment"
+mac-secrets receive '<full-link>'
+```
+
+Each share starts its own server and Cloudflare quick tunnel. Install
+`cloudflared` with `brew install cloudflared`. Quick tunnels work without a
+Cloudflare account. Use `--tunnel none` for a link that works on the same Mac.
+
+Send the link and generated password through different channels. The share
+closes on delivery, after 15 minutes by default, after five wrong passwords,
+or when you press Ctrl-C. The sending Mac must stay online and awake while the
+share is open. `caffeinate` prevents idle sleep during that time.
+
+The decryption key is in the URL fragment, so the browser leaves it out of
+requests and Cloudflare sees only ciphertext. Cloudflare serves the browser
+page and could in principle alter its code to read the key and plaintext.
+`mac-secrets receive <link>` runs the decryption code locally and avoids
+that risk. Use `receive --save` to add the secret to the selected environment
+without printing its value.
+
+The web UI does both too: **Share** on a secret (expiry, password, wrong
+passwords allowed, note), and **Receive a link** in the Shares view, which
+fetches and decrypts on your Mac like `receive` and saves into the current
+environment.
+
 ### Web UI
 
 ```sh

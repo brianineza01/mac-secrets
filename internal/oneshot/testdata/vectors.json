@@ -1,0 +1,50 @@
+[
+  {
+    "id": "AQEBAQEBAQEBAQEBAQEBAQ",
+    "key": "QEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEA",
+    "password": "",
+    "nonce": "kJCQkJCQkJCQkJCQ",
+    "name": "API_KEY",
+    "value": "c2stdGVzdC0xMjM=",
+    "note": "",
+    "claim": "wSQ5U6P5IpFquG_sgDIR40ND49EWB2De4bPyZgH4uPQ",
+    "link_auth": "xa2_We5v4bzEK1kEG-dFkeQ7j8msyO9OWXiXSiGK82w",
+    "blob": "kJCQkJCQkJCQkJCQjyyY_9N61tCwjKpZU6teph-rWVZ_FupampXrjjwpf5UGlpQtw7lxXHGpg9p2xcXBY3NCHrFrl5GJnvkbDpSyml0-zw"
+  },
+  {
+    "id": "AgICAgICAgICAgICAgICAg",
+    "key": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE",
+    "password": "7KQM-4X29-PRT3",
+    "nonce": "kZGRkZGRkZGRkZGR",
+    "name": "DATABASE_URL",
+    "value": "cG9zdGdyZXM6Ly91OnBAaC9kYj9zc2xtb2RlPXJlcXVpcmU=",
+    "note": "from myapp/prod",
+    "claim": "C1DXY1m3ummto6Axu6UHDdTydC4-Zie-lp4VRqwTAxo",
+    "link_auth": "-vVIAIzlfLnocGH9HZLwNB1g3048ZO9-R0hct1clvfs",
+    "blob": "kZGRkZGRkZGRkZGRwy3JpfKzI4qcU37oClGnEw2WpGWkZzUlqcyBvNSdKo6Cx6wokJQ_yYuuhtvnVPuoheuagJt-qmXv63yj5UTxtqLq49Ly4dks7PyNTGRGi35xlJFIFKOnbXI-0SwfOMePdDeobmAK7AZkCaoHyBUzdOIMcH71ze9Yv7CXnLwMmZod"
+  },
+  {
+    "id": "AwMDAwMDAwMDAwMDAwMDAw",
+    "key": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+    "password": "abcd efgh jkmn",
+    "nonce": "kpKSkpKSkpKSkpKS",
+    "name": "BINARY",
+    "value": "AP8QIMOp",
+    "note": "",
+    "claim": "u7Ly7rldtnVzMV8ozcvZ5biZOD_NPa77EhGlQo47gaA",
+    "link_auth": "fb_UxzUKWfaY8etEbEo5yUaUuHf2fPEnXQZcXY9lTD4",
+    "blob": "kpKSkpKSkpKSkpKSNco22eZwAYH5hHGnotZDiHB51ddU3oFOLP6F3sOnuwUReuLVUW6Ejb60kHlmhbjhOKgCQ51NlcC3sg"
+  },
+  {
+    "id": "BAQEBAQEBAQEBAQEBAQEBA",
+    "key": "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M",
+    "password": "",
+    "nonce": "k5OTk5OTk5OTk5OT",
+    "name": "EMPTY",
+    "value": "",
+    "note": "",
+    "claim": "c-b14g7ptH6ZDBAAWg3jO52hYCDC229ip1rRVL1Ny8I",
+    "link_auth": "-FyD372lrLOsLgTpJ9KJm5AY6TN1SjhEbVw7fkHZoOg",
+    "blob": "k5OTk5OTk5OTk5OTRWj85q2hZPYrUTz87BQAI2IlZvgkRH1S4lVXd8a5gv08fsaVOdY"
+  }
+]

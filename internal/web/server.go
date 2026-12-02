@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
@@ -48,6 +49,14 @@ type Config struct {
 	LaunchClipboardClear func(int64, time.Duration) error
 	ClearAfter           time.Duration
 	LookupEnv            func(string) (string, bool)
+	// Shares runs one-shot share links; nil disables /api/shares. Live
+	// shares keep the UI from stopping on idle.
+	Shares      *oneshot.Manager
+	ShareTunnel string
+	// VaultMutex optionally serializes audit writes with vault access.
+	VaultMutex *sync.Mutex
+	// Receiver opens share links pasted into the UI (/api/receive).
+	Receiver oneshot.Receiver
 }
 
 type Server struct {
@@ -57,7 +66,11 @@ type Server struct {
 	token, session, csrf    string
 	loginUsed               bool
 	sessionMu               sync.Mutex
-	vaultMu                 sync.Mutex
+	vaultMu                 *sync.Mutex
+	receiveMu               sync.Mutex
+	receiveWG               sync.WaitGroup
+	receiveSlots            chan struct{}
+	draining                bool
 	activityMu              sync.Mutex
 	active                  int
 	lastActivity            time.Time
@@ -94,7 +107,13 @@ func New(v *vault.Vault, config Config, origin string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{vault: v, config: config, origin: origin, host: u.Host, localhost: net.JoinHostPort("localhost", u.Port()), token: token, session: session, csrf: csrf, lastActivity: time.Now()}, nil
+	if config.VaultMutex == nil {
+		config.VaultMutex = &sync.Mutex{}
+	}
+	if config.ShareTunnel == "" {
+		config.ShareTunnel = "cloudflared"
+	}
+	return &Server{vaultMu: config.VaultMutex, receiveSlots: make(chan struct{}, 4), vault: v, config: config, origin: origin, host: u.Host, localhost: net.JoinHostPort("localhost", u.Port()), token: token, session: session, csrf: csrf, lastActivity: time.Now()}, nil
 }
 
 func (s *Server) LoginURL() string { return s.origin + "/login?token=" + s.token }
@@ -109,11 +128,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	// Also keep HTML (including the login redirect) out of browser caches.
 	h.Set("Cache-Control", "no-store")
-	s.activityMu.Lock()
-	s.active++
-	s.lastActivity = time.Now()
-	s.activityMu.Unlock()
-	defer func() { s.activityMu.Lock(); s.active--; s.lastActivity = time.Now(); s.activityMu.Unlock() }()
+	passivePoll := r.Method == http.MethodGet && r.URL.Path == "/api/shares" && r.URL.Query().Get("poll") == "1"
+	if !passivePoll {
+		s.activityMu.Lock()
+		s.active++
+		s.lastActivity = time.Now()
+		s.activityMu.Unlock()
+		defer func() { s.activityMu.Lock(); s.active--; s.lastActivity = time.Now(); s.activityMu.Unlock() }()
+	}
 	if r.Host != s.host && r.Host != s.localhost {
 		fail(w, http.StatusMisdirectedRequest, "invalid host")
 		return
@@ -176,6 +198,34 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			limit = importLimit
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		if r.Method == http.MethodPost && (r.URL.Path == "/api/receive" || r.URL.Path == "/api/receive/inspect") {
+			// Gate Add/Wait with receiveMu so shutdown cannot race new receives.
+			s.receiveMu.Lock()
+			if s.draining {
+				s.receiveMu.Unlock()
+				apiError(w, &receiveHTTPError{status: 503, Message: "UI is shutting down", Code: "shutting_down"})
+				return
+			}
+			select {
+			case s.receiveSlots <- struct{}{}:
+				s.receiveWG.Add(1)
+			default:
+				s.receiveMu.Unlock()
+				apiError(w, &receiveHTTPError{status: 429, Message: "too many concurrent receives", Code: "busy"})
+				return
+			}
+			s.receiveMu.Unlock()
+			defer func() { <-s.receiveSlots; s.receiveWG.Done() }()
+			result, err := s.receive(r)
+			if err != nil {
+				apiError(w, receiveError(err))
+				return
+			}
+			if result != nil {
+				respond(w, 200, result)
+			}
+			return
+		}
 		s.vaultMu.Lock()
 		defer s.vaultMu.Unlock()
 		if r.Context().Err() != nil {
@@ -249,13 +299,19 @@ func fail(w http.ResponseWriter, status int, message string) {
 }
 
 type httpError struct {
-	status  int
-	message string
+	status    int
+	message   string
+	Conflicts []string `json:"conflicts,omitempty"`
 }
 
 func (e *httpError) Error() string { return e.message }
-func bad(message string) error     { return &httpError{400, message} }
+func bad(message string) error     { return &httpError{status: 400, message: message} }
 func apiError(w http.ResponseWriter, err error) {
+	var re *receiveHTTPError
+	if errors.As(err, &re) {
+		respond(w, re.status, re)
+		return
+	}
 	if errors.Is(err, auth.ErrCanceled) {
 		fail(w, http.StatusForbidden, "authentication canceled")
 		return
@@ -274,6 +330,13 @@ func apiError(w http.ResponseWriter, err error) {
 		status = 404
 	case errors.Is(err, store.ErrExists):
 		status = 409
+	}
+	if he != nil && len(he.Conflicts) > 0 {
+		respond(w, status, struct {
+			Error     string   `json:"error"`
+			Conflicts []string `json:"conflicts,omitempty"`
+		}{err.Error(), he.Conflicts})
+		return
 	}
 	fail(w, status, err.Error())
 }
@@ -317,7 +380,7 @@ func (s *Server) Run(ctx context.Context, listener net.Listener, idle time.Durat
 					return
 				case <-ticker.C:
 					s.activityMu.Lock()
-					expired := s.active == 0 && time.Since(s.lastActivity) >= idle
+					expired := s.active == 0 && time.Since(s.lastActivity) >= idle && (s.config.Shares == nil || s.config.Shares.Active() == 0)
 					s.activityMu.Unlock()
 					if expired {
 						cancel()
@@ -331,7 +394,11 @@ func (s *Server) Run(ctx context.Context, listener net.Listener, idle time.Durat
 	go func() {
 		defer close(done)
 		<-ctx.Done()
-		shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		s.receiveMu.Lock()
+		s.draining = true
+		s.receiveMu.Unlock()
+		// Let claims finish and post-claim save/ack/release drain before closing connections.
+		shutdownCtx, stop := context.WithTimeout(context.Background(), receiveTimeout+15*time.Second)
 		defer stop()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			server.Close()
@@ -340,6 +407,7 @@ func (s *Server) Run(ctx context.Context, listener net.Listener, idle time.Durat
 	err := server.Serve(listener)
 	cancel()
 	<-done
+	s.receiveWG.Wait()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

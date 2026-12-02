@@ -105,6 +105,42 @@ mac-secrets -p myapp/dev show NPM_TOKEN | docker login -u me --password-stdin
 `shell`, `inject` and `eject` are for the user's interactive terminal; don't
 use them from an agent.
 
+## Receive and share
+
+Use `receive <link>` when the user gives you a share link. Pipe the value
+straight to the consumer or use `-p project/env receive --save <link>` if the
+user wants it in the vault. `share [key...]` shares one or several distinct
+keys; `share --all` shares every secret in the selected environment, with
+keys sorted and the project/environment as its title. Do not combine keys
+with `--all`. Only share secrets when the user explicitly asks to share them
+with someone. Show the link and generated password
+only to the user and keep both out of logs. Tell the user to send them
+through different channels. Sharing always requires fresh Touch ID / owner
+authentication, even while the environment is timed-unlocked. Expiry is
+1s–24h; notes are limited to 500 Unicode characters. Shares contain at most
+500 secrets, each at most 1 MiB, with at most 4 MiB of combined values.
+Empty environments fail before authentication. `share --json` returns
+`url`, `password`, `expires_at`, `count`, and ordered `names`.
+
+Prefer piping the full link into `receive` (or `receive -`) to keep its
+fragment key out of process arguments and shell history. For a protected
+link on nonterminal stdin, supply the link on the first line and password on
+the next; for positional links, the first stdin line is the password. Keep
+both out of logs. Loopback links require `receive --allow-local` or
+`MAC_SECRETS_ALLOW_LOCAL_SHARE=1`; public HTTPS is the default policy.
+Single-secret receives print raw bytes; bundles print quoted dotenv lines.
+Binary bundle values require `--save` instead of stdout. Formatting or output
+failures release the claim. `receive --save` validates all names and checks
+all conflicts before writing. On a conflict, it releases the claim and prints
+no plaintext; retry with `--overwrite` to replace existing values, or select
+a different `-p`/`-e`. `--overwrite` requires `--save`. Single-secret shares can
+also use `--as NEW_NAME`; bundles reject `--as` and release the claim, even
+when a whole-environment share contains only one secret. A failed release
+produces a warning.
+Web UI receiving permits loopback with `ui --share-tunnel none` or the same
+environment variable. Closing a browser tab leaves UI shares running;
+revoking them or stopping the local `mac-secrets ui` process closes them.
+
 ## Store and generate secrets
 
 ```sh

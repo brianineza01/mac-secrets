@@ -7,9 +7,14 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/brianineza/mac-secrets/internal/oneshot"
+	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/vault"
 	"github.com/brianineza/mac-secrets/internal/web"
 	"github.com/spf13/cobra"
 )
@@ -20,6 +25,7 @@ func (a *App) uiCmd() *cobra.Command {
 	var port int
 	var noOpen bool
 	var idle time.Duration
+	var shareTunnel string
 	cmd := &cobra.Command{Use: "ui", Short: "Open the local web UI", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		if port < 0 || port > 65535 {
 			return fmt.Errorf("port must be between 0 and 65535")
@@ -52,7 +58,17 @@ func (a *App) uiCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv}, "http://"+listener.Addr().String())
+		vaultMu := &sync.Mutex{}
+		shares, closeShares, err := a.uiShares(v, shareTunnel, vaultMu)
+		if err != nil {
+			return err
+		}
+		defer closeShares() // revoke shares, then drain their ordered audit writes
+		transport := "cloudflared"
+		if shareTunnel == "none" {
+			transport = "none"
+		}
+		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv, Shares: shares, ShareTunnel: transport, VaultMutex: vaultMu, Receiver: oneshot.Receiver{AllowLoopback: shareTunnel == "none" || a.Getenv("MAC_SECRETS_ALLOW_LOCAL_SHARE") == "1"}}, "http://"+listener.Addr().String())
 		if err != nil {
 			return err
 		}
@@ -73,6 +89,87 @@ func (a *App) uiCmd() *cobra.Command {
 	}}
 	cmd.Flags().IntVar(&port, "port", 0, "loopback port (0 selects a random port)")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the login link without opening a browser")
+	cmd.Flags().StringVar(&shareTunnel, "share-tunnel", "cloudflare", "tunnel for share links made in the UI (cloudflare or none for local links)")
 	cmd.Flags().DurationVar(&idle, "idle-timeout", 15*time.Minute, "stop after no requests for this duration (0 disables)")
 	return cmd
+}
+
+// uiShares runs the web UI's share links through Cloudflare quick tunnels and
+// records them in the audit log like the share command does.
+func (a *App) uiShares(v *vault.Vault, kind string, vaultMu *sync.Mutex) (*oneshot.Manager, func(), error) {
+	tunnel, err := a.shareTunnel(kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	type auditEvent struct {
+		label oneshot.Label
+		event oneshot.Event
+	}
+	queue := make(chan auditEvent, 256)
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		for job := range queue {
+			l, e := job.label, job.event
+			vaultMu.Lock()
+			env := store.Env{Project: l.Project, Name: l.Env}
+			logEvent := func(action, detail string) {
+				key := l.Name
+				if l.AllEnv || l.Count > 1 {
+					key = ""
+					scope := fmt.Sprintf("%d secrets (%s)", l.Count, strings.Join(l.Names, ", "))
+					if l.AllEnv {
+						scope = "all " + scope
+					}
+					detail = scope + ", " + detail
+				}
+				if err := v.Store.LogEvent(action, env, key, detail); err != nil {
+					a.note("Could not write %s to the audit log", action)
+				}
+			}
+			ip := e.IP
+			if net.ParseIP(ip) == nil {
+				ip = "unknown address"
+			}
+			switch e.Kind {
+			case oneshot.EventReady:
+				logEvent(store.ActionShareCreate, "web UI, "+kind)
+			case oneshot.EventClaimed:
+				logEvent(store.ActionShareClaim, "from "+ip)
+			case oneshot.EventClosed:
+				detail := string(e.Reason)
+				if e.Err != nil && e.Reason == oneshot.ReasonFailed {
+					detail += ": share transport failed (details redacted)"
+				}
+				logEvent(store.ActionShareClose, detail)
+			}
+			vaultMu.Unlock()
+		}
+	}()
+	var queueMu sync.Mutex
+	var queueClosed bool
+	m := &oneshot.Manager{
+		Options: oneshot.Options{Tunnel: tunnel, Page: oneshot.Page(), KeepAwake: a.KeepAwake, Now: a.Now},
+		OnEvent: func(l oneshot.Label, e oneshot.Event) {
+			switch e.Kind {
+			case oneshot.EventReady, oneshot.EventClaimed, oneshot.EventClosed:
+				queueMu.Lock()
+				if !queueClosed {
+					queue <- auditEvent{label: l, event: e}
+				}
+				queueMu.Unlock()
+			}
+		},
+	}
+	var once sync.Once
+	return m, func() {
+		once.Do(func() {
+			m.Close()
+			queueMu.Lock()
+			queueClosed = true
+			close(queue)
+			queueMu.Unlock()
+			<-drained
+		})
+	}, nil
 }

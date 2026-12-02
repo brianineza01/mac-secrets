@@ -6,15 +6,17 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@ui-sdk
 import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { toast } from '@ui-sdk/react/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { copyOnMac, removeEnvironment } from '../actions'
 import { api, formatDate, query, relativeTime, type Secret } from '../api'
 import { AccessStrip } from '../components/Access'
 import { ChooseContext } from '../components/ChooseContext'
 import { Empty, PageHeader, Panel, Stat } from '../components/Page'
 import { PromptStatus } from '../components/Prompt'
+import { ReceiveDialog } from '../components/ReceiveDialog'
 import { RenameDialog, SecretDialog, type SecretTarget } from '../components/SecretDialogs'
-import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, MoreIcon, PlusIcon, SearchIcon, SpinnerIcon, TrashIcon } from '../icons'
+import { ShareDialog, type ShareDialogTarget } from '../components/ShareDialog'
+import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, LinkIcon, MoreIcon, PlusIcon, SearchIcon, SpinnerIcon, TrashIcon } from '../icons'
 import { CONFIRM_DETAIL, usePrompting } from '../prompt'
 import { errorMessage, useVault } from '../vault'
 
@@ -27,6 +29,11 @@ export function SecretsView() {
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [editing, setEditing] = useState<SecretTarget | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
+  const [sharing, setSharing] = useState<ShareDialogTarget | null>(null)
+  const [receiving, setReceiving] = useState(false)
+  const environmentMenu = useRef<HTMLButtonElement>(null)
+  const shareEnvironmentButton = useRef<HTMLButtonElement>(null)
+  const shareSelectedButton = useRef<HTMLButtonElement>(null)
   const [busy, setBusy] = useState('')
   const waiting = usePrompting(busy !== '')
   const hasContext = Boolean(currentEnv)
@@ -50,6 +57,13 @@ export function SecretsView() {
     load().then(() => setChecked(new Set()))
   }, [load])
 
+  const context = `${selection.project}/${selection.env}`
+  const [checkedContext, setCheckedContext] = useState(context)
+  if (checkedContext !== context) {
+    setCheckedContext(context)
+    setChecked(new Set())
+  }
+
   const afterChange = useCallback(async () => {
     hide()
     await Promise.all([refresh(), load()])
@@ -65,6 +79,10 @@ export function SecretsView() {
   const lastUpdated = secrets.filter((s) => !s.removed_at).map((s) => s.updated_at).sort().at(-1)
   const allChecked = active.length > 0 && active.every((s) => checked.has(s.name))
   const someChecked = active.some((s) => checked.has(s.name))
+  const selectedNames = useMemo(
+    () => secrets.filter((s) => !s.removed_at && checked.has(s.name)).map((s) => s.name),
+    [secrets, checked],
+  )
 
   function toggle(name: string, on: boolean) {
     setChecked((prev) => {
@@ -131,15 +149,21 @@ export function SecretsView() {
               onAction={(value) => {
                 if (value === 'remove') return removeEnvironment(selection, () => refresh())
                 if (value === 'export') setView('transfer')
+                if (value === 'receive') setReceiving(true)
               }}
             >
-              <MenuTrigger aria-label="Environment actions"><MoreIcon /></MenuTrigger>
+              <MenuTrigger ref={environmentMenu} aria-label="Environment actions"><MoreIcon /></MenuTrigger>
               <MenuContent align="end">
+                <MenuItem value="receive">Receive a link…</MenuItem>
                 <MenuItem value="export">Import or export…</MenuItem>
                 <MenuSeparator />
                 <MenuItem value="remove" className="danger">Remove environment…</MenuItem>
               </MenuContent>
             </Menu>
+            <Button ref={shareEnvironmentButton} disabled={activeCount === 0}
+              onClick={() => setSharing({ ...selection, all: true, count: activeCount })}>
+              <LinkIcon />Share environment
+            </Button>
             <Button data-variant="solid" onClick={() => setEditing({ mode: 'add' })}><PlusIcon />Add secret</Button>
           </>
         }
@@ -163,10 +187,16 @@ export function SecretsView() {
             <Switch checked={showRemoved} onCheckedChange={setShowRemoved}><SwitchThumb /></Switch>
             Show removed
           </label>
-          {someChecked && (
-            <Button data-variant="destructive" onClick={() => remove([...checked])}>
-              <TrashIcon />Remove {checked.size}
-            </Button>
+          {selectedNames.length > 0 && (
+            <div className="selection-bar" role="group" aria-label={`${selectedNames.length} selected`}>
+              <Button ref={shareSelectedButton} onClick={() => setSharing({ ...selection, names: selectedNames })}>
+                <LinkIcon />Share selected ({selectedNames.length})
+              </Button>
+              <Button data-variant="destructive" onClick={() => remove(selectedNames)}>
+                <TrashIcon />Remove {selectedNames.length}
+              </Button>
+              <Button onClick={() => setChecked(new Set())}>Clear selection</Button>
+            </div>
           )}
           <PromptStatus waiting={waiting} className="grow" />
         </div>
@@ -251,13 +281,15 @@ export function SecretsView() {
                           </Tooltip>
                           <Menu
                             onAction={(value) => {
+                              if (value === 'share') setSharing({ ...selection, name: secret.name })
                               if (value === 'update') setEditing({ mode: 'update', name: secret.name })
                               if (value === 'rename') setRenaming(secret.name)
                               if (value === 'remove') return remove([secret.name])
                             }}
                           >
-                            <MenuTrigger className="icon-button ghost" aria-label={`More actions for ${secret.name}`}><MoreIcon /></MenuTrigger>
+                            <MenuTrigger className="icon-button ghost" data-secret-menu={secret.name} aria-label={`More actions for ${secret.name}`}><MoreIcon /></MenuTrigger>
                             <MenuContent align="end">
+                              <MenuItem value="share">Share…</MenuItem>
                               <MenuItem value="update">Replace value…</MenuItem>
                               <MenuItem value="rename">Rename…</MenuItem>
                               <MenuSeparator />
@@ -275,6 +307,24 @@ export function SecretsView() {
         )}
       </Panel>
 
+      {sharing && (
+        <ShareDialog
+          target={sharing}
+          onClose={() => setSharing(null)}
+          finalFocus={() => {
+            if ('name' in sharing) return document.querySelector<HTMLElement>(`[data-secret-menu="${CSS.escape(sharing.name)}"]`)
+            return ('all' in sharing ? shareEnvironmentButton : shareSelectedButton).current
+          }}
+        />
+      )}
+      {receiving && (
+        <ReceiveDialog
+          target={selection}
+          onClose={() => setReceiving(false)}
+          onSaved={afterChange}
+          finalFocus={() => environmentMenu.current}
+        />
+      )}
       <SecretDialog target={editing} selection={selection} onClose={() => setEditing(null)} onSaved={afterChange} />
       <RenameDialog name={renaming} selection={selection} onClose={() => setRenaming(null)} onSaved={afterChange} />
     </div>

@@ -1,0 +1,23 @@
+[
+  {
+    "id": "BAQEBAQEBAQEBAQEBAQEBA",
+    "key": "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M",
+    "password": "7KQM-4X29-PRT3",
+    "nonce": "k5OTk5OTk5OTk5OT",
+    "secrets": [
+      {
+        "name": "API_KEY",
+        "value": "Y2zDqSDml6XmnKzoqp4="
+      },
+      {
+        "name": "BINARY",
+        "value": "AP8Q"
+      }
+    ],
+    "title": "default/prod",
+    "note": "Use once — 本番",
+    "claim": "ghBicJfz_DA9fK3B3Wf7P4NQYhWkUlb7ER5k7Ee3sKk",
+    "link_auth": "-FyD372lrLOsLgTpJ9KJm5AY6TN1SjhEbVw7fkHZoOg",
+    "blob": "k5OTk5OTk5OTk5OTGuHGZavcE3-6Y7Rjw8hBTrCToP7RcwaHMzXpc3slWv8FMcadFppbLJ7VnQGYeVzUkFzQ4bcROw2olWdQUy0nkDy4Sss1az90pqc75mMZywwiLF6_xePkMcjIgk5ibrmo9u1TT0sWfZddZP_BETR-FGGCR-egzd2gYMjzq4r0mozI1eX0iSMSuf5p9lKez4FKRjBWPmcmdjERJEhXoZbUR3RbdM6MiP2Jzlg"
+  }
+]

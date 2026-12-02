@@ -570,3 +570,79 @@ func TestRevealAuditFailClosed(t *testing.T) {
 		t.Fatalf("reveal events kept: %+v", evs)
 	}
 }
+
+func TestRevealForcedAlwaysPromptsDuringTimedUnlock(t *testing.T) {
+	v, a, _, _, env := unlockTest(t)
+	env = policy(t, v, env, "30m")
+	if _, err := v.Unlock(env, ""); err != nil {
+		t.Fatal(err)
+	}
+	before := len(a.Reasons)
+	if _, err := v.Reveal(env, []string{"A"}, "show"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Reasons) != before {
+		t.Fatal("normal reveal prompted while unlocked")
+	}
+	for range 2 {
+		values, err := v.RevealForced(env, []string{"A"}, "share")
+		if err != nil || string(values["A"]) != "value-A" {
+			t.Fatal(values, err)
+		}
+		before++
+		if len(a.Reasons) != before || !strings.Contains(a.Reasons[before-1], "share secret") {
+			t.Fatal(a.Reasons)
+		}
+	}
+	a.Err = auth.ErrCanceled
+	if values, err := v.RevealForced(env, []string{"A"}, "share"); !errors.Is(err, auth.ErrCanceled) || values != nil {
+		t.Fatal("fresh auth cancellation did not fail closed", values, err)
+	}
+}
+
+func TestRevealForcedMultipleAndWholeEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name, purpose, reason string
+		names                 []string
+	}{
+		{"named", "share", "share 2 secrets from default/default", []string{"A", "B"}},
+		{"all", "share", "share all secrets from default/default", nil},
+		{"all-ui", "ui-share", "share all secrets from default/default", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, a, _, _, env := unlockTest(t)
+			env = policy(t, v, env, "30m")
+			if _, err := v.Unlock(env, ""); err != nil {
+				t.Fatal(err)
+			}
+			a.Reasons = nil
+			values, err := v.RevealForced(env, tc.names, tc.purpose)
+			if err != nil || len(values) != 2 || string(values["A"]) != "value-A" || string(values["B"]) != "value-B" {
+				t.Fatalf("values = %q, err = %v", values, err)
+			}
+			if !reflect.DeepEqual(a.Reasons, []string{tc.reason}) {
+				t.Fatalf("auth reasons = %q", a.Reasons)
+			}
+			// Fresh auth must still fail closed after a successful forced reveal.
+			a.Err = auth.ErrCanceled
+			if values, err := v.RevealForced(env, tc.names, tc.purpose); values != nil || !errors.Is(err, auth.ErrCanceled) {
+				t.Fatalf("canceled forced reveal = %q, %v", values, err)
+			}
+		})
+	}
+}
+
+func TestRevealForcedEmptyEnvironmentDoesNotPrompt(t *testing.T) {
+	v, a, _ := newTest(t)
+	env, err := v.Resolve("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Err = auth.ErrCanceled // An unnecessary prompt would fail the call.
+	for _, names := range [][]string{nil, {}} {
+		values, err := v.RevealForced(env, names, "share")
+		if err != nil || values == nil || len(values) != 0 || len(a.Reasons) != 0 {
+			t.Fatalf("empty environment = %q, %v; prompts = %q", values, err, a.Reasons)
+		}
+	}
+}

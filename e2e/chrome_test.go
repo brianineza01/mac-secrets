@@ -214,7 +214,24 @@ type chromeSession struct {
 	stop func()
 }
 
+func startChrome(t *testing.T, chrome string) *ws {
+	t.Helper()
+	s := startChromeSession(t, chrome)
+	t.Cleanup(s.stop)
+	return s.conn
+}
+
 func openChrome(t *testing.T, chrome, url string) *chromeSession {
+	t.Helper()
+	s := startChromeSession(t, chrome)
+	if _, err := s.conn.call("Page.navigate", map[string]any{"url": url}); err != nil {
+		s.stop()
+		t.Fatal(err)
+	}
+	return s
+}
+
+func startChromeSession(t *testing.T, chrome string) *chromeSession {
 	t.Helper()
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -281,7 +298,6 @@ func openChrome(t *testing.T, chrome, url string) *chromeSession {
 	}{
 		{"Page.enable", nil},
 		{"Emulation.setDeviceMetricsOverride", map[string]any{"width": 1400, "height": 900, "deviceScaleFactor": 1, "mobile": false}},
-		{"Page.navigate", map[string]any{"url": url}},
 	} {
 		if _, err := conn.call(step.method, step.params); err != nil {
 			conn.conn.Close()
@@ -319,22 +335,27 @@ func (s *chromeSession) clickNav(nav string) {
 
 func (s *chromeSession) screenshot(png string) {
 	s.t.Helper()
-	res, err := s.conn.call("Page.captureScreenshot", map[string]any{"format": "png"})
+	saveChromeScreenshot(s.t, s.conn, png)
+}
+
+func saveChromeScreenshot(t *testing.T, conn *ws, png string) {
+	t.Helper()
+	res, err := conn.call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
-		s.t.Fatal(err)
+		t.Fatal(err)
 	}
 	var shot struct {
 		Data string `json:"data"`
 	}
 	if err := json.Unmarshal(res, &shot); err != nil {
-		s.t.Fatal(err)
+		t.Fatal(err)
 	}
 	b, err := base64.StdEncoding.DecodeString(shot.Data)
 	if err != nil || len(b) < 5000 {
-		s.t.Fatalf("screenshot data: %d bytes, %v", len(b), err)
+		t.Fatalf("screenshot data: %d bytes, %v", len(b), err)
 	}
 	if err := os.WriteFile(png, b, 0600); err != nil {
-		s.t.Fatal(err)
+		t.Fatal(err)
 	}
 }
 

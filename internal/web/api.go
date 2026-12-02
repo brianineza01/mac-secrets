@@ -106,7 +106,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := s.vault
 	switch r.Method + " " + r.URL.Path {
 	case "GET /api/session":
-		return map[string]any{"csrf_token": s.csrf, "clear_after": s.config.ClearAfter.String()}, nil
+		return map[string]any{"csrf_token": s.csrf, "clear_after": s.config.ClearAfter.String(), "share_tunnel": s.config.ShareTunnel}, nil
 	case "GET /api/status":
 		id, err := v.KeyID()
 		if err != nil {
@@ -182,7 +182,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 			count += e.SecretCount
 		}
 		if count > 0 && !req.Force {
-			return nil, &httpError{409, "project still holds secrets; enable force to remove them too"}
+			return nil, &httpError{status: 409, message: "project still holds secrets; enable force to remove them too"}
 		}
 		return map[string]bool{"ok": true}, v.RemoveProject(req.Name)
 	case "GET /api/environments":
@@ -279,7 +279,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, err
 		}
 		if e.SecretCount > 0 && !req.Force {
-			return nil, &httpError{409, "environment still holds secrets; enable force to remove them too"}
+			return nil, &httpError{status: 409, message: "environment still holds secrets; enable force to remove them too"}
 		}
 		return map[string]bool{"ok": true}, v.RemoveEnv(e.Project, e.Name)
 	case "GET /api/secrets":
@@ -496,9 +496,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		value, err := generated(req.Charset, req.Length)
 		return map[string]string{"value": value}, err
+	case "GET /api/shares", "POST /api/shares", "DELETE /api/shares":
+		return s.shares(r)
 	}
 	// A sensitive route cannot accidentally fall through to a GET handler.
-	return nil, &httpError{http.StatusMethodNotAllowed, "unknown endpoint or method"}
+	return nil, &httpError{status: http.StatusMethodNotAllowed, message: "unknown endpoint or method"}
 }
 func nonnull(s []string) []string {
 	if s == nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/clipboard"
 	"github.com/brianineza/mac-secrets/internal/keychain"
+	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
@@ -53,6 +54,8 @@ type App struct {
 	LookPath             func(string) (string, error)
 	Exec                 func(path string, argv, env []string) error
 	OpenBrowser          func(string) error
+	NewTunnel            func(kind string) (oneshot.Tunnel, error)
+	KeepAwake            func() func()
 
 	Auth auth.Authenticator
 	Keys keychain.Store
@@ -87,6 +90,7 @@ func NewApp() *App {
 		LookPath:             exec.LookPath,
 		Exec:                 syscall.Exec,
 		OpenBrowser:          openBrowser,
+		KeepAwake:            keepShareAwake,
 		Auth:                 auth.New(),
 		Keys:                 keychain.New(),
 	}

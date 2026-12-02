@@ -51,7 +51,7 @@ Listing names, hints and history never prompts.`,
 		&cobra.Group{ID: "context", Title: "Projects and environments:"},
 	)
 	for _, c := range []*cobra.Command{
-		app.addCmd(), app.updateCmd(), app.setCmd(), app.showCmd(), app.cpCmd(),
+		app.addCmd(), app.updateCmd(), app.setCmd(), app.showCmd(), app.cpCmd(), app.shareCmd(), app.receiveCmd(),
 		app.rmCmd(), app.renameCmd(), app.lsCmd(), app.historyCmd(), app.exportCmd(), app.importCmd(), app.runCmd(),
 		app.generateCmd(), app.shellCmd(), app.hookCmd(), app.injectCmd(), app.ejectCmd(),
 	} {

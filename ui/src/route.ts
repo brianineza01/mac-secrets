@@ -1,8 +1,8 @@
 import type { Selection } from './api'
 
-export type View = 'secrets' | 'transfer' | 'activity' | 'generate' | 'vault'
+export type View = 'secrets' | 'shares' | 'transfer' | 'activity' | 'generate' | 'vault'
 
-const VIEWS: View[] = ['secrets', 'transfer', 'activity', 'generate', 'vault']
+const VIEWS: View[] = ['secrets', 'shares', 'transfer', 'activity', 'generate', 'vault']
 
 export type Route = Selection & { view: View }
 
