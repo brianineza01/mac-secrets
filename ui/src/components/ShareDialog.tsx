@@ -41,7 +41,7 @@ function ExpiryCountdown({ expiresAt }: { expiresAt: string }) {
   const remaining = hours ? `${hours}:${clock.padStart(5, '0')}` : clock
 
   return (
-    <p className="share-expiry">
+    <p className="msc-expiry">
       <ClockIcon />
       <span>Closes in <time dateTime={expiresAt}>{remaining}</time> or once opened.</span>
     </p>
@@ -50,8 +50,8 @@ function ExpiryCountdown({ expiresAt }: { expiresAt: string }) {
 
 function CopyRow({ kind, value }: { kind: 'link' | 'password'; value: string }) {
   return (
-    <div className="share-copy-row">
-      <code className="share-copy-value" data-agent-hidden>{value}</code>
+    <div className="msc-copy-row">
+      <code className="msc-copy-value" data-agent-hidden>{value}</code>
       <ShareCopy kind={kind} value={value} />
     </div>
   )
@@ -146,11 +146,11 @@ export function ShareDialog({ target, onClose, finalFocus }: {
       else onClose()
     }}>
       <DialogBackdrop />
-      <DialogContent className="form-dialog wide share-dialog" initialFocus=".share-expiry-trigger" finalFocus={finalFocus}>
+      <DialogContent className="form-dialog wide msc-dialog" initialFocus=".msc-expiry-trigger" finalFocus={finalFocus}>
         <header className="dialog-head">
           <span className="dialog-icon"><LinkIcon /></span>
           <div>
-            <DialogTitle className="share-dialog-title" ref={title} tabIndex={-1}>{heading}</DialogTitle>
+            <DialogTitle className="msc-dialog-title" ref={title} tabIndex={-1}>{heading}</DialogTitle>
             <DialogDescription>{description}</DialogDescription>
           </div>
         </header>
@@ -162,7 +162,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
             <Field>
               <FieldLabel>Expires after</FieldLabel>
               <Select items={EXPIRIES} value={expires} onValueChange={(next) => next && setExpires(String(next))} disabled={pending}>
-                <SelectTrigger className="share-expiry-trigger"><SelectValue /></SelectTrigger>
+                <SelectTrigger className="msc-expiry-trigger"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {EXPIRIES.map(({ value, label }) => (
                     <SelectItem key={value} value={value}>{label}<SelectItemIndicator /></SelectItem>
@@ -260,7 +260,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
 
 function TrustNote() {
   return (
-    <p className="share-trust note">
+    <p className="msc-trust note">
       Anyone can open this link directly in a browser — no mac-secrets needed. Recipients who use mac-secrets can also import it with <strong>Receive a link</strong> or <code>{"mac-secrets receive '<link>'"}</code>.
     </p>
   )

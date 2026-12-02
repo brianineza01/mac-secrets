@@ -22,6 +22,12 @@ export default defineConfig({
     modulePreload: { polyfill: false },
     rolldownOptions: {
       input: fileURLToPath(new URL('./share.html', import.meta.url)),
+      // Content blockers match "share" in asset URLs, so the recipient bundle avoids the word.
+      output: {
+        entryFileNames: 'assets/entry-[hash].js',
+        chunkFileNames: 'assets/chunk-[hash].js',
+        assetFileNames: 'assets/asset-[hash][extname]',
+      },
     },
   },
 })

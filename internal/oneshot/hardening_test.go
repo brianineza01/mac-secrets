@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -900,5 +902,46 @@ func TestCloudflaredKilledWhenParentPipeCloses(t *testing.T) {
 	}
 	if _, err := os.Stat(ep.config); !os.IsNotExist(err) {
 		t.Fatalf("temp cloudflared config leaked: %v", err)
+	}
+}
+
+// Content blockers hide elements by class or id (.share-button, .share-toolbar,
+// .share-message, .share-footer) and drop requests by URL, so the recipient
+// page must not use those words, or the secret becomes unreachable.
+func TestRecipientPageAvoidsBlockerPatterns(t *testing.T) {
+	blocked := regexp.MustCompile(`share-[a-z]|share[-_.][a-z0-9_-]*\.(js|css)|(social|promo|banner|popup|widget)-[a-z]`)
+	files := 0
+	err := fs.WalkDir(Page(), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		files++
+		if blocked.MatchString(name) {
+			t.Errorf("recipient asset path %q matches a content-blocker pattern", name)
+		}
+		if strings.HasSuffix(name, ".svg") {
+			return nil
+		}
+		data, err := fs.ReadFile(Page(), name)
+		if err != nil {
+			return err
+		}
+		if match := blocked.Find(data); match != nil {
+			t.Errorf("%s contains content-blocker pattern %q", name, match)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files < 3 {
+		t.Fatalf("recipient page has %d files, want index.html and its assets", files)
+	}
+	index, err := fs.ReadFile(Page(), "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(index, []byte("/assets/entry-")) {
+		t.Errorf("index.html does not reference the neutral entry asset:\n%s", index)
 	}
 }

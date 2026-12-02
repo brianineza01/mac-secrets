@@ -1,5 +1,6 @@
 import { Button } from '@ui-sdk/react/button'
-import { useState } from 'react'
+import { useId, useState } from 'react'
+import { CopyIcon, DownloadIcon, EyeIcon } from '../icons'
 import { formatDotenv, isExportable, isValidEnvKey, toBase64 } from './crypto'
 import type { OpenedSecret, Payload } from './crypto'
 import { isBundle, secretCount } from './payload'
@@ -21,13 +22,12 @@ function saveFile(name: string, data: BlobPart, type: string) {
 
 const fileSlug = (text: string) => text.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|-+$/g, '')
 
-function ClosureNotice({ closure, plural }: { closure: Closure; plural: boolean }) {
-  const what = plural ? 'the values' : 'the value'
+function ClosureNotice({ closure }: { closure: Closure }) {
   return (
-    <p className="share-closed" role="status">
-      {closure === 'pending' && 'Closing this link…'}
-      {closure === 'closed' && `This link has been used and is now closed. Copy ${what} before leaving.`}
-      {closure === 'unconfirmed' && `${plural ? 'Secrets' : 'Secret'} revealed. Could not confirm the link was closed with the sender; it will close automatically shortly. Copy ${what} before leaving.`}
+    <p className="msr-closed" role="status">
+      {closure === 'pending' && 'Closing link…'}
+      {closure === 'closed' && 'Link closed. Copy before leaving.'}
+      {closure === 'unconfirmed' && 'Link closing. Copy before leaving.'}
     </p>
   )
 }
@@ -35,14 +35,14 @@ function ClosureNotice({ closure, plural }: { closure: Closure; plural: boolean 
 function useCopy() {
   const [status, setStatus] = useState('')
 
-  async function copy(text: string, what: string, hidden: boolean) {
+  async function copy(text: string, hidden: boolean) {
     try {
       await navigator.clipboard.writeText(text)
-      setStatus(`Copied ${what} to clipboard.`)
+      setStatus('Copied.')
     } catch {
       setStatus(hidden
-        ? `Could not copy ${what}. Show it to copy it manually.`
-        : `Could not copy ${what}. Select the text to copy it manually.`)
+        ? 'Could not copy. Show and copy manually.'
+        : 'Could not copy. Copy manually.')
     }
   }
 
@@ -56,10 +56,10 @@ function SingleSecret({ payload, closure }: { payload: Payload; closure: Closure
   const value = displayValue(secret)
 
   return (
-    <div className="share-result">
-      {payload.note && <p className="share-message share-note">{payload.note}</p>}
-      <div className="share-value">
-        <p className="share-value-label">{secret.binary ? 'Value (Base64)' : 'Value'}</p>
+    <div className="msr-result">
+      {payload.note && <p className="msr-note">{payload.note}</p>}
+      <div className="msr-value">
+        {secret.binary && <p className="msr-value-label">Base64</p>}
         <pre id="secret-value" data-agent-secret>
           {shown ? value : (
             <>
@@ -69,44 +69,44 @@ function SingleSecret({ payload, closure }: { payload: Payload; closure: Closure
           )}
         </pre>
       </div>
-      <div className="share-actions">
-        <Button className="share-button" aria-controls="secret-value" onClick={() => setShown((visible) => !visible)}>
-          {shown ? 'Hide' : 'Show'}
+      <div className="msr-actions">
+        <Button className="msr-btn" aria-controls="secret-value" onClick={() => setShown((visible) => !visible)}>
+          <EyeIcon /><span>{shown ? 'Hide' : 'Show'}</span>
         </Button>
-        <Button className="share-button primary" onClick={() => copy(value, 'the value', !shown)}>Copy</Button>
+        <Button className="msr-btn" data-variant="solid" onClick={() => copy(value, !shown)}><CopyIcon /><span>Copy</span></Button>
       </div>
-      <p className="share-copy-status" role="status">{status}</p>
-      <ClosureNotice closure={closure} plural={false} />
+      <p className="msr-copy-status" role="status">{status}</p>
+      <ClosureNotice closure={closure} />
     </div>
   )
 }
 
-function SecretRow({ secret, shown, onToggle, copy }: {
+function SecretRow({ secret, valueId, shown, onToggle, copy }: {
   secret: OpenedSecret
+  valueId: string
   shown: boolean
   onToggle: () => void
-  copy: (text: string, what: string, hidden: boolean) => void
+  copy: (text: string, hidden: boolean) => void
 }) {
   const value = displayValue(secret)
-  const valueId = 'secret-' + secret.name
   const [status, setStatus] = useState('')
 
   function download() {
     try {
       saveFile(`${fileSlug(secret.name) || 'secret'}.bin`, secret.bytes as BlobPart, 'application/octet-stream')
-      setStatus('Downloaded. The file is plaintext; delete it when you are done.')
+      setStatus('Downloaded.')
     } catch {
-      setStatus('Could not download. Copy the Base64 value instead.')
+      setStatus('Could not download.')
     }
   }
 
   return (
-    <li className="share-secret">
-      <div className="share-secret-head">
-        <span className="share-secret-name">{secret.name}</span>
-        {secret.binary && <span className="share-badge">Binary · {secret.bytes.length} bytes</span>}
+    <li className="msr-secret">
+      <div className="msr-secret-head">
+        <span className="msr-secret-name">{secret.name}</span>
+        {secret.binary && <span className="msr-badge">Binary</span>}
       </div>
-      <pre id={valueId} className="share-secret-value" data-agent-secret>
+      <pre id={valueId} className="msr-secret-value" data-agent-secret>
         {shown ? (value || '(empty)') : (
           <>
             <span aria-hidden="true">{MASK}</span>
@@ -114,19 +114,19 @@ function SecretRow({ secret, shown, onToggle, copy }: {
           </>
         )}
       </pre>
-      <div className="share-secret-actions">
-        <Button className="share-button small" aria-controls={valueId} aria-label={`${shown ? 'Hide' : 'Show'} ${secret.name}`} onClick={onToggle}>
-          {shown ? 'Hide' : 'Show'}
+      <div className="msr-secret-actions">
+        <Button className="msr-btn small" aria-controls={valueId} aria-label={`${shown ? 'Hide' : 'Show'} ${secret.name}`} onClick={onToggle}>
+          <EyeIcon /><span>{shown ? 'Hide' : 'Show'}</span>
         </Button>
-        <Button className="share-button small" aria-label={`Copy ${secret.binary ? 'Base64 of ' : ''}${secret.name}`}
-          onClick={() => copy(value, secret.name, !shown)}>
-          {secret.binary ? 'Copy Base64' : 'Copy'}
+        <Button className="msr-btn small" aria-label={`Copy ${secret.binary ? 'Base64 of ' : ''}${secret.name}`}
+          onClick={() => copy(value, !shown)}>
+          <CopyIcon /><span>{secret.binary ? 'Copy Base64' : 'Copy'}</span>
         </Button>
         {secret.binary && (
-          <Button className="share-button small" aria-label={`Download ${secret.name} as .bin`} onClick={download}>Download .bin</Button>
+          <Button className="msr-btn small" aria-label={`Download ${secret.name} as .bin`} onClick={download}><DownloadIcon /><span>Download .bin</span></Button>
         )}
       </div>
-      {status && <p className="share-copy-status" role="status">{status}</p>}
+      {status && <p className="msr-copy-status" role="status">{status}</p>}
     </li>
   )
 }
@@ -134,7 +134,9 @@ function SecretRow({ secret, shown, onToggle, copy }: {
 function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
   const [shown, setShown] = useState<ReadonlySet<string>>(new Set())
   const { status, copy, setStatus } = useCopy()
+  const idPrefix = useId()
   const { secrets } = payload
+  const valueIds = secrets.map((_, index) => `${idPrefix}-v-${index}`)
   const allShown = secrets.every((secret) => shown.has(secret.name))
   const textCount = secrets.filter((secret) => !secret.binary).length
   const binaryCount = secrets.length - textCount
@@ -152,45 +154,45 @@ function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
   function downloadDotenv() {
     try {
       saveFile(`${fileSlug(payload.title ?? '') || 'secrets'}.env`, formatDotenv(secrets), 'text/plain')
-      setStatus('Downloaded. The file is plaintext; delete it when you are done.')
+      setStatus('Downloaded.')
     } catch {
-      setStatus('Could not download. Copy the values instead.')
+      setStatus('Could not download.')
     }
   }
 
   return (
-    <div className="share-result">
-      <p className="share-bundle-count"><span className="share-badge">{secretCount(secrets.length)}</span></p>
-      {payload.note && <p className="share-message share-note">{payload.note}</p>}
-      <div className="share-toolbar">
-        <Button className="share-button small" aria-controls={secrets.map((secret) => 'secret-' + secret.name).join(' ')}
+    <div className="msr-result">
+      <p className="msr-bundle-count"><span className="msr-badge">{secretCount(secrets.length)}</span></p>
+      {payload.note && <p className="msr-note">{payload.note}</p>}
+      <div className="msr-toolbar">
+        <Button className="msr-btn small" aria-controls={valueIds.join(' ')}
           onClick={() => setShown(allShown ? new Set() : new Set(secrets.map((secret) => secret.name)))}>
-          {allShown ? 'Hide all' : 'Reveal all'}
+          <EyeIcon /><span>{allShown ? 'Hide all' : 'Reveal all'}</span>
         </Button>
         {exportableCount > 0 && (
           <>
-            <Button className="share-button small primary" onClick={() => copy(formatDotenv(secrets), 'all values as .env', !allShown)}>Copy all (.env)</Button>
-            <Button className="share-button small" onClick={downloadDotenv}>Download .env</Button>
+            <Button className="msr-btn small" data-variant="solid" onClick={() => copy(formatDotenv(secrets), !allShown)}><CopyIcon /><span>Copy all (.env)</span></Button>
+            <Button className="msr-btn small" onClick={downloadDotenv}><DownloadIcon /><span>Download .env</span></Button>
           </>
         )}
       </div>
       {binaryCount > 0 && textCount > 0 && (
-        <p className="share-hint">
-          {secretCount(binaryCount)} {binaryCount === 1 ? 'is' : 'are'} binary and not included in .env. Copy or download {binaryCount === 1 ? 'it' : 'them'} from the list.
+        <p className="msr-hint">
+          Binary secrets aren’t included in .env.
         </p>
       )}
       {invalidKeys.length > 0 && (
-        <p className="share-hint">
-          {invalidKeys.length === 1 ? 'This name is' : 'These names are'} not valid .env keys, so {invalidKeys.length === 1 ? 'it is' : 'they are'} left out of the .env export: {invalidKeys.join(', ')}. Show or copy {invalidKeys.length === 1 ? 'it' : 'them'} from the list.
+        <p className="msr-hint">
+          Skipped in .env: {invalidKeys.join(', ')}
         </p>
       )}
-      <ul className="share-secrets">
-        {secrets.map((secret) => (
-          <SecretRow key={secret.name} secret={secret} shown={shown.has(secret.name)} onToggle={() => toggle(secret.name)} copy={copy} />
+      <ul className="msr-secrets">
+        {secrets.map((secret, index) => (
+          <SecretRow key={secret.name} secret={secret} valueId={valueIds[index]} shown={shown.has(secret.name)} onToggle={() => toggle(secret.name)} copy={copy} />
         ))}
       </ul>
-      <p className="share-copy-status" role="status">{status}</p>
-      <ClosureNotice closure={closure} plural />
+      <p className="msr-copy-status" role="status">{status}</p>
+      <ClosureNotice closure={closure} />
     </div>
   )
 }

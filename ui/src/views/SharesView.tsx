@@ -31,7 +31,7 @@ export function SharesView() {
           </div>
         )}
         {shares.length > 0 ? (
-          <ul className="shares-list">
+          <ul className="msc-list">
             {shares.map((share) => <ShareRow key={share.id} share={share} />)}
           </ul>
         ) : !error && (
@@ -60,12 +60,12 @@ function ShareRow({ share }: { share: ShareStatus }) {
   const preview = bundle && names?.length ? previewNames(names) : ''
 
   return (
-    <li className="share-list-row">
-      <div className="share-list-detail">
+    <li className="msc-list-row">
+      <div className="msc-list-detail">
         <h2 className={bundle ? undefined : 'mono'}>{name}</h2>
         <p className="muted">{project}/{env}</p>
-        {preview && <p className="share-names mono">{preview}</p>}
-        <div className="share-times">
+        {preview && <p className="msc-names mono">{preview}</p>}
+        <div className="msc-times">
           <span>Created <time dateTime={created_at} title={formatDate(created_at)}>{relativeTime(created_at)}</time></span>
           {state === 'live' && expires_at && (
             <span>Expires <time dateTime={expires_at} title={formatDate(expires_at)}>{relativeTime(expires_at, 'soon')}</time></span>
@@ -75,12 +75,12 @@ function ShareRow({ share }: { share: ShareStatus }) {
           )}
         </div>
       </div>
-      <div className="share-list-status">
+      <div className="msc-list-status">
         <ShareChips share={share} canceling={canceling} />
         {state === 'closed' && <p className="muted">{shareOutcome(share).message}</p>}
       </div>
       {state !== 'closed' && (
-        <div className="row share-list-actions">
+        <div className="row msc-list-actions">
           {state === 'live' && url && <ShareCopy kind="link" value={url} context={context} disabled={canceling} />}
           {state === 'live' && password && <ShareCopy kind="password" value={password} context={context} disabled={canceling} />}
           <Button data-variant="destructive" onClick={cancel} disabled={canceling} aria-description={context}

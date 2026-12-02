@@ -9,7 +9,7 @@ export function ShareChips({ share, canceling = false }: { share: ShareStatus; c
   const outcome = shareOutcome(share)
 
   return (
-    <div className="share-chips" role="status">
+    <div className="msc-chips" role="status">
       {share.state === 'closed' ? (
         <span className={`badge ${outcome.tone}`}>{outcome.label}</span>
       ) : canceling ? (

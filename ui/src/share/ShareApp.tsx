@@ -3,6 +3,8 @@ import { Field, FieldLabel } from '@ui-sdk/react/field'
 import { Input } from '@ui-sdk/react/input'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
+import { Backdrop } from '../components/Backdrop'
+import { EyeIcon, LockIcon, RefreshIcon } from '../icons'
 import { claimToken, deriveKeys, linkAuthToken, newClientId, normalizePassword, openBlob } from './crypto'
 import type { Payload } from './crypto'
 import { revealedTitle } from './payload'
@@ -24,8 +26,8 @@ type ShareState =
 
 type ApiFailure = { error?: string; code?: string; attempts_left?: number; burned?: boolean }
 
-const UNREACHABLE = 'Could not reach the share. Check your connection and try again.'
-const BLOCKED = 'The request did not reach the share. Try again in a moment.'
+const UNREACHABLE = 'Check your connection and try again.'
+const BLOCKED = 'Could not reach the link. Try again.'
 
 const relativeTime = new Intl.RelativeTimeFormat(undefined, { numeric: 'always' })
 
@@ -144,7 +146,7 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
     const { meta } = state
     const password = passwordInput.current?.value ?? ''
     if (meta.password && normalizePassword(password) === '') {
-      setError('Enter the password from the sender.')
+      setError('Enter the password.')
       passwordInput.current?.focus()
       return
     }
@@ -168,7 +170,7 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
       try {
         response = await postJson(base + '/claim', { link_auth: linkAuth, claim, client_id: clientId })
       } catch {
-        transient(UNREACHABLE + ' You can retry for a short time.')
+        transient(UNREACHABLE)
         return
       }
 
@@ -189,7 +191,7 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
         } else if (failure?.code === 'gone' || response.status === 404 || response.status === 410) {
           setState({ kind: 'gone' })
         } else if (response.status === 429) {
-          transient('Too many requests. Wait a few seconds and try again.')
+          transient('Too many requests. Try again shortly.')
         } else {
           transient(BLOCKED)
         }
@@ -215,40 +217,40 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
     }
   }
 
-  let title = 'One-shot share'
+  let title = 'Shared secret'
   let message = ''
   switch (state.kind) {
     case 'loading':
-      message = 'Checking this link…'
+      message = 'Loading…'
       break
     case 'incomplete':
-      title = 'This link is incomplete'
-      message = 'The key in this link is missing or incorrect. Ask the sender for the full link. Some apps cut off the part after #.'
+      title = 'Invalid link'
+      message = 'Ask the sender for the full link.'
       break
     case 'gone':
-      title = 'This link is unavailable'
-      message = 'This link has already been opened, has expired, or was cancelled.'
+      title = 'Link unavailable'
+      message = 'This link has already been used or expired.'
       break
     case 'claimed':
-      title = 'This link is being opened elsewhere'
-      message = 'Another browser or device already opened this link. Ask the sender for a new link if that wasn’t you.'
+      title = 'Link unavailable'
+      message = 'This link was already opened.'
       break
     case 'unreachable':
-      title = 'Could not check this link'
+      title = 'Could not connect'
       message = state.message
       break
     case 'destroyed':
-      title = 'This share was destroyed'
-      message = 'No attempts left. Ask the sender for a new link.'
+      title = 'Link unavailable'
+      message = 'Too many wrong passwords. Ask the sender for a new link.'
       break
     case 'unreadable':
-      title = 'Could not decrypt this share'
+      title = 'Could not open'
       message = 'Ask the sender for a new link.'
       break
     case 'ready':
       message = state.meta.password
-        ? 'Enter the password from the sender to open this share.'
-        : 'You can open this link once. Open it when you’re ready to copy the secret.'
+        ? ''
+        : 'This link can only be opened once.'
       break
     case 'revealed':
       title = revealedTitle(state.payload)
@@ -256,30 +258,32 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
   }
 
   return (
-    <main className="share-shell">
-      <header className="share-brand">
-        <img src="/favicon.svg" width="32" height="32" alt="" />
-        <span>mac-secrets</span>
+    <>
+    <Backdrop />
+    <main className="msr-shell">
+      <header className="msr-brand">
+        <span className="brand-mark"><LockIcon /></span>
+        <strong>mac-secrets</strong>
       </header>
 
-      <section className="share-card" aria-labelledby="share-title">
-        <h1 id="share-title" ref={heading} tabIndex={-1}>{title}</h1>
-        {message && <p className="share-message" role={state.kind === 'loading' ? 'status' : undefined}>{message}</p>}
+      <section className="msr-card" aria-labelledby="msr-title">
+        <h1 id="msr-title" className="msr-heading" ref={heading} tabIndex={-1}>{title}</h1>
+        {message && <p className="msr-message" role={state.kind === 'loading' ? 'status' : undefined}>{message}</p>}
 
         {state.kind === 'unreachable' && (
-          <div className="share-form">
-            <Button className="share-button primary" onClick={retryMeta}>Retry</Button>
+          <div className="msr-form">
+            <Button className="msr-btn" data-variant="solid" onClick={retryMeta}><RefreshIcon /><span>Retry</span></Button>
           </div>
         )}
 
         {state.kind === 'ready' && (
-          <form className="share-form" onSubmit={reveal}>
+          <form className="msr-form" onSubmit={reveal}>
             {state.meta.password && (
-              <Field className="share-field" invalid={wrongPassword || undefined}>
+              <Field className="msr-field" invalid={wrongPassword || undefined}>
                 <FieldLabel>Password</FieldLabel>
                 <Input
                   ref={passwordInput}
-                  className="share-input"
+                  className="msr-input"
                   type="password"
                   autoComplete="off"
                   spellCheck={false}
@@ -289,17 +293,19 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
                 />
               </Field>
             )}
-            <p className="share-error" role="alert">{error}</p>
+            <p className="msr-error" role="alert">{error}</p>
             <Button
-              className="share-button primary"
+              className="msr-btn"
+              data-variant="solid"
               type="submit"
               disabled={busy}
               focusableWhenDisabled
               data-agent-confirm="Open this one-shot share?"
             >
-              {busy ? 'Revealing…' : retryable ? 'Retry' : 'Reveal secret'}
+              {retryable && !busy ? <RefreshIcon /> : <EyeIcon />}
+              <span>{busy ? 'Revealing…' : retryable ? 'Retry' : 'Reveal secret'}</span>
             </Button>
-            <div className="share-meta">
+            <div className="msr-meta">
               <Expiry timestamp={state.meta.expires_at} />
               {state.meta.password && !wrongPassword && <span>{attemptCount(state.meta.attempts_left)}</span>}
             </div>
@@ -310,11 +316,7 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
         {state.kind === 'revealed' && <Revealed payload={state.payload} closure={state.closure} />}
       </section>
 
-      <footer className="share-footer">
-        The decryption key stays in the URL fragment (#) and is not sent in API requests. This page is served by the
-        sender’s tunnel host; for full end-to-end trust without relying on that host, open the link with{' '}
-        <code>mac-secrets receive</code>.
-      </footer>
     </main>
+    </>
   )
 }
