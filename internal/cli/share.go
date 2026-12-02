@@ -127,7 +127,7 @@ func (a *App) shareCmd() *cobra.Command {
 					payload.Secrets = append(payload.Secrets, oneshot.SecretItem{Name: name, Value: values[name]})
 				}
 				if all {
-					payload.Title = env.Path()
+					payload.Title = oneshot.TruncateTitle(env.Path())
 				}
 			}
 			sealed, err := oneshot.Seal(payload, !noPassword)
@@ -415,17 +415,13 @@ func (a *App) receiveCmd() *cobra.Command {
 					release()
 					return fmt.Errorf("not saved; secrets already exist in %s: %s; use --overwrite, a different -p/-e, or --as <new-name> for a single secret: %w", env.Path(), strings.Join(conflicts, ", "), store.ErrExists)
 				}
+				entries := make([]vault.ImportEntry, len(items))
 				for i, item := range items {
-					var saveErr error
-					if overwrite {
-						_, saveErr = v.Set(env, savedNames[i], item.Value, vault.Options{})
-					} else {
-						saveErr = v.Add(env, savedNames[i], item.Value, vault.Options{})
-					}
-					if saveErr != nil {
-						release()
-						return fmt.Errorf("not saved: %w", saveErr)
-					}
+					entries[i] = vault.ImportEntry{Name: savedNames[i], Value: item.Value}
+				}
+				if _, err := v.Import(env, entries, vault.ImportOptions{Overwrite: overwrite}); err != nil {
+					release()
+					return fmt.Errorf("not saved: %w", err)
 				}
 			} else {
 				output := payload.Value
@@ -461,7 +457,7 @@ func (a *App) receiveCmd() *cobra.Command {
 				}
 			}
 			if err := finish(claimed.Ack); err != nil {
-				return fmt.Errorf("received, but could not acknowledge the share: %w", err)
+				a.note("Received successfully, but closure confirmation could not be verified with the sender; the share will close automatically shortly")
 			}
 
 			if bundle {

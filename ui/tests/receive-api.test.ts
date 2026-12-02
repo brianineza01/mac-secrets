@@ -131,3 +131,21 @@ test('returns every secret of a revealed bundle', async (t) => {
   assert.equal(received.count, 2)
   assert.equal(received.secrets?.[1].value_base64, 'AP8Q')
 })
+
+test('keeps the conflicting names when an explicit save name is refused before claiming', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: 'secret already exists', code: 'conflict', conflicts: ['NEW_KEY'] }, { status: 409 }))
+
+  await assert.rejects(receiveShare({ link, password: '', save: true, project: 'demo', env: 'dev', name: 'NEW_KEY' }), (error) =>
+    error instanceof ApiError && error.status === 409 && error.code === 'conflict'
+    && JSON.stringify(error.conflicts) === JSON.stringify(['NEW_KEY']))
+})
+
+test('reports when the sender could not confirm the link was closed', async (t) => {
+  const result = { name: 'API_KEY', saved: false, value: 'sample value', ack_unconfirmed: true }
+  t.mock.method(globalThis, 'fetch', async () => Response.json(result))
+
+  const received = await receiveShare({ link, password: '', save: false })
+  assert.deepEqual(received, result)
+  assert.equal(received.ack_unconfirmed, true)
+})

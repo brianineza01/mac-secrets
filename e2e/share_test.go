@@ -714,7 +714,7 @@ func TestPShareBundleCLI(t *testing.T) {
 			strings.Contains(r.out+r.stderr, alphaVal) || strings.Contains(r.out+r.stderr, betaVal) {
 			t.Fatalf("overwrite receive: err=%v stdout=%q stderr=%q", r.err, r.out, r.stderr)
 		}
-		h.expectPrompts([]string{"receive", "--save", "--overwrite"}, before, h.entries(), 1, `update secret "BUNDLE_BETA" in `+inboxEnv)
+		h.expectPrompts([]string{"receive", "--save", "--overwrite"}, before, h.entries(), 1, "overwrite 1 secret in "+inboxEnv)
 		s.wait("")
 		stderr := s.stderr.String()
 		if !strings.Contains(stderr, "Sharing all 2 secrets from "+always) || strings.Contains(stderr, alphaVal) || strings.Contains(stderr, betaVal) ||

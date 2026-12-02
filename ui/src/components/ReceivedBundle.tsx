@@ -3,7 +3,7 @@ import { toast } from '@ui-sdk/react/toast'
 import { useId, useState } from 'react'
 import type { ReceiveSecretItem } from '../api'
 import { CopyIcon, DownloadIcon, EyeIcon } from '../icons'
-import { bytesFromBase64, formatDotenv } from '../share/crypto'
+import { bytesFromBase64, formatDotenv, isExportable, isValidEnvKey } from '../share/crypto'
 
 const isBinary = (item: ReceiveSecretItem) => item.binary === true
 const textOf = (item: ReceiveSecretItem) => isBinary(item) ? item.value_base64 ?? '' : item.value ?? ''
@@ -84,6 +84,8 @@ export function ReceivedBundle({ secrets }: { secrets: ReceiveSecretItem[] }) {
   const [shown, setShown] = useState<ReadonlySet<string>>(new Set())
   const items = secrets.map((item) => ({ name: item.name, value: isBinary(item) ? undefined : item.value ?? '', binary: isBinary(item) }))
   const textCount = items.filter((item) => !item.binary).length
+  const exportableCount = items.filter(isExportable).length
+  const invalidKeys = items.filter((item) => !item.binary && !isValidEnvKey(item.name)).map((item) => item.name)
   const allShown = secrets.length > 0 && secrets.every((item) => shown.has(item.name))
 
   function toggleOne(name: string) {
@@ -105,7 +107,7 @@ export function ReceivedBundle({ secrets }: { secrets: ReceiveSecretItem[] }) {
         <Button onClick={toggleAll} data-agent-confirm={allShown ? undefined : 'Show all received secrets in plaintext.'}>
           <EyeIcon /><span>{allShown ? 'Hide all' : 'Reveal all'}</span>
         </Button>
-        {textCount > 0 && (
+        {exportableCount > 0 && (
           <>
             <Button onClick={() => copyText(formatDotenv(items), 'all values as .env')}
               data-agent-confirm="Copy all received values as .env text to the clipboard.">
@@ -120,6 +122,11 @@ export function ReceivedBundle({ secrets }: { secrets: ReceiveSecretItem[] }) {
       </div>
       {textCount > 0 && textCount < items.length && (
         <p className="note">Binary secrets are left out of .env. Copy or download them below.</p>
+      )}
+      {invalidKeys.length > 0 && (
+        <p className="note">
+          Not valid .env keys, so left out of the .env export: <span className="mono">{invalidKeys.join(', ')}</span>. Show or copy {invalidKeys.length === 1 ? 'it' : 'them'} from the list below.
+        </p>
       )}
       <ul className="received-secrets">
         {secrets.map((item) => (

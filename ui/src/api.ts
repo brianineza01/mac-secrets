@@ -96,6 +96,8 @@ export type ReceiveResult = {
   count?: number
   saved_names?: string[]
   secrets?: ReceiveSecretItem[]
+  // The secret was received (and saved, if asked), but the sender could not confirm the link was closed.
+  ack_unconfirmed?: boolean
 } & ({ saved: true } & Selection | {
   saved: false
   value?: string
@@ -175,8 +177,9 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   return result as T
 }
 
-export const listShares = (signal?: AbortSignal) =>
-  api<ShareStatus[]>('shares', 'GET', undefined, signal)
+// Background polling is marked so the server does not count it as activity that keeps the UI open.
+export const listShares = (signal?: AbortSignal, { poll = false }: { poll?: boolean } = {}) =>
+  api<ShareStatus[]>(poll ? 'shares?poll=1' : 'shares', 'GET', undefined, signal)
 
 export const createShare = (options: CreateShare) =>
   api<ShareStatus>('shares', 'POST', options)

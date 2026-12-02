@@ -398,7 +398,23 @@ func validatePayload(p Payload) error {
 	return validatePayloadText(p)
 }
 
+// TruncateTitle bounds generated titles without splitting UTF-8 characters.
+func TruncateTitle(s string) string {
+	runes := []rune(s)
+	if len(runes) > MaxTitleRunes {
+		return string(runes[:MaxTitleRunes-1]) + "…"
+	}
+	return s
+}
+
 func validatePayloadText(p Payload) error {
+	for _, item := range p.Items() {
+		for _, r := range item.Name {
+			if r < 0x20 || r == 0x7f {
+				return errors.New("secret name contains control characters")
+			}
+		}
+	}
 	if !utf8.ValidString(p.Note) || utf8.RuneCountInString(p.Note) > MaxNoteRunes {
 		return errors.New("note exceeds 500 characters or is invalid UTF-8")
 	}

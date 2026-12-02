@@ -150,7 +150,7 @@ func (s *Server) shares(r *http.Request) (any, error) {
 	} else {
 		payload.Secrets = items
 		if req.All {
-			payload.Title = e.Path()
+			payload.Title = oneshot.TruncateTitle(e.Path())
 			labelName = fmt.Sprintf("All secrets (%d)", len(items))
 		} else {
 			labelName = fmt.Sprintf("%d secrets", len(items))

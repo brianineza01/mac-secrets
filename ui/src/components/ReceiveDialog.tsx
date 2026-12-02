@@ -15,6 +15,8 @@ import { ReceivedBundle } from './ReceivedBundle'
 type ReceiveError = {
   field: 'link' | 'password' | 'name' | 'conflict' | 'receive' | 'unavailable'
   message: string
+  // The link was claimed and then released again, as opposed to the save being refused before anything was claimed.
+  released?: boolean
 }
 
 const RELEASED_HINT = 'The link is still active: change the name or environment, or turn off saving, and try again.'
@@ -83,9 +85,9 @@ export function ReceiveDialog({ target, onClose, onSaved, finalFocus }: {
     const message = receiveMessage(error)
     const failure = error instanceof ApiError ? error : undefined
 
-    if (failure?.code === 'save_failed_released' && failure.conflicts?.length) {
+    if (failure?.status === 409 && failure.conflicts?.length && (failure.code === 'conflict' || failure.code === 'save_failed_released')) {
       setConflicts(failure.conflicts)
-      setError({ field: 'conflict', message })
+      setError({ field: 'conflict', message, released: failure.code === 'save_failed_released' })
     } else if (failure?.code === 'save_failed_released' || (failure && !failure.code && failure.status === 409)) {
       setError({ field: save ? 'name' : 'receive', message: `${message.replace(/[.\s]+$/, '')}. ${RELEASED_HINT}` })
       nameInput.current?.focus()
@@ -223,7 +225,8 @@ export function ReceiveDialog({ target, onClose, onSaved, finalFocus }: {
                     <Switch checked={save} readOnly={busy} onCheckedChange={(next) => {
                       setSave(next)
                       if (error?.field === 'name' || error?.field === 'conflict') setError(undefined)
-                      if (!next) setOverwrite(false)
+                      setOverwrite(false)
+                      setConflicts([])
                     }}><SwitchThumb /></Switch>
                   </Field>
                 ) : (
@@ -242,7 +245,10 @@ export function ReceiveDialog({ target, onClose, onSaved, finalFocus }: {
                       value={name}
                       onValueChange={(next) => {
                         setName(next)
-                        if (error?.field === 'name') setError(undefined)
+                        // Consent to overwrite applies to the name it was given for, not a different target.
+                        setOverwrite(false)
+                        setConflicts([])
+                        if (error?.field === 'name' || error?.field === 'conflict') setError(undefined)
                       }}
                       readOnly={busy}
                     />
@@ -254,7 +260,7 @@ export function ReceiveDialog({ target, onClose, onSaved, finalFocus }: {
                   <div className="stack tight receive-conflict">
                     {error?.field === 'conflict' && (
                       <p className="form-error" role="alert">
-                        {error.message.replace(/[.\s]+$/, '')}. The link is still active.
+                        {error.message.replace(/[.\s]+$/, '')}. {error.released ? 'The link is still active.' : 'Nothing was claimed yet.'}
                       </p>
                     )}
                     <p className="note">
@@ -304,6 +310,9 @@ function ReceivedSecret({ result, dismissBlocked }: { result: ReceiveResult; dis
   const binary = !result.saved && !bundle && result.binary === true
   const value = result.saved || bundle ? '' : binary ? result.value_base64 ?? '' : result.value ?? ''
   const label = binary ? 'Base64' : 'value'
+  const closure = result.ack_unconfirmed
+    ? 'Could not confirm link closure with the sender; it will close automatically shortly.'
+    : 'The link is closed.'
 
   async function copy() {
     try {
@@ -334,6 +343,9 @@ function ReceivedSecret({ result, dismissBlocked }: { result: ReceiveResult; dis
         <p className="form-error" role="alert">Couldn’t save the secret. The link is used up. {result.save_error}</p>
       )}
       {result.note && <p className="receive-note"><strong>Sender’s note</strong><br /><span data-agent-hidden>{result.note}</span></p>}
+      {result.saved && result.ack_unconfirmed && (
+        <p className="note" role="status">Saved, but could not confirm link closure with the sender; it will close automatically shortly.</p>
+      )}
       {result.saved && (result.saved_names?.length ?? 0) > 1 && (
         <ul className="saved-names" aria-label="Saved secrets">
           {result.saved_names!.map((saved) => <li key={saved} className="mono">{saved}</li>)}
@@ -342,7 +354,7 @@ function ReceivedSecret({ result, dismissBlocked }: { result: ReceiveResult; dis
       {!result.saved && bundle && (
         <>
           <ReceivedBundle secrets={result.secrets ?? []} />
-          <p className="note">The link is closed. These secrets are available until you close the dialog.</p>
+          <p className="note">{closure} These secrets are available until you close the dialog.</p>
           <p className={dismissBlocked ? 'form-error' : 'note'} role={dismissBlocked ? 'alert' : undefined}>
             {dismissBlocked
               ? 'Press Close and discard to dismiss. These secrets cannot be recovered once dismissed.'
@@ -358,7 +370,7 @@ function ReceivedSecret({ result, dismissBlocked }: { result: ReceiveResult; dis
           <pre id={valueId} className="reveal-value" tabIndex={showValue ? 0 : undefined} data-agent-hidden>
             {showValue ? value : <><span aria-hidden="true">••••••••••••</span><span className="visually-hidden">Value hidden</span></>}
           </pre>
-          <p className="note">The link is closed. This {binary ? 'secret' : 'value'} is available until you close the dialog.</p>
+          <p className="note">{closure} This {binary ? 'secret' : 'value'} is available until you close the dialog.</p>
           <p className={dismissBlocked ? 'form-error' : 'note'} role={dismissBlocked ? 'alert' : undefined}>
             {dismissBlocked
               ? 'Press Close and discard to dismiss. This secret cannot be recovered once dismissed.'

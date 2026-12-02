@@ -128,11 +128,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	// Also keep HTML (including the login redirect) out of browser caches.
 	h.Set("Cache-Control", "no-store")
-	s.activityMu.Lock()
-	s.active++
-	s.lastActivity = time.Now()
-	s.activityMu.Unlock()
-	defer func() { s.activityMu.Lock(); s.active--; s.lastActivity = time.Now(); s.activityMu.Unlock() }()
+	passivePoll := r.Method == http.MethodGet && r.URL.Path == "/api/shares" && r.URL.Query().Get("poll") == "1"
+	if !passivePoll {
+		s.activityMu.Lock()
+		s.active++
+		s.lastActivity = time.Now()
+		s.activityMu.Unlock()
+		defer func() { s.activityMu.Lock(); s.active--; s.lastActivity = time.Now(); s.activityMu.Unlock() }()
+	}
 	if r.Host != s.host && r.Host != s.localhost {
 		fail(w, http.StatusMisdirectedRequest, "invalid host")
 		return

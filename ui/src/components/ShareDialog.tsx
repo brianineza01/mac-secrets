@@ -110,7 +110,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
   const share = shares.find((item) => item.id === id)
   const phase = share?.state ?? (id ? 'missing' : 'options')
   const { cancel, canceling } = useCancelShare(id)
-  const noteTooLong = new TextEncoder().encode(note).length > 500
+  const noteTooLong = Array.from(note).length > 500
   const duration = expires === 'custom' ? parseShareExpiry(customExpiry) : expires
   const outcome = share?.state === 'closed' ? shareOutcome(share).message : ''
   const opening = phase === 'starting' && !canceling
@@ -200,9 +200,9 @@ export function ShareDialog({ target, onClose, finalFocus }: {
             )}
             <Field>
               <FieldLabel>Note to recipient (optional)</FieldLabel>
-              <Textarea rows={2} maxLength={500} value={note} onValueChange={setNote} disabled={pending} data-agent-secret />
+              <Textarea rows={2} value={note} onValueChange={setNote} disabled={pending} data-agent-secret />
               <FieldDescription>The note is encrypted with the secret.</FieldDescription>
-              {noteTooLong && <p className="form-error" role="alert">Shorten the note to 500 bytes or fewer.</p>}
+              {noteTooLong && <p className="form-error" role="alert">Shorten the note to 500 characters or fewer.</p>}
             </Field>
             {error && <p className="form-error" role="alert">{error}</p>}
             <PromptStatus waiting={waiting} />

@@ -59,6 +59,7 @@ func TestVectors(t *testing.T) {
 			{"", "API_KEY", "sk-test-123", ""},
 			{"7KQM-4X29-PRT3", "DATABASE_URL", "postgres://u:p@h/db?sslmode=require", "from myapp/prod"},
 			{"abcd efgh jkmn", "BINARY", "\x00\xff\x10 é", ""},
+			{"", "EMPTY", "", ""},
 		} {
 			id := b64.EncodeToString(bytes.Repeat([]byte{byte(i + 1)}, idBytes))
 			key := bytes.Repeat([]byte{byte(0x40 + i)}, keyBytes)
@@ -575,7 +576,15 @@ func fakeTunnel(t *testing.T, mode string) Cloudflared {
 		t.Fatal(err)
 	}
 	return Cloudflared{args: []string{"--oneshot-fake=" + mode}, Path: exe, Timeout: 10 * time.Second, reach: func(ctx context.Context, origin, probe string) error {
-		resp, err := http.Get(origin + probe)
+		client := &http.Client{}
+		if strings.HasPrefix(origin, "/") {
+			socket := origin
+			client.Transport = &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+			}}
+			origin = "http://localhost"
+		}
+		resp, err := client.Get(origin + probe)
 		if err != nil {
 			return err
 		}

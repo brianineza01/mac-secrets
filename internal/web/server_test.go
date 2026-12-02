@@ -21,6 +21,7 @@ import (
 
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/keychain"
+	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
@@ -671,4 +672,58 @@ func uiAssets(t *testing.T) []string {
 		t.Fatalf("expected script, stylesheet and icon references, got %v", out)
 	}
 	return out
+}
+
+func TestPassiveSharePollsDoNotKeepIdleServerAlive(t *testing.T) {
+	h := newHarness(t)
+	h.server.config.Shares = &oneshot.Manager{}
+	defer h.server.config.Shares.Close()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.server.Run(ctx, listener, 100*time.Millisecond) }()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.NewTimer(2 * time.Second)
+	defer timeout.Stop()
+	polls := 0
+	for {
+		select {
+		case err := <-done:
+			if err != nil || polls < 2 {
+				t.Fatalf("idle shutdown: polls=%d, error=%v", polls, err)
+			}
+			return
+		case <-ticker.C:
+			res := h.request("GET", "/api/shares?poll=1", "", true, nil)
+			if res.Code != http.StatusOK {
+				t.Fatalf("poll: %d %s", res.Code, res.Body)
+			}
+			polls++
+		case <-timeout.C:
+			t.Fatal("passive polls prevented idle shutdown with no active shares")
+		}
+	}
+}
+
+func TestShareListUserRequestUpdatesIdleActivity(t *testing.T) {
+	h := newHarness(t)
+	h.server.config.Shares = &oneshot.Manager{}
+	defer h.server.config.Shares.Close()
+	old := time.Now().Add(-time.Hour)
+	h.server.activityMu.Lock()
+	h.server.lastActivity = old
+	h.server.activityMu.Unlock()
+	h.ok("GET", "/api/shares?poll=1", "")
+	if !h.server.lastActivity.Equal(old) {
+		t.Fatal("passive poll changed activity")
+	}
+	h.ok("GET", "/api/shares", "")
+	if !h.server.lastActivity.After(old) {
+		t.Fatal("user share-list request did not update activity")
+	}
 }

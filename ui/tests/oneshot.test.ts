@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { claimToken, deriveKeys, formatDotenv, isLinkKey, linkAuthToken, newClientId, normalizePassword, openBlob, toBase64 } from '../src/share/crypto.ts'
+import { claimToken, deriveKeys, formatDotenv, isLinkKey, isValidEnvKey, linkAuthToken, newClientId, normalizePassword, openBlob, openSecret, parsePayload, toBase64 } from '../src/share/crypto.ts'
 
 const vectors: Array<Record<'id' | 'key' | 'password' | 'name' | 'value' | 'note' | 'claim' | 'link_auth' | 'blob', string>> =
   JSON.parse(readFileSync(new URL('../../internal/oneshot/testdata/vectors.json', import.meta.url), 'utf8'))
@@ -67,6 +67,48 @@ test('leaves binary secrets out of dotenv output', async () => {
   const { secrets } = await openBlob(vector.id, encryption, vector.blob)
   assert.equal(formatDotenv(secrets), "API_KEY='cl\u00e9 \u65e5\u672c\u8a9e'\n")
   assert.equal(formatDotenv([{ name: 'BINARY', binary: true }]), '')
+})
+
+test('accepts only plain identifiers as dotenv keys', () => {
+  for (const name of ['API_KEY', '_x', 'a1', 'lower', 'A']) assert.equal(isValidEnvKey(name), true, name)
+  for (const name of ['', '1A', 'A-B', 'A.B', 'A B', 'A=B', 'A\nB', 'A\nB=1', '$(id)', 'A"B', "A'B", 'A;B', 'caf\u00e9', 'A\n']) {
+    assert.equal(isValidEnvKey(name), false, JSON.stringify(name))
+  }
+})
+
+test('leaves names that are not valid dotenv keys out of the output', () => {
+  assert.equal(formatDotenv([
+    { name: 'GOOD', value: 'a', binary: false },
+    { name: 'EVIL\nINJECT', value: 'b', binary: false },
+    { name: 'has space', value: 'c', binary: false },
+    { name: '$(id)', value: 'd', binary: false },
+    { name: 'dash-ed', value: 'e', binary: false },
+  ]), "GOOD='a'\n")
+  assert.equal(formatDotenv([{ name: 'a.b', value: 'x', binary: false }]), '')
+})
+
+test('reads a v1 payload without a value as an empty secret', () => {
+  for (const raw of [{ v: 1, name: 'EMPTY' }, { v: 1, name: 'EMPTY', value: null }]) {
+    const payload = parsePayload(raw)
+    assert.equal(payload.v, 1)
+    assert.equal(payload.value, '')
+    const [secret] = payload.secrets
+    assert.equal(secret.name, 'EMPTY')
+    assert.equal(secret.value, '')
+    assert.equal(secret.binary, false)
+    assert.equal(secret.bytes.length, 0)
+  }
+  assert.throws(() => parsePayload({ v: 1, name: 'BAD', value: 5 }), /Unknown share format/)
+  assert.equal(parsePayload({ v: 2, secrets: [{ name: 'E' }] }).secrets[0].bytes.length, 0)
+})
+
+test('treats a value containing NUL as binary and keeps it out of dotenv', () => {
+  const secret = openSecret('WITH_NUL', toBase64(new Uint8Array([65, 0, 66])))
+  assert.equal(secret.binary, true)
+  assert.equal(secret.value, undefined)
+  assert.deepEqual([...secret.bytes], [65, 0, 66])
+  assert.equal(formatDotenv([secret]), '')
+  assert.equal(openSecret('TEXT', toBase64(new Uint8Array([65, 66]))).binary, false)
 })
 
 for (const vector of vectors) {

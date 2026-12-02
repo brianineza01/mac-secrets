@@ -59,11 +59,11 @@ func (a *App) uiCmd() *cobra.Command {
 			return err
 		}
 		vaultMu := &sync.Mutex{}
-		shares, err := a.uiShares(v, shareTunnel, vaultMu)
+		shares, closeShares, err := a.uiShares(v, shareTunnel, vaultMu)
 		if err != nil {
 			return err
 		}
-		defer shares.Close() // stopping this process revokes its live shares
+		defer closeShares() // revoke shares, then drain their ordered audit writes
 		transport := "cloudflared"
 		if shareTunnel == "none" {
 			transport = "none"
@@ -96,16 +96,22 @@ func (a *App) uiCmd() *cobra.Command {
 
 // uiShares runs the web UI's share links through Cloudflare quick tunnels and
 // records them in the audit log like the share command does.
-func (a *App) uiShares(v *vault.Vault, kind string, vaultMu *sync.Mutex) (*oneshot.Manager, error) {
+func (a *App) uiShares(v *vault.Vault, kind string, vaultMu *sync.Mutex) (*oneshot.Manager, func(), error) {
 	tunnel, err := a.shareTunnel(kind)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &oneshot.Manager{
-		Options: oneshot.Options{Tunnel: tunnel, Page: oneshot.Page(), KeepAwake: a.KeepAwake, Now: a.Now},
-		OnEvent: func(l oneshot.Label, e oneshot.Event) {
+	type auditEvent struct {
+		label oneshot.Label
+		event oneshot.Event
+	}
+	queue := make(chan auditEvent, 256)
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		for job := range queue {
+			l, e := job.label, job.event
 			vaultMu.Lock()
-			defer vaultMu.Unlock()
 			env := store.Env{Project: l.Project, Name: l.Env}
 			logEvent := func(action, detail string) {
 				key := l.Name
@@ -137,6 +143,24 @@ func (a *App) uiShares(v *vault.Vault, kind string, vaultMu *sync.Mutex) (*onesh
 				}
 				logEvent(store.ActionShareClose, detail)
 			}
+			vaultMu.Unlock()
+		}
+	}()
+	m := &oneshot.Manager{
+		Options: oneshot.Options{Tunnel: tunnel, Page: oneshot.Page(), KeepAwake: a.KeepAwake, Now: a.Now},
+		OnEvent: func(l oneshot.Label, e oneshot.Event) {
+			switch e.Kind {
+			case oneshot.EventReady, oneshot.EventClaimed, oneshot.EventClosed:
+				queue <- auditEvent{label: l, event: e}
+			}
 		},
+	}
+	var once sync.Once
+	return m, func() {
+		once.Do(func() {
+			m.Close()
+			close(queue)
+			<-drained
+		})
 	}, nil
 }

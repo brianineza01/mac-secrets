@@ -5,17 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
+	"unicode/utf8"
 )
 
 func serverFixture(t *testing.T, password bool) (*server, Sealed, claimRequest) {
@@ -193,7 +197,7 @@ func TestGraceExtendsTTLAndReleaseExpires(t *testing.T) {
 			t.Fatal("original TTL cut short claim grace")
 		}
 		if release {
-			if w := serveJSON(s, "release", req); w.Code != 204 || !s.closed || s.reason != ReasonExpired || s.blob != nil {
+			if w := serveJSON(s, "release", req); w.Code != 410 || !s.closed || s.reason != ReasonExpired || s.blob != nil {
 				t.Fatal(w.Code, s.reason)
 			}
 		} else {
@@ -461,9 +465,18 @@ func TestLinkAndIPPolicies(t *testing.T) {
 			t.Fatal(tc, err)
 		}
 	}
-	for _, address := range []string{"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "fc00::1", "169.254.1.1", "fe80::1", "0.0.0.0", "::", "224.0.0.1", "ff02::1", "100.64.0.1", "100.127.255.255", "::ffff:10.0.0.1"} {
+	for _, address := range []string{"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "fc00::1", "169.254.1.1", "fe80::1", "0.0.0.0", "::", "224.0.0.1", "ff02::1", "100.64.0.1", "100.127.255.255", "::ffff:10.0.0.1", "0.1.2.3", "192.0.0.8", "192.0.2.1", "192.88.99.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "240.0.0.1", "2001:db8::1", "64:ff9b::1.2.3.4", "64:ff9b:1::1", "100::1", "2001:2::1", "2001:10::1", "2001:20::1", "2002::1", "3fff::1", "::ffff:198.18.0.1"} {
 		if allowedIP(net.ParseIP(address), false) {
 			t.Fatal("allowed", address)
+		}
+		// Check URL literals and resolved destinations through the same policy.
+		literal := "https://" + net.JoinHostPort(address, "443") + "/" + id + "#" + key
+		if _, _, _, err := (Receiver{}).parse(literal); err == nil {
+			t.Fatal("accepted blocked literal", address)
+		}
+		if conn, err := (Receiver{}).dialContext(context.Background(), "tcp", net.JoinHostPort(address, "443")); err == nil {
+			conn.Close()
+			t.Fatal("dial allowed blocked address", address)
 		}
 	}
 	if !allowedIP(net.ParseIP("8.8.8.8"), false) || !allowedIP(net.ParseIP("127.0.0.1"), true) {
@@ -726,5 +739,174 @@ func TestReceiverAcceptsMaximumSizedSecret(t *testing.T) {
 	}
 	if err := c.Ack(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestActiveLeaseCannotBeBurnedByAnotherRecipient(t *testing.T) {
+	s, _, req := serverFixture(t, true)
+	if w := serveJSON(s, "claim", req); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	other := req
+	other.ClientID, _ = randomToken(32)
+	other.Claim, _ = randomToken(32)
+	for range s.maxAttempts + 1 {
+		w := serveJSON(s, "claim", other)
+		if w.Code != 410 || responseError(t, w).Code != "claimed" || s.attempts != 0 || s.closed {
+			t.Fatalf("another recipient changed lease: %d %s, attempts=%d", w.Code, w.Body, s.attempts)
+		}
+	}
+	if w := serveJSON(s, "claim", req); w.Code != 200 {
+		t.Fatal("owner lost lease", w.Code, w.Body)
+	}
+}
+
+func TestClaimRetriesLostResponseWithSameClientID(t *testing.T) {
+	s, sealed, _ := serverFixture(t, false)
+	var ids []string
+	r := Receiver{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		r.Host = "share.example"
+		if strings.HasSuffix(r.URL.Path, "/claim") {
+			body, _ := io.ReadAll(r.Body)
+			var req claimRequest
+			json.Unmarshal(body, &req)
+			ids = append(ids, req.ClientID)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if strings.HasSuffix(r.URL.Path, "/claim") && len(ids) == 1 {
+			if w.Code != 200 {
+				t.Fatalf("first claim failed: %d %s", w.Code, w.Body)
+			}
+			return nil, io.EOF
+		}
+		return w.Result(), nil
+	})}}
+	c, err := r.Claim(context.Background(), "https://share.example/"+sealed.ID+"#"+sealed.Key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Payload.Clear()
+	if len(ids) != 2 || ids[0] == "" || ids[0] != ids[1] || string(c.Payload.Value) != "secret" || s.lease != ids[0] {
+		t.Fatalf("retry did not preserve lease: %v", ids)
+	}
+}
+
+func TestClaimNeverRetriesHTTPFailures(t *testing.T) {
+	for _, status := range []int{400, 403, 410} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			claims := 0
+			r := Receiver{Client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/meta") {
+					return fakeResponse(200, `{"password":false}`), nil
+				}
+				claims++
+				return fakeResponse(status, `{"error":"rejected"}`), nil
+			})}}
+			if _, err := r.Claim(context.Background(), validTestLink(), ""); err == nil || claims != 1 {
+				t.Fatalf("status %d: attempts=%d, error=%v", status, claims, err)
+			}
+		})
+	}
+}
+
+func TestClaimResponsePrecedesSlowEvent(t *testing.T) {
+	s, sealed, _ := serverFixture(t, false)
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	s.emit = func(e Event) {
+		if e.Kind == EventClaimed {
+			close(entered)
+			<-unblock
+		}
+	}
+	host := httptest.NewServer(s)
+	defer host.Close()
+	defer close(unblock)
+	u, _ := url.Parse(host.URL)
+	s.allow(u.Host)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c, err := (Receiver{AllowLoopback: true}).Claim(ctx, host.URL+"/"+sealed.ID+"#"+sealed.Key, "")
+	if err != nil {
+		t.Fatalf("callback delayed ciphertext: %v", err)
+	}
+	defer c.Payload.Clear()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("callback not called")
+	}
+}
+
+func TestSecretNameControlCharactersRejected(t *testing.T) {
+	for _, name := range []string{"A\rB", "A\nB", "A\x00B", "A\x1fB", "A\x7fB"} {
+		for _, bundle := range []bool{false, true} {
+			p := Payload{V: 1, Name: name, Value: []byte("value")}
+			if bundle {
+				p = Payload{V: 2, Title: "bundle", Secrets: []SecretItem{{Name: name, Value: []byte("value")}}}
+			}
+			if _, err := Seal(p, false); err == nil {
+				t.Fatalf("sealed control name %q", name)
+			}
+			// Simulate a sender that bypasses Seal's validation.
+			id := b64.EncodeToString(make([]byte, idBytes))
+			key := bytes.Repeat([]byte{1}, keyBytes)
+			enc, _, _ := keys(id, key, "")
+			gcm, _ := newGCM(enc)
+			pt, _ := json.Marshal(p)
+			nonce := make([]byte, gcm.NonceSize())
+			blob := gcm.Seal(nonce, nonce, pt, aad(id))
+			if _, err := Open(id, b64.EncodeToString(key), "", blob); err == nil {
+				t.Fatalf("opened control name %q", name)
+			}
+		}
+	}
+}
+
+func TestTruncateTitle(t *testing.T) {
+	for _, title := range []string{"short", strings.Repeat("界", MaxTitleRunes), strings.Repeat("界", 513)} {
+		got := TruncateTitle(title)
+		if utf8.RuneCountInString(title) <= MaxTitleRunes {
+			if got != title {
+				t.Fatal("changed short title")
+			}
+		} else if utf8.RuneCountInString(got) != MaxTitleRunes || !strings.HasSuffix(got, "…") || !utf8.ValidString(got) {
+			t.Fatalf("bad truncated title %q", got)
+		}
+		if _, err := Seal(Payload{Title: got, Secrets: []SecretItem{{Name: "KEY"}}}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCloudflaredUsesPrivateSocket(t *testing.T) {
+	sh, _, _ := start(t, false, Options{Tunnel: fakeTunnel(t, "1")})
+	ep := sh.endpoint.(*cloudflaredEndpoint)
+	var socket string
+	for i, arg := range ep.cmd.Args {
+		if arg == "--url" {
+			t.Fatal("cloudflared still points at a reusable TCP port")
+		}
+		if arg == "--unix-socket" && i+1 < len(ep.cmd.Args) {
+			socket = ep.cmd.Args[i+1]
+		}
+	}
+	if socket == "" || len(socket) >= 104 {
+		t.Fatalf("invalid socket path %q", socket)
+	}
+	dir := filepath.Dir(socket)
+	info, err := os.Stat(dir)
+	if err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("socket directory permissions: %v, %v", info, err)
+	}
+	info, err = os.Stat(socket)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("missing socket: %v, %v", info, err)
+	}
+	sh.Revoke()
+	<-sh.Done()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("socket directory leaked: %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -32,19 +33,20 @@ type receiveSecretItem struct {
 }
 
 type receiveResult struct {
-	Name        string              `json:"name"`
-	Title       string              `json:"title,omitempty"`
-	Note        string              `json:"note,omitempty"`
-	Saved       bool                `json:"saved"`
-	Project     string              `json:"project,omitempty"`
-	Env         string              `json:"env,omitempty"`
-	Count       int                 `json:"count,omitempty"`
-	SavedNames  []string            `json:"saved_names,omitempty"`
-	Value       string              `json:"value,omitempty"`
-	ValueBase64 string              `json:"value_base64,omitempty"`
-	Binary      bool                `json:"binary,omitempty"`
-	Secrets     []receiveSecretItem `json:"secrets,omitempty"`
-	SaveError   string              `json:"save_error,omitempty"`
+	AckUnconfirmed bool                `json:"ack_unconfirmed,omitempty"`
+	Name           string              `json:"name"`
+	Title          string              `json:"title,omitempty"`
+	Note           string              `json:"note,omitempty"`
+	Saved          bool                `json:"saved"`
+	Project        string              `json:"project,omitempty"`
+	Env            string              `json:"env,omitempty"`
+	Count          int                 `json:"count,omitempty"`
+	SavedNames     []string            `json:"saved_names,omitempty"`
+	Value          string              `json:"value,omitempty"`
+	ValueBase64    string              `json:"value_base64,omitempty"`
+	Binary         bool                `json:"binary,omitempty"`
+	Secrets        []receiveSecretItem `json:"secrets,omitempty"`
+	SaveError      string              `json:"save_error,omitempty"`
 }
 
 // receive handles /api/receive/inspect and /api/receive: it opens a share
@@ -107,7 +109,7 @@ func (s *Server) receive(r *http.Request) (any, error) {
 			}
 			if !req.Overwrite {
 				if _, err := s.vault.Store.GetSecret(env, req.Name); err == nil {
-					return &httpError{status: http.StatusConflict, message: "a secret named " + req.Name + " already exists in " + env.Path(), Conflicts: []string{req.Name}}
+					return &receiveHTTPError{status: http.StatusConflict, Message: "a secret named " + req.Name + " already exists in " + env.Path(), Code: "conflict", Conflicts: []string{req.Name}}
 				} else if !errors.Is(err, store.ErrNotFound) {
 					return err
 				}
@@ -154,9 +156,7 @@ func (s *Server) receive(r *http.Request) (any, error) {
 			}
 			return nil, nil
 		}
-		if err := ack(); err != nil {
-			return nil, receiveError(err)
-		}
+		out.AckUnconfirmed = ack() != nil
 		out.setPayload(payload)
 		return out, nil
 	}
@@ -199,17 +199,12 @@ func (s *Server) receive(r *http.Request) (any, error) {
 					return &httpError{status: http.StatusConflict, message: "secrets already exist in " + env.Path() + ": " + strings.Join(conflicts, ", ") + "; use overwrite or a different environment", Conflicts: conflicts}
 				}
 			}
+			entries := make([]vault.ImportEntry, len(items))
 			for i, item := range items {
-				if req.Overwrite {
-					_, err = s.vault.Set(env, savedNames[i], item.Value, vault.Options{})
-				} else {
-					err = s.vault.Add(env, savedNames[i], item.Value, vault.Options{})
-				}
-				if err != nil {
-					return err
-				}
+				entries[i] = vault.ImportEntry{Name: savedNames[i], Value: item.Value}
 			}
-			return nil
+			_, err = s.vault.Import(env, entries, vault.ImportOptions{Overwrite: req.Overwrite})
+			return err
 		})
 	}
 	if err != nil {
@@ -231,9 +226,7 @@ func (s *Server) receive(r *http.Request) (any, error) {
 		out.SaveError = err.Error()
 		return out, nil
 	}
-	if err := ack(); err != nil {
-		return nil, receiveError(err)
-	}
+	out.AckUnconfirmed = ack() != nil
 	if !bundle {
 		out.Name = savedNames[0]
 	}
@@ -279,7 +272,7 @@ func (out *receiveResult) setPayload(payload oneshot.Payload) {
 	out.Secrets = make([]receiveSecretItem, 0, len(items))
 	for _, item := range items {
 		secret := receiveSecretItem{Name: item.Name}
-		if utf8.Valid(item.Value) {
+		if utf8.Valid(item.Value) && bytes.IndexByte(item.Value, 0) < 0 {
 			secret.Value = string(item.Value)
 		} else {
 			secret.ValueBase64, secret.Binary = base64.StdEncoding.EncodeToString(item.Value), true
@@ -289,7 +282,7 @@ func (out *receiveResult) setPayload(payload oneshot.Payload) {
 }
 
 func (out *receiveResult) setValue(value []byte) {
-	if utf8.Valid(value) {
+	if utf8.Valid(value) && bytes.IndexByte(value, 0) < 0 {
 		out.Value = string(value)
 	} else {
 		out.ValueBase64 = base64.StdEncoding.EncodeToString(value)

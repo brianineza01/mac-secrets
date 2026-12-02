@@ -1,6 +1,6 @@
 import { Button } from '@ui-sdk/react/button'
 import { useState } from 'react'
-import { formatDotenv, toBase64 } from './crypto'
+import { formatDotenv, isExportable, isValidEnvKey, toBase64 } from './crypto'
 import type { OpenedSecret, Payload } from './crypto'
 import { isBundle, secretCount } from './payload'
 import type { Closure } from './payload'
@@ -138,6 +138,8 @@ function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
   const allShown = secrets.every((secret) => shown.has(secret.name))
   const textCount = secrets.filter((secret) => !secret.binary).length
   const binaryCount = secrets.length - textCount
+  const exportableCount = secrets.filter(isExportable).length
+  const invalidKeys = secrets.filter((secret) => !secret.binary && !isValidEnvKey(secret.name)).map((secret) => secret.name)
 
   function toggle(name: string) {
     setShown((current) => {
@@ -165,7 +167,7 @@ function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
           onClick={() => setShown(allShown ? new Set() : new Set(secrets.map((secret) => secret.name)))}>
           {allShown ? 'Hide all' : 'Reveal all'}
         </Button>
-        {textCount > 0 && (
+        {exportableCount > 0 && (
           <>
             <Button className="share-button small primary" onClick={() => copy(formatDotenv(secrets), 'all values as .env', !allShown)}>Copy all (.env)</Button>
             <Button className="share-button small" onClick={downloadDotenv}>Download .env</Button>
@@ -175,6 +177,11 @@ function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
       {binaryCount > 0 && textCount > 0 && (
         <p className="share-hint">
           {secretCount(binaryCount)} {binaryCount === 1 ? 'is' : 'are'} binary and not included in .env. Copy or download {binaryCount === 1 ? 'it' : 'them'} from the list.
+        </p>
+      )}
+      {invalidKeys.length > 0 && (
+        <p className="share-hint">
+          {invalidKeys.length === 1 ? 'This name is' : 'These names are'} not valid .env keys, so {invalidKeys.length === 1 ? 'it is' : 'they are'} left out of the .env export: {invalidKeys.join(', ')}. Show or copy {invalidKeys.length === 1 ? 'it' : 'them'} from the list.
         </p>
       )}
       <ul className="share-secrets">

@@ -80,16 +80,48 @@ func (r Receiver) parse(link string) (string, string, string, error) {
 	}
 	return base, id, key, nil
 }
-func allowedIP(ip net.IP, allowLoopback bool) bool {
-	if ip.IsLoopback() {
-		return allowLoopback
+
+// Special-use destinations are never share origins, even when an IANA entry
+// permits global routing (for example translation, benchmarking or anycast).
+var blockedPrefixes = func() []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, cidr := range []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+		"192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24", "192.168.0.0/16",
+		"192.175.48.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+		"224.0.0.0/4", "240.0.0.0/4",
+		"::/128", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64",
+		"2001::/23", "2001:db8::/32", "2002::/16", "2620:4f:8000::/48", "3fff::/20",
+		"fc00::/7", "fe80::/10", "ff00::/8",
+	} {
+		prefixes = append(prefixes, netip.MustParsePrefix(cidr))
 	}
+	return prefixes
+}()
+
+func allowedIP(ip net.IP, allowLoopback bool) bool {
 	a, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return false
 	}
 	a = a.Unmap()
-	return !ip.IsPrivate() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() && !ip.IsUnspecified() && !ip.IsMulticast() && ip.IsGlobalUnicast() && !netip.MustParsePrefix("100.64.0.0/10").Contains(a)
+	if a.IsLoopback() {
+		return allowLoopback
+	}
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLinkLocalUnicast() {
+		return false
+	}
+	// Only the currently allocated IPv6 global-unicast space is public.
+	if a.Is6() && !netip.MustParsePrefix("2000::/3").Contains(a) {
+		return false
+	}
+	for _, prefix := range blockedPrefixes {
+		if prefix.Contains(a) {
+			return false
+		}
+	}
+	return true
 }
 func (r Receiver) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
@@ -221,6 +253,11 @@ func (r Receiver) Claim(ctx context.Context, link, password string) (*Claimed, e
 	var out claimResponse
 	endpoint := base + "/" + id
 	status, e, err := r.post(ctx, endpoint+"/claim", body, &out)
+	if err != nil && status == 0 && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// An accepted claim may have lost its response. Reuse the exact proof
+		// and client ID so the sender returns the existing lease.
+		status, e, err = r.post(ctx, endpoint+"/claim", body, &out)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -294,12 +331,12 @@ func (r Receiver) post(ctx context.Context, target string, body []byte, dst any)
 	}
 	data, err := readBounded(resp.Body, limit)
 	if err != nil {
-		return 0, errorResponse{}, err
+		return resp.StatusCode, errorResponse{}, err
 	}
 	var e errorResponse
 	if resp.StatusCode == 200 && dst != nil {
 		if err := json.Unmarshal(data, dst); err != nil {
-			return 0, e, fmt.Errorf("unexpected answer from the share: %w", err)
+			return resp.StatusCode, e, fmt.Errorf("unexpected answer from the share: %w", err)
 		}
 	} else if resp.StatusCode >= 400 {
 		json.Unmarshal(data, &e)

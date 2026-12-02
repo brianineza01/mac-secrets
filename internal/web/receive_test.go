@@ -7,16 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
 )
@@ -526,10 +529,11 @@ func TestReceiveOverwriteValidationAndSinglePreclaim(t *testing.T) {
 	req := map[string]any{"link": sh.URL, "save": true, "project": "default", "env": "default", "name": "DEST"}
 	res = h.request("POST", "/api/receive", receiveBody(req), true, nil)
 	var conflict struct {
+		Code      string   `json:"code"`
 		Conflicts []string `json:"conflicts"`
 	}
 	json.Unmarshal(res.Body.Bytes(), &conflict)
-	if res.Code != 409 || !slices.Equal(conflict.Conflicts, []string{"DEST"}) {
+	if res.Code != 409 || conflict.Code != "conflict" || !slices.Equal(conflict.Conflicts, []string{"DEST"}) {
 		t.Fatalf("preclaim: %d %s", res.Code, res.Body)
 	}
 	req["overwrite"] = true
@@ -556,5 +560,113 @@ func TestReceiveBundleFailedReleaseReturnsRecoverableValues(t *testing.T) {
 	json.Unmarshal(res.Body.Bytes(), &out)
 	if out.Saved || out.SaveError == "" || out.Count != 2 || len(out.Secrets) != 2 || out.Secrets[0].Value != "recoverable" || !out.Secrets[1].Binary || out.Secrets[1].ValueBase64 != "/w==" {
 		t.Fatalf("fallback: %s", res.Body)
+	}
+}
+
+func TestReceiveBundleOverwriteAuthenticationFailureIsAtomic(t *testing.T) {
+	for _, authErr := range []error{auth.ErrCanceled, auth.ErrFailed} {
+		t.Run(authErr.Error(), func(t *testing.T) {
+			h := newHarness(t)
+			h.server.config.Receiver.AllowLoopback = true
+			h.add("A", "old-a")
+			h.add("B", "old-b")
+			sh := startShare(t, oneshot.Payload{Secrets: []oneshot.SecretItem{{Name: "A", Value: []byte("new-a")}, {Name: "B", Value: []byte("new-b")}}}, false, 0)
+			h.auth.Err = authErr
+			h.auth.Reasons = nil
+			res := h.request("POST", "/api/receive", receiveBody(map[string]any{"link": sh.URL, "save": true, "overwrite": true, "project": "default", "env": "default"}), true, nil)
+			if res.Code != 500 || !strings.Contains(res.Body.String(), "save_failed_released") || len(h.auth.Reasons) != 1 || !strings.Contains(h.auth.Reasons[0], "overwrite 2 secrets") {
+				t.Fatalf("failed import: %d %s, prompts=%v", res.Code, res.Body, h.auth.Reasons)
+			}
+			h.auth.Err = nil
+			if h.value("A") != "old-a" || h.value("B") != "old-b" {
+				t.Fatal("canceled authentication partially overwrote the vault")
+			}
+		})
+	}
+}
+
+func TestReceiveLostAckPreservesDisplayAndCommittedSave(t *testing.T) {
+	for _, save := range []bool{false, true} {
+		t.Run(fmt.Sprint(save), func(t *testing.T) {
+			h := newHarness(t)
+			sh := startShare(t, oneshot.Payload{Secrets: []oneshot.SecretItem{{Name: "A", Value: []byte("new-a")}, {Name: "B", Value: []byte("new-b")}}}, false, 0)
+			h.server.config.Receiver = oneshot.Receiver{AllowLoopback: true, Client: &http.Client{Transport: receiveTransport(func(r *http.Request) (*http.Response, error) {
+				resp, err := http.DefaultTransport.RoundTrip(r)
+				if err == nil && strings.HasSuffix(r.URL.Path, "/ack") {
+					resp.Body.Close()
+					return nil, io.EOF // sender accepted ack; response was lost
+				}
+				return resp, err
+			})}}
+			res := h.ok("POST", "/api/receive", receiveBody(map[string]any{"link": sh.URL, "save": save, "project": "default", "env": "default"}))
+			var out receiveResult
+			json.Unmarshal(res.Body.Bytes(), &out)
+			if !out.AckUnconfirmed || out.Saved != save || out.Count != 2 {
+				t.Fatalf("lost ack: %s", res.Body)
+			}
+			if save {
+				if out.Project != "default" || out.Env != "default" || !slices.Equal(out.SavedNames, []string{"A", "B"}) || len(out.Secrets) != 0 || h.value("A") != "new-a" || h.value("B") != "new-b" {
+					t.Fatalf("committed save hidden: %s", res.Body)
+				}
+			} else if len(out.Secrets) != 2 || out.Secrets[0].Value != "new-a" || out.Secrets[1].Value != "new-b" {
+				t.Fatalf("plaintext discarded: %s", res.Body)
+			}
+		})
+	}
+}
+
+func TestReceiveExpiredReleaseReturnsRecoveryPayload(t *testing.T) {
+	h := newHarness(t)
+	h.add("KEY", "old")
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	now := func() time.Time { return time.Unix(0, clock.Load()) }
+	sealed, err := oneshot.Seal(oneshot.Payload{Name: "KEY", Value: []byte("recoverable")}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := oneshot.Start(context.Background(), sealed, oneshot.Options{TTL: time.Second, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sh.Revoke(); <-sh.Done() })
+	var releaseStatus int
+	h.server.config.Receiver = oneshot.Receiver{AllowLoopback: true, Client: &http.Client{Transport: receiveTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/release") {
+			clock.Add(int64(2 * time.Second))
+		}
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if err == nil && strings.HasSuffix(r.URL.Path, "/release") {
+			releaseStatus = resp.StatusCode
+		}
+		return resp, err
+	})}}
+	res := h.ok("POST", "/api/receive", receiveBody(map[string]any{"link": sh.URL, "save": true, "project": "default", "env": "default"}))
+	var out receiveResult
+	json.Unmarshal(res.Body.Bytes(), &out)
+	if releaseStatus != 410 || out.Saved || out.SaveError == "" || out.Value != "recoverable" {
+		t.Fatalf("expired release discarded plaintext: status=%d, %s", releaseStatus, res.Body)
+	}
+}
+
+func TestReceiveNULValuesAreBinary(t *testing.T) {
+	for _, bundle := range []bool{false, true} {
+		h := newHarness(t)
+		h.server.config.Receiver.AllowLoopback = true
+		p := oneshot.Payload{Name: "KEY", Value: []byte("a\x00b")}
+		if bundle {
+			p = oneshot.Payload{Title: "bundle", Secrets: []oneshot.SecretItem{{Name: "KEY", Value: []byte("a\x00b")}}}
+		}
+		sh := startShare(t, p, false, 0)
+		res := h.ok("POST", "/api/receive", receiveBody(map[string]any{"link": sh.URL}))
+		var out receiveResult
+		json.Unmarshal(res.Body.Bytes(), &out)
+		if bundle {
+			if len(out.Secrets) != 1 || !out.Secrets[0].Binary || out.Secrets[0].ValueBase64 != "YQBi" || out.Secrets[0].Value != "" {
+				t.Fatalf("NUL not binary: %s", res.Body)
+			}
+		} else if !out.Binary || out.ValueBase64 != "YQBi" || out.Value != "" {
+			t.Fatalf("NUL not binary: %s", res.Body)
+		}
 	}
 }

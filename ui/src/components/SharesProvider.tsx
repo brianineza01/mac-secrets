@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, createShare, listShares, revokeShare, type CreateShare, type ShareStatus } from '../api'
 import { SharesContext } from '../shares'
 import { errorMessage } from '../vault'
 
 const ACTIVE_POLL_MS = 1000
-const IDLE_POLL_MS = 10000
 
 export function SharesProvider({ children }: { children: React.ReactNode }) {
   const [shares, setShares] = useState<ShareStatus[]>([])
@@ -12,25 +11,27 @@ export function SharesProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
   const unavailable = useRef(false)
-  const hasActiveShares = useEffectEvent(() => shares.some((share) => share.state !== 'closed'))
-
-  // Resolves to whether the next poll should be fast; a rejected request never stops polling except when sharing is off.
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const wasActive = useRef(false)
+  // Resolves to whether any share is still active; only then is background polling worthwhile.
+  const load = useCallback(async (signal?: AbortSignal, poll = false) => {
     try {
-      const next = await listShares(signal)
+      const next = await listShares(signal, { poll })
       if (signal?.aborted) return false
       setShares(next)
       setError('')
       unavailable.current = false
-      return next.some((share) => share.state !== 'closed')
+      wasActive.current = next.some((share) => share.state === 'starting' || share.state === 'live')
+      return wasActive.current
     } catch (error) {
       if (signal?.aborted) return false
       setError(errorMessage(error))
       if (error instanceof ApiError && [401, 403, 501].includes(error.status)) {
         setShares([])
         unavailable.current = true
+        wasActive.current = false
       }
-      return false
+      // A failed request keeps polling only while a share was last seen active.
+      return wasActive.current
     } finally {
       if (!signal?.aborted) setLoading(false)
     }
@@ -40,12 +41,12 @@ export function SharesProvider({ children }: { children: React.ReactNode }) {
     const controller = new AbortController()
     const { signal } = controller
     let timer: ReturnType<typeof setTimeout>
-    let active = hasActiveShares()
 
-    async function poll() {
-      active = await load(signal)
-      if (signal.aborted || unavailable.current || document.hidden) return
-      timer = setTimeout(poll, active ? ACTIVE_POLL_MS : IDLE_POLL_MS)
+    // Idle tabs make no background requests, so an unattended open tab lets the server shut down on idle.
+    async function poll(background: boolean) {
+      const active = await load(signal, background)
+      if (signal.aborted || unavailable.current || document.hidden || !active) return
+      timer = setTimeout(() => void poll(true), ACTIVE_POLL_MS)
     }
 
     // Shares created in another tab, or missed during a failed request, appear when the person comes back.
@@ -55,7 +56,7 @@ export function SharesProvider({ children }: { children: React.ReactNode }) {
     document.addEventListener('visibilitychange', wake)
     window.addEventListener('focus', wake)
 
-    void poll()
+    void poll(false)
     return () => {
       controller.abort()
       clearTimeout(timer)

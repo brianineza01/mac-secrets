@@ -369,6 +369,11 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		respond(w, 403, errorResponse{Error: "invalid link key", Code: "invalid_link"})
 		return
 	}
+	if !s.claimedAt.IsZero() && req.ClientID != s.lease && req.Lease != s.lease {
+		s.mu.Unlock()
+		respond(w, 410, errorResponse{Error: "this share is claimed by another recipient", Code: "claimed"})
+		return
+	}
 	if !proofMatch(req.Claim, s.claimHash) {
 		if !s.password {
 			s.mu.Unlock()
@@ -395,11 +400,6 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	first := s.claimedAt.IsZero()
-	if !first && req.ClientID != s.lease && req.Lease != s.lease {
-		s.mu.Unlock()
-		respond(w, 410, errorResponse{Error: "this share is claimed by another recipient", Code: "claimed"})
-		return
-	}
 	if first {
 		lease := req.ClientID
 		if !ValidToken(lease) {
@@ -418,10 +418,12 @@ func (s *server) claim(w http.ResponseWriter, r *http.Request) {
 	}
 	blob, lease := b64.EncodeToString(s.blob), s.lease
 	s.mu.Unlock()
+	respond(w, 200, claimResponse{Blob: blob, Lease: lease})
+	// Flush buffered headers and ciphertext before any callback can block.
+	http.NewResponseController(w).Flush()
 	if first {
 		s.emit(Event{Kind: EventClaimed, At: s.now(), IP: s.clientIP(r)})
 	}
-	respond(w, 200, claimResponse{Blob: blob, Lease: lease})
 }
 func (s *server) ack(w http.ResponseWriter, r *http.Request)     { s.finish(w, r, false) }
 func (s *server) release(w http.ResponseWriter, r *http.Request) { s.finish(w, r, true) }
@@ -466,7 +468,11 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request, release bool) {
 	reason, err := s.reason, s.err
 	s.mu.Unlock()
 	// The terminal state is committed before the response is visible.
-	w.WriteHeader(http.StatusNoContent)
+	if release && closed {
+		respond(w, http.StatusGone, errorResponse{Error: "this share has expired", Code: "gone"})
+	} else {
+		w.WriteHeader(http.StatusNoContent)
+	}
 	if closed {
 		s.closeWith(reason, err)
 	} else if release {
@@ -475,9 +481,17 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request, release bool) {
 }
 
 func respond(w http.ResponseWriter, status int, value any) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		http.Error(w, "could not encode response", http.StatusInternalServerError)
+		return
+	}
+	data = append(data, '\n')
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	// A flushed claim is complete even while its event callback is running.
+	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(value)
+	w.Write(data)
 }
 
 func fail(w http.ResponseWriter, status int, message string) {

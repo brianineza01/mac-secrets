@@ -5,13 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/dotenv"
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
@@ -422,11 +427,11 @@ func TestUIShareAuditSanitizationAndSerialization(t *testing.T) {
 	var stderr bytes.Buffer
 	a := &App{Stderr: &stderr}
 	mu := &sync.Mutex{}
-	m, err := a.uiShares(v, "none", mu)
+	m, closeShares, err := a.uiShares(v, "none", mu)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.Close()
+	defer closeShares()
 	label := oneshot.Label{Name: "TOKEN", Project: "default", Env: "default"}
 	mu.Lock()
 	done := make(chan struct{})
@@ -436,19 +441,28 @@ func TestUIShareAuditSanitizationAndSerialization(t *testing.T) {
 	}()
 	select {
 	case <-done:
+	case <-time.After(time.Second):
 		mu.Unlock()
-		t.Fatal("audit bypassed shared mutex")
-	case <-time.After(20 * time.Millisecond):
+		t.Fatal("OnEvent blocked behind shared vault mutex")
+	}
+	events, err := st.ListEvents(store.EventFilter{Actions: []string{store.ActionShareClaim}})
+	if err != nil || len(events) != 0 {
+		mu.Unlock()
+		t.Fatalf("audit write bypassed shared mutex: %v, %v", events, err)
 	}
 	mu.Unlock()
-	<-done
 	m.OnEvent(label, oneshot.Event{Kind: oneshot.EventClosed, Reason: oneshot.ReasonFailed, Err: errors.New("https://bad.example/token#key?password=private")})
-	events, err := st.ListEvents(store.EventFilter{Actions: []string{store.ActionShareClaim, store.ActionShareClose}})
+	closeShares()
+	events, err = st.ListEvents(store.EventFilter{Actions: []string{store.ActionShareClaim, store.ActionShareClose}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(events) != 2 {
 		t.Fatalf("audit events: %d", len(events))
+	}
+	// ListEvents is chronological; queued claim must precede queued close.
+	if events[0].Action != store.ActionShareClaim || events[1].Action != store.ActionShareClose {
+		t.Fatalf("audit writes lost FIFO order: %+v", events)
 	}
 	for _, e := range events {
 		if strings.Contains(e.Detail, "private") || strings.Contains(e.Detail, "https") || strings.Contains(e.Detail, "token") || strings.Contains(e.Detail, "#key") {
@@ -458,7 +472,12 @@ func TestUIShareAuditSanitizationAndSerialization(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m.OnEvent(label, oneshot.Event{Kind: oneshot.EventReady})
+	m2, closeSecond, err := a.uiShares(v, "none", mu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.OnEvent(label, oneshot.Event{Kind: oneshot.EventReady})
+	closeSecond()
 	if !strings.Contains(stderr.String(), "Could not write share.create to the audit log") {
 		t.Fatalf("missing safe audit failure report: %q", stderr.String())
 	}
@@ -618,6 +637,96 @@ func TestReceiveBundleBinaryAndWriteErrorsRelease(t *testing.T) {
 			p.Clear()
 			if err := run.wait(t); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReceiveBundleOverwriteAuthenticationFailureIsAtomic(t *testing.T) {
+	for _, authErr := range []error{auth.ErrCanceled, auth.ErrFailed} {
+		t.Run(authErr.Error(), func(t *testing.T) {
+			h := newHarness(t)
+			h.env["MAC_SECRETS_ALLOW_LOCAL_SHARE"] = "1"
+			h.ok("", "add", "A", "old-a")
+			h.ok("", "add", "B", "old-b")
+			sealed, err := oneshot.Seal(oneshot.Payload{Secrets: []oneshot.SecretItem{{Name: "A", Value: []byte("new-a")}, {Name: "B", Value: []byte("new-b")}}}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sh, err := oneshot.Start(context.Background(), sealed, oneshot.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { sh.Revoke(); <-sh.Done() }()
+			h.auth.Err = authErr
+			h.auth.Reasons = nil
+			out, _, err := h.run("", "receive", sh.URL, "--save", "--overwrite")
+			if !errors.Is(err, authErr) || out != "" || len(h.auth.Reasons) != 1 || !strings.Contains(h.auth.Reasons[0], "overwrite 2 secrets") {
+				t.Fatalf("failed import: %v, output=%q, prompts=%v", err, out, h.auth.Reasons)
+			}
+			h.auth.Err = nil
+			if h.ok("", "show", "A") != "old-a" || h.ok("", "show", "B") != "old-b" {
+				t.Fatal("authentication failure partially overwrote vault")
+			}
+		})
+	}
+}
+
+func TestReceiveLostAckStillSucceeds(t *testing.T) {
+	for _, save := range []bool{false, true} {
+		t.Run(fmt.Sprint(save), func(t *testing.T) {
+			h := newHarness(t)
+			h.env["MAC_SECRETS_ALLOW_LOCAL_SHARE"] = "1"
+			sealed, err := oneshot.Seal(oneshot.Payload{Name: "KEY", Value: []byte("received")}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sh, err := oneshot.Start(context.Background(), sealed, oneshot.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { sh.Revoke(); <-sh.Done() }()
+			upstream, _ := url.Parse(sh.URL)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				outgoing := r.Clone(r.Context())
+				outgoing.URL.Scheme, outgoing.URL.Host = upstream.Scheme, upstream.Host
+				outgoing.Host, outgoing.RequestURI = upstream.Host, ""
+				resp, err := http.DefaultTransport.RoundTrip(outgoing)
+				if err != nil {
+					http.Error(w, err.Error(), 502)
+					return
+				}
+				defer resp.Body.Close()
+				if strings.HasSuffix(r.URL.Path, "/ack") {
+					// Close after the sender committed the ack, losing the response.
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err == nil {
+						conn.Close()
+					}
+					return
+				}
+				for k, vals := range resp.Header {
+					w.Header()[k] = vals
+				}
+				w.WriteHeader(resp.StatusCode)
+				io.Copy(w, resp.Body)
+			}))
+			defer proxy.Close()
+			link := proxy.URL + "/" + sealed.ID + "#" + sealed.Key
+			args := []string{"receive", link}
+			if save {
+				args = append(args, "--save")
+			}
+			stdout, stderr, err := h.run("", args...)
+			if err != nil || !strings.Contains(stderr, "closure confirmation could not be verified") || !strings.Contains(stderr, "close automatically shortly") || !strings.Contains(stderr, `Received "KEY"`) {
+				t.Fatalf("lost ack did not succeed: output=%q, stderr=%q, error=%v", stdout, stderr, err)
+			}
+			if save {
+				if stdout != "" || h.ok("", "show", "KEY") != "received" {
+					t.Fatal("committed save hidden or lost")
+				}
+			} else if stdout != "received" {
+				t.Fatal("plaintext lost")
 			}
 		})
 	}

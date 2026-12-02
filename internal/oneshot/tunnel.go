@@ -30,6 +30,13 @@ type Tunnel interface {
 	TrustsForwardedIP() bool
 }
 
+// SocketTunnel publishes a Unix domain socket instead of a reusable TCP port.
+// Start supplies an HTTP Host of localhost for the private socket origin.
+type SocketTunnel interface {
+	Tunnel
+	OpenSocket(ctx context.Context, socket, probe string, allowHost func(string)) (Endpoint, error)
+}
+
 // Endpoint is an open tunnel.
 type Endpoint interface {
 	URL() string           // public base URL, no trailing slash
@@ -86,6 +93,14 @@ var ErrRateLimited = errors.New("Cloudflare is rate-limiting new quick tunnels f
 var ErrNoCloudflared = errors.New("cloudflared is not installed: run \"brew install cloudflared\", or pass --tunnel none to share on this machine only")
 
 func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost func(string)) (Endpoint, error) {
+	return c.open(ctx, origin, probe, allowHost, false)
+}
+
+func (c Cloudflared) OpenSocket(ctx context.Context, socket, probe string, allowHost func(string)) (Endpoint, error) {
+	return c.open(ctx, socket, probe, allowHost, true)
+}
+
+func (c Cloudflared) open(ctx context.Context, origin, probe string, allowHost func(string), socket bool) (Endpoint, error) {
 	bin := c.Path
 	if bin == "" {
 		var err error
@@ -117,7 +132,11 @@ func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost f
 			os.Remove(configPath)
 		}
 	}()
-	args := append(append([]string(nil), c.args...), "tunnel", "--config", configPath, "--no-autoupdate", "--loglevel", "info", "--metrics", metrics, "--url", origin)
+	originFlag := "--url"
+	if socket {
+		originFlag = "--unix-socket"
+	}
+	args := append(append([]string(nil), c.args...), "tunnel", "--config", configPath, "--no-autoupdate", "--loglevel", "info", "--metrics", metrics, originFlag, origin)
 	cmd := exec.Command(bin, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = cloudflaredEnv()

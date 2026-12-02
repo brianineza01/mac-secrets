@@ -9,6 +9,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -42,10 +44,11 @@ type Share struct {
 	Password  string
 	ExpiresAt time.Time
 
-	srv      *server
-	httpSrv  *http.Server
-	endpoint Endpoint
-	stopWake func()
+	srv       *server
+	httpSrv   *http.Server
+	endpoint  Endpoint
+	stopWake  func()
+	socketDir string
 
 	once        sync.Once
 	done        chan struct{}
@@ -91,6 +94,9 @@ func (s *Share) teardown() {
 	if s.endpoint != nil {
 		s.endpoint.Close()
 	}
+	if s.socketDir != "" {
+		os.RemoveAll(s.socketDir)
+	}
 	if s.stopWake != nil {
 		s.stopWake()
 	}
@@ -133,12 +139,32 @@ func Start(ctx context.Context, sealed Sealed, opt Options) (*Share, error) {
 			opt.OnEvent(e)
 		}
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var listener net.Listener
+	var socketDir, origin string
+	var err error
+	socketTunnel, useSocket := opt.Tunnel.(SocketTunnel)
+	if useSocket {
+		// /tmp keeps sun_path well below macOS's 104-byte limit even when
+		// TMPDIR points at a long per-user directory. MkdirTemp uses 0700.
+		socketDir, err = os.MkdirTemp("/tmp", "ms-")
+		if err != nil {
+			return nil, err
+		}
+		origin = filepath.Join(socketDir, "s.sock")
+		listener, err = net.Listen("unix", origin)
+	} else {
+		listener, err = net.Listen("tcp", "127.0.0.1:0")
+		if err == nil {
+			origin = "http://" + listener.Addr().String()
+		}
+	}
 	if err != nil {
+		if socketDir != "" {
+			os.RemoveAll(socketDir)
+		}
 		return nil, err
 	}
-	origin := "http://" + listener.Addr().String()
-	sh := &Share{ID: sealed.ID, Password: sealed.Password, done: make(chan struct{}), startupDone: make(chan struct{})}
+	sh := &Share{socketDir: socketDir, ID: sealed.ID, Password: sealed.Password, done: make(chan struct{}), startupDone: make(chan struct{})}
 	srv := &server{
 		id: sealed.ID, linkAuthHash: sealed.LinkAuthHash, claimHash: sealed.ClaimHash, password: sealed.Password != "",
 		maxAttempts: opt.MaxAttempts, page: opt.Page, trustCF: opt.Tunnel.TrustsForwardedIP(),
@@ -148,12 +174,21 @@ func Start(ctx context.Context, sealed Sealed, opt Options) (*Share, error) {
 		// Until the link is published the expiry is provisional.
 		expiresAt: opt.Now().Add(opt.TTL),
 	}
-	srv.allow(listener.Addr().String())
+	if useSocket {
+		srv.allow("localhost")
+	} else {
+		srv.allow(listener.Addr().String())
+	}
 	sh.srv = srv
 	sh.httpSrv = &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0)}
 	go sh.httpSrv.Serve(listener)
 
-	endpoint, err := opt.Tunnel.Open(ctx, origin, "/"+sealed.ID+"/ping", srv.allow)
+	var endpoint Endpoint
+	if useSocket {
+		endpoint, err = socketTunnel.OpenSocket(ctx, origin, "/"+sealed.ID+"/ping", srv.allow)
+	} else {
+		endpoint, err = opt.Tunnel.Open(ctx, origin, "/"+sealed.ID+"/ping", srv.allow)
+	}
 	if err != nil {
 		sh.close(ReasonFailed, err)
 		close(sh.startupDone)

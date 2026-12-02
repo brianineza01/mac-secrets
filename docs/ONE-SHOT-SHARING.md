@@ -2,15 +2,17 @@
 
 `mac-secrets share [key...]` or `mac-secrets share --all` (or **Share** in the
 web UI) gives selected secrets or a whole environment its own
-short-lived web server and its own Cloudflare quick tunnel. The link works
-once, then the server and the tunnel shut down. Creating a share always
+short-lived web server and its own Cloudflare quick tunnel. The link permits
+one active recipient lease at a time. Acknowledgement or claim-grace expiry
+permanently closes the server and tunnel. Creating a share always
 requires fresh Touch ID / owner authentication, even on a timed-unlocked
 environment. Secrets are limited to 1 MiB, notes to 500 Unicode characters,
 expiry to 1s–24h, and the UI to 10 active shares by default.
 
 Supply distinct keys in the desired order, or `--all` without keys to share
 all secrets in the selected environment. Whole-environment shares sort keys
-alphabetically and carry the project/environment as their encrypted title.
+alphabetically and carry the project/environment as their encrypted title
+(truncated to 200 Unicode characters with an ellipsis when necessary).
 Empty environments fail before any authentication prompt. A share supports
 at most 500 secrets, each at most 1 MiB, and at most 4 MiB of combined values.
 Single-key shares retain the v1 payload format; multiple keys and whole
@@ -22,7 +24,9 @@ follows the payload order.
 quoted dotenv `KEY=value` assignments in payload order, suitable for import.
 Binary bundle values (invalid UTF-8 or containing NUL) require `--save`;
 formatting and stdout failures release the claim. `receive --save` validates
-all names and checks all conflicts before writing any values. Retry a
+all names and checks all conflicts before writing any values. The entire
+bundle is saved in one transaction; overwrites prompt once before writing,
+so canceled authentication leaves every original value untouched. Retry a
 conflict with `--overwrite` to replace existing values and add missing ones,
 or choose a different `-p`/`-e`. `--overwrite` requires `--save`. `--as` only
 renames single-secret shares; using it on a bundle releases the claim and
@@ -34,8 +38,8 @@ Mac                                              Cloudflare edge           Recip
 ───                                              ───────────────           ─────────
 Touch ID → read secret
 seal: AES-256-GCM, key from K (+ password)
-http.Server on 127.0.0.1:<random>    ── holds ciphertext + hashes of claim and link_auth
-cloudflared tunnel --url http://127.0.0.1:<random>
+http.Server on /tmp/ms-<random>/s.sock    ── holds ciphertext + hashes of claim and link_auth
+cloudflared tunnel --unix-socket /tmp/ms-<random>/s.sock
 wait: /quicktunnel → hostname, /ready → 200,
       1.1.1.1 resolves it, GET https://<host>/<id>/ping → 204
 print https://<words>.trycloudflare.com/<id>#<K>   (+ password)
@@ -43,12 +47,24 @@ print https://<words>.trycloudflare.com/<id>#<K>   (+ password)
                                                                            GET /<id>/meta   password? expiry?
                                                                            click Reveal (never automatic)
             ◄──────────────── POST /<id>/claim {link_auth, claim, client_id} ──────────────────
-check SHA-256(claim) → send blob once ───────────────────────────────────► decrypt in the browser / CLI
+check SHA-256(claim) → lease and send blob ───────────────────────────────────► decrypt in the browser / CLI
             ◄──────────────── POST /<id>/ack {link_auth, claim, lease} ────────────────────────────
 shut down server, SIGTERM cloudflared's process group, audit "share.close delivered"
 ```
 
 ## Lifecycle
+
+A successful `/claim` reserves one active lease for 30 seconds. The same
+client ID can retry a lost claim response and obtain that lease's ciphertext;
+a different recipient cannot claim or spend password attempts during it.
+`/ack` closes the share permanently after display or a committed local save.
+If no acknowledgement arrives before the grace period expires, it closes
+permanently as `claimed`, including when the original TTL passed during the
+lease. A failed local save before acknowledgement calls `/release`: this
+reopens the share for another attempt while its original TTL remains. If the
+TTL has passed, `/release` closes it as `expired` and returns 410, so the
+receiver keeps the decrypted data for recovery instead of claiming the link
+is still usable.
 
 | Ends because | Reason | Counts as shared |
 |---|---|---|
@@ -130,9 +146,15 @@ immediately before saving, so deletion/recreation cannot redirect a save
 through a stale database row ID.
 
 Successful saves return
-`{name, title?, note?, saved:true, project, env, count, saved_names}` after ack.
+`{name, title?, note?, saved:true, project, env, count, saved_names}`. If the
+acknowledgement response is lost, successful display and save responses still
+return 200 with `ack_unconfirmed:true`: plaintext stays available for display,
+and a committed save remains reported as saved. The sender closes on ack or
+automatically at grace expiry. The CLI likewise reports success and prints a
+closure-confirmation warning to stderr.
+
 Display-only single-secret receives return
-`{name, note?, saved:false, count:1, value?}` for UTF-8, or
+`{name, note?, saved:false, count:1, value?}` for UTF-8 without NUL, or
 `{name, note?, saved:false, count:1, value_base64, binary:true}` for binary data.
 Display-only bundles return
 `{name, title?, note?, saved:false, count, secrets:[{name, value?} | {name, value_base64, binary:true}]}`.
@@ -152,6 +174,8 @@ values are written. No plaintext is returned in these errors. Only when
 release fails does a 200 response carry `saved:false`, `save_error`, and
 recoverable single-value or bundle `secrets` fields with the same binary
 encoding, so no secret is lost.
+An explicit single-name collision detected before claim returns 409 with
+`code:"conflict"` and `conflicts:["KEY"]`.
 Receive errors retain `error` and include `code`, `burned`, and
 `attempts_left` when applicable. Wrong passwords return 422 with
 `code:"wrong_password"`; exhausted attempts return 410 with `code:"burned"`;
@@ -161,7 +185,8 @@ Malformed links return 400 (`invalid_link`), decryption errors 422
 (`decrypt_failed`). At most four receive/inspect requests run concurrently;
 additional requests receive 429 (`busy`). Active receives prevent idle
 shutdown and drain before the server stops. Network I/O does not hold the
-vault lock.
+vault lock. Passive `GET /api/shares?poll=1` requests do not reset the idle
+timeout; user requests and active shares still prevent idle shutdown.
 
 `POST /api/shares` accepts `{project, env, name?, names?, all?, expires?,
 no_password?, note?, attempts?}`. Provide exactly one of a nonempty `name`,
@@ -182,7 +207,9 @@ the password on the next line, avoiding link keys in process arguments.
 
 Every share is in the audit log (`share.create`, `share.claim` with the
 validated client IP (`CF-Connecting-IP` only for Cloudflare tunnels), `share.close` with the reason). The link,
-key and password are never logged.
+key and password are never logged. Web UI audit writes are queued in FIFO
+order and drained on shutdown; waiting for vault authentication does not
+delay delivering claimed ciphertext.
 
 ## Server surface (per share)
 
@@ -206,9 +233,12 @@ constrain requests; at most 1,024 client buckets are retained per share.
 `oneshot.Cloudflared` runs, per share:
 
 ```
-cloudflared tunnel --no-autoupdate --loglevel info --metrics 127.0.0.1:<free> --url http://127.0.0.1:<port>
+cloudflared tunnel --no-autoupdate --loglevel info --metrics 127.0.0.1:<free> --unix-socket /tmp/ms-<random>/s.sock
 ```
 
+- The per-share socket lives in a private `0700` directory with a short path
+  and is removed on shutdown. A sender crash cannot expose a different service
+  that later reuses a TCP port. Local/test tunnels still use loopback TCP.
 - In its own process group (Ctrl-C in the terminal doesn't race it); closed
   with SIGTERM, then SIGKILL after 3s.
 - `TUNNEL_*` environment variables are dropped, so a configured token can't
