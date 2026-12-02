@@ -1,6 +1,8 @@
 import { createRoot } from 'react-dom/client'
 import { ShareApp } from './ShareApp'
 import { isLinkKey } from './crypto'
+import '@ui-sdk/core/web.css'
+import '../theme.css'
 import './share.css'
 
 const { pathname, hash } = location

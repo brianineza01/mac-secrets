@@ -362,23 +362,111 @@ func waitForPageText(t *testing.T, conn *ws, want ...string) {
 	}
 }
 
+// pageIsVisibleJS defines isVisible, which a cosmetic filter can't fake: an
+// element hidden by display, visibility, opacity or a collapsed box fails it.
+const pageIsVisibleJS = `const isVisible = el => {
+	const style = getComputedStyle(el)
+	const rect = el.getBoundingClientRect()
+	return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0 && rect.width > 0 && rect.height > 0
+}`
+
 func clickShareButton(t *testing.T, conn *ws, label string) {
 	t.Helper()
-	chromeEval(t, conn, fmt.Sprintf(`(() => {
-		const button = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === %q)
-		if (!button || button.disabled) throw new Error('Missing enabled button')
-		button.click()
-	})()`, label), nil)
+	clickExact(t, conn, label)
 }
 
 func clickExact(t *testing.T, conn *ws, label string) {
 	t.Helper()
 	chromeEval(t, conn, fmt.Sprintf(`(() => {
+		%s
 		const buttons = [...document.querySelectorAll('button')]
 		const button = buttons.find(b => b.textContent.trim() === %q)
 		if (!button || button.disabled) throw new Error('missing enabled ' + %q + '; buttons=' + buttons.map(b => b.textContent.trim()).join(' | '))
+		if (!isVisible(button)) throw new Error(%q + ' button is hidden (display, visibility or empty box); a content blocker could hide it')
 		button.click()
-	})()`, label, label), nil)
+	})()`, pageIsVisibleJS, label, label, label), nil)
+}
+
+// Class and id names that upstream social-widget filter lists (AdGuard Social,
+// Fanboy Social) hide with cosmetic rules, plus the generic share- prefix.
+const blockerSelectors = `.share-button, .share-toolbar, .share-message, .share-footer, .share-title, .share-actions, .share-card, .share-dialog, #share-card, #share-title, [class*="share-"], [id*="share-"]`
+
+// simulateContentBlocker applies the upstream filters as a user stylesheet,
+// which the page's CSP doesn't cover, as a content-blocker extension would.
+func simulateContentBlocker(t *testing.T, conn *ws) {
+	t.Helper()
+	chromeCall(t, conn, "DOM.enable", nil)
+	chromeCall(t, conn, "CSS.enable", nil)
+	var tree struct {
+		FrameTree struct {
+			Frame struct {
+				ID string `json:"id"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+	if err := json.Unmarshal(chromeCall(t, conn, "Page.getFrameTree", nil), &tree); err != nil {
+		t.Fatal(err)
+	}
+	var sheet struct {
+		StyleSheetID string `json:"styleSheetId"`
+	}
+	if err := json.Unmarshal(chromeCall(t, conn, "CSS.createStyleSheet", map[string]any{"frameId": tree.FrameTree.Frame.ID}), &sheet); err != nil {
+		t.Fatal(err)
+	}
+	chromeCall(t, conn, "CSS.setStyleSheetText", map[string]any{
+		"styleSheetId": sheet.StyleSheetID,
+		"text":         blockerSelectors + " { display: none !important }",
+	})
+}
+
+// checkRecipientNotBlockable fails when the recipient page uses a class or id
+// that content-blocker lists target, or when any control or text on it is
+// invisible (which includes being hidden by simulateContentBlocker).
+func checkRecipientNotBlockable(t *testing.T, conn *ws, state string) {
+	t.Helper()
+	var report struct {
+		Matches int      `json:"matches"`
+		Hidden  []string `json:"hidden"`
+		Buttons int      `json:"buttons"`
+		Footer  bool     `json:"footer"`
+		Text    string   `json:"text"`
+		Heading bool     `json:"heading"`
+	}
+	chromeEval(t, conn, fmt.Sprintf(`(() => {
+		%s
+		const hidden = []
+		for (const el of document.querySelectorAll('main h1, main p, main button, main pre, main footer, main time, main label, main input')) {
+			if (!el.textContent.trim() && el.tagName !== 'INPUT') continue
+			if (!isVisible(el)) hidden.push(el.tagName + '.' + el.className + ': ' + el.textContent.trim().slice(0, 40))
+		}
+		const rects = [...document.querySelectorAll('main button')].map(b => [b.textContent.trim(), b.getBoundingClientRect()])
+		for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+			const [nameA, a] = rects[i], [nameB, b] = rects[j]
+			if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) hidden.push('buttons overlap: ' + nameA + ' / ' + nameB)
+		}
+		return {
+			matches: document.querySelectorAll(%q).length,
+			hidden,
+			buttons: document.querySelectorAll('main button').length,
+			footer: Boolean(document.querySelector('footer')),
+			text: document.body.innerText,
+			heading: Boolean(document.querySelector('main h1')),
+		}
+	})()`, pageIsVisibleJS, blockerSelectors), &report)
+	if report.Matches != 0 {
+		t.Errorf("%s: %d elements match content-blocker selectors", state, report.Matches)
+	}
+	if len(report.Hidden) != 0 {
+		t.Errorf("%s: invisible elements: %q", state, report.Hidden)
+	}
+	for _, forbidden := range []string{"URL fragment", "tunnel host", "mac-secrets receive"} {
+		if strings.Contains(report.Text, forbidden) {
+			t.Errorf("%s: recipient page contains %q", state, forbidden)
+		}
+	}
+	if report.Buttons == 0 || report.Footer || !report.Heading {
+		t.Errorf("%s: missing page structure: %+v", state, report)
+	}
 }
 
 func clickAria(t *testing.T, conn *ws, label string) {
@@ -468,17 +556,42 @@ func TestNShareRecipientChrome(t *testing.T) {
 		t.Errorf("loading the page used the share: %+v", meta)
 	}
 	var pageInfo struct {
-		Nonce  string `json:"nonce"`
-		Font   string `json:"font"`
-		Footer string `json:"footer"`
+		Nonce      string `json:"nonce"`
+		Font       string `json:"font"`
+		Footer     bool   `json:"footer"`
+		Text       string `json:"text"`
+		Backdrop   bool   `json:"backdrop"`
+		BrandMark  bool   `json:"brandMark"`
+		BrandName  string `json:"brandName"`
+		FaviconImg bool   `json:"faviconImg"`
+		CardRadius string `json:"cardRadius"`
+		CardBlur   string `json:"cardBlur"`
 	}
-	chromeEval(t, conn, `({nonce: document.querySelector('meta[property="csp-nonce"]')?.content, font: getComputedStyle(document.body).fontFamily, footer: document.querySelector('footer')?.innerText})`, &pageInfo)
+	chromeEval(t, conn, `({
+		nonce: document.querySelector('meta[property="csp-nonce"]')?.content,
+		font: getComputedStyle(document.body).fontFamily,
+		footer: Boolean(document.querySelector('footer')),
+		text: document.body.innerText,
+		backdrop: Boolean(document.querySelector('body svg.backdrop')),
+		brandMark: Boolean(document.querySelector('header .brand-mark svg')),
+		brandName: document.querySelector('header strong')?.textContent,
+		faviconImg: Boolean(document.querySelector('img[src="/favicon.svg"]')),
+		cardRadius: getComputedStyle(document.querySelector('main section')).borderRadius,
+		cardBlur: getComputedStyle(document.querySelector('main section')).backdropFilter,
+	})`, &pageInfo)
 	if pageInfo.Nonce == "" {
 		t.Error("recipient page has empty CSP nonce")
 	}
-	if strings.Contains(strings.ToLower(pageInfo.Font), "comic sans") || !strings.Contains(pageInfo.Footer, "mac-secrets receive") || strings.Contains(pageInfo.Footer, "End-to-end encrypted") {
-		t.Errorf("unexpected recipient presentation: %+v", pageInfo)
+	if !strings.Contains(strings.ToLower(pageInfo.Font), "comic sans") || !pageInfo.Backdrop || !pageInfo.BrandMark ||
+		pageInfo.BrandName != "mac-secrets" || pageInfo.FaviconImg || pageInfo.CardRadius != "24px" || pageInfo.CardBlur == "none" || pageInfo.CardBlur == "" {
+		t.Errorf("recipient page does not match the main app's branding: %+v", pageInfo)
 	}
+	if pageInfo.Footer || strings.Contains(pageInfo.Text, "URL fragment") || strings.Contains(pageInfo.Text, "tunnel host") || strings.Contains(pageInfo.Text, "mac-secrets receive") {
+		t.Errorf("unexpected recipient trust copy: %+v", pageInfo)
+	}
+	checkRecipientNotBlockable(t, conn, "ready")
+	simulateContentBlocker(t, conn)
+	checkRecipientNotBlockable(t, conn, "ready with content blocker")
 	dir := artifacts(t)
 	saveChromeScreenshot(t, conn, filepath.Join(dir, "4-share-password.png"))
 
@@ -497,7 +610,7 @@ func TestNShareRecipientChrome(t *testing.T) {
 
 	submit(s.Password)
 	waitForPageText(t, conn, shareNote)
-	waitForPageText(t, conn, "This link has been used and is now closed.")
+	waitForPageText(t, conn, "Link closed. Copy before leaving.")
 	var title, masked string
 	chromeEval(t, conn, "document.querySelector('h1').innerText", &title)
 	chromeEval(t, conn, "document.querySelector('#secret-value').textContent", &masked)
@@ -511,6 +624,7 @@ func TestNShareRecipientChrome(t *testing.T) {
 	if value != shareValue {
 		t.Errorf("Show displayed %q, want %q", value, shareValue)
 	}
+	checkRecipientNotBlockable(t, conn, "revealed with content blocker")
 
 	t.Run("copy_to_clipboard", func(t *testing.T) {
 		origin := s.url.Scheme + "://" + s.url.Host
@@ -525,7 +639,7 @@ func TestNShareRecipientChrome(t *testing.T) {
 			t.Skip("Chrome clipboard reads are unavailable")
 		}
 		clickShareButton(t, conn, "Copy")
-		waitForPageText(t, conn, "Copied the value to clipboard.")
+		waitForPageText(t, conn, "Copied.")
 		var copied string
 		chromeEval(t, conn, "navigator.clipboard.readText()", &copied)
 		if copied != shareValue {
@@ -542,7 +656,7 @@ func TestNShareRecipientChrome(t *testing.T) {
 	t.Run("reload_after_delivery", func(t *testing.T) {
 		chromeCall(t, conn, "Page.reload", nil)
 		// In local mode the listener has stopped by the time the sender exits.
-		waitForPageText(t, conn, "This link has already been opened, has expired, or was cancelled.", "ERR_CONNECTION_REFUSED")
+		waitForPageText(t, conn, "Link unavailable", "ERR_CONNECTION_REFUSED")
 		saveChromeScreenshot(t, conn, filepath.Join(dir, "7-share-reload.png"))
 	})
 }
@@ -575,20 +689,25 @@ func TestOShareWebUI(t *testing.T) {
 		chromeEval(t, conn, `(() => { const e = [...document.querySelectorAll('[role=menuitem]')].find(x => x.textContent.trim() === 'Share…'); if (!e) throw new Error('missing share action'); e.click() })()`, nil)
 		waitForPageText(t, conn, "Wrong passwords allowed")
 		// Change the default allowance from five to three.
-		chromeEval(t, conn, `(() => { const all = document.querySelectorAll('.share-dialog [role=combobox]'); if (!all[1]) throw new Error('missing attempts'); all[1].click() })()`, nil)
+		chromeEval(t, conn, `(() => { const all = document.querySelectorAll('.msc-dialog [role=combobox]'); if (!all[1]) throw new Error('missing attempts'); all[1].click() })()`, nil)
 		chromeEval(t, conn, `(() => { const e = [...document.querySelectorAll('[role=option]')].find(x => x.textContent.trim() === '3'); if (!e) throw new Error('missing attempts option'); e.click() })()`, nil)
-		typeText(".share-dialog textarea", note)
+		typeText(".msc-dialog textarea", note)
 		before := h.count()
-		chromeEval(t, conn, `window.shareOpeningText = []; window.shareObserver = new MutationObserver(() => { const d = document.querySelector('.share-dialog'); if (d) window.shareOpeningText.push(d.innerText) }); window.shareObserver.observe(document.body, {subtree:true, childList:true, characterData:true})`, nil)
+		chromeEval(t, conn, `window.shareOpeningText = []; window.shareObserver = new MutationObserver(() => { const d = document.querySelector('.msc-dialog'); if (d) window.shareOpeningText.push(d.innerText) }); window.shareObserver.observe(document.body, {subtree:true, childList:true, characterData:true})`, nil)
 		clickShareButton(t, conn, "Create share")
 		waitForPageText(t, conn, "Share is live.")
 		h.expectPrompts([]string{"POST", "/api/shares"}, before, h.entries(), 1, shareReason)
+		var blockable int
+		chromeEval(t, conn, `document.querySelectorAll('[class*="share-"], [id*="share-"]').length`, &blockable)
+		if blockable != 0 {
+			t.Errorf("share dialog uses %d class or id names that content blockers target", blockable)
+		}
 		var details struct {
 			Text     string   `json:"text"`
 			Observed string   `json:"observed"`
 			Values   []string `json:"values"`
 		}
-		chromeEval(t, conn, `(window.shareObserver.disconnect(), {text: document.querySelector('.share-dialog').innerText, observed: window.shareOpeningText.join("\n"), values: [...document.querySelectorAll('.share-dialog .share-copy-value')].map(e => e.textContent)})`, &details)
+		chromeEval(t, conn, `(window.shareObserver.disconnect(), {text: document.querySelector('.msc-dialog').innerText, observed: window.shareOpeningText.join("\n"), values: [...document.querySelectorAll('.msc-dialog .msc-copy-value')].map(e => e.textContent)})`, &details)
 		if strings.Contains(details.Text+details.Observed, "Opening a Cloudflare tunnel…") || len(details.Values) != 2 {
 			t.Fatalf("unexpected share dialog: %+v", details)
 		}
@@ -602,14 +721,14 @@ func TestOShareWebUI(t *testing.T) {
 	chromeEval(t, conn, `(() => { const e = [...document.querySelectorAll('nav[aria-label="Workspace"] a')].find(x => x.textContent.trim().startsWith('Shares')); if (!e) throw new Error('missing Shares navigation'); e.click() })()`, nil)
 	waitForPageText(t, conn, "Live and recent single-use links")
 	var rows int
-	chromeEval(t, conn, `document.querySelectorAll('.share-list-row').length`, &rows)
+	chromeEval(t, conn, `document.querySelectorAll('.msc-list-row').length`, &rows)
 	if rows != 2 {
 		t.Fatalf("expected two shares, got %d", rows)
 	}
-	click(`.share-list-row button[data-variant="destructive"]`)
+	click(`.msc-list-row button[data-variant="destructive"]`)
 	waitForPageText(t, conn, "You canceled the share.")
 	var rowStates []string
-	chromeEval(t, conn, `[...document.querySelectorAll('.share-list-row')].map(e => e.innerText)`, &rowStates)
+	chromeEval(t, conn, `[...document.querySelectorAll('.msc-list-row')].map(e => e.innerText)`, &rowStates)
 	if len(rowStates) != 2 || !slices.ContainsFunc(rowStates, func(s string) bool { return strings.Contains(s, "Waiting") && strings.Contains(s, "Copy link") }) || !slices.ContainsFunc(rowStates, func(s string) bool {
 		return strings.Contains(s, "You canceled the share.") && !strings.Contains(s, "Cancel share")
 	}) {
@@ -767,12 +886,15 @@ func TestQShareBundleRecipientChrome(t *testing.T) {
 		t.Error("recipient page did not remove the key fragment from location.href")
 	}
 
+	checkRecipientNotBlockable(t, conn, "bundle ready")
+	simulateContentBlocker(t, conn)
+	checkRecipientNotBlockable(t, conn, "bundle ready with content blocker")
 	chromeEval(t, conn, `document.querySelector('input[type=password]').focus()`, nil)
 	chromeEval(t, conn, `document.querySelector('input[type=password]').select()`, nil)
 	chromeCall(t, conn, "Input.insertText", map[string]any{"text": s.Password})
 	clickExact(t, conn, "Reveal secret")
 	waitForPageText(t, conn, bundleNote)
-	waitForPageText(t, conn, "This link has been used and is now closed.")
+	waitForPageText(t, conn, "Link closed. Copy before leaving.")
 
 	var presented struct {
 		Title   string   `json:"title"`
@@ -784,10 +906,10 @@ func TestQShareBundleRecipientChrome(t *testing.T) {
 	}
 	chromeEval(t, conn, `({
 		title: document.querySelector('h1').innerText,
-		badge: document.querySelector('.share-badge')?.innerText ?? '',
-		note: document.querySelector('.share-note')?.innerText ?? '',
-		names: [...document.querySelectorAll('.share-secret-name')].map(e => e.textContent),
-		values: [...document.querySelectorAll('.share-secret-value')].map(e => e.textContent),
+		badge: document.querySelector('.msr-badge')?.innerText ?? '',
+		note: document.querySelector('.msr-note')?.innerText ?? '',
+		names: [...document.querySelectorAll('.msr-secret-name')].map(e => e.textContent),
+		values: [...document.querySelectorAll('.msr-secret-value')].map(e => e.textContent),
 		buttons: [...document.querySelectorAll('button')].map(e => e.textContent.trim()),
 	})`, &presented)
 	if presented.Title != always || presented.Badge != "2 secrets" || presented.Note != bundleNote ||
@@ -804,19 +926,20 @@ func TestQShareBundleRecipientChrome(t *testing.T) {
 			t.Fatalf("bundle controls %q missing: %q", label, presented.Buttons)
 		}
 	}
+	checkRecipientNotBlockable(t, conn, "bundle revealed with content blocker")
 	dir := artifacts(t)
 	saveChromeScreenshot(t, conn, filepath.Join(dir, "8-share-bundle-masked.png"))
 
 	clickExact(t, conn, "Reveal all")
 	var revealed []string
-	chromeEval(t, conn, `[...document.querySelectorAll('.share-secret-value')].map(e => e.textContent)`, &revealed)
+	chromeEval(t, conn, `[...document.querySelectorAll('.msr-secret-value')].map(e => e.textContent)`, &revealed)
 	if !slices.Equal(revealed, []string{alphaVal, betaVal}) {
 		t.Fatalf("revealed rows = %q", revealed)
 	}
 	saveChromeScreenshot(t, conn, filepath.Join(dir, "9-share-bundle-revealed.png"))
 
 	clickExact(t, conn, "Download .env")
-	waitForPageText(t, conn, "Downloaded. The file is plaintext")
+	waitForPageText(t, conn, "Downloaded.")
 
 	t.Run("copy_dotenv", func(t *testing.T) {
 		origin := s.url.Scheme + "://" + s.url.Host
@@ -831,7 +954,7 @@ func TestQShareBundleRecipientChrome(t *testing.T) {
 			t.Skip("Chrome clipboard reads are unavailable")
 		}
 		clickExact(t, conn, "Copy all (.env)")
-		waitForPageText(t, conn, "Copied all values as .env to clipboard.")
+		waitForPageText(t, conn, "Copied.")
 		var copied string
 		chromeEval(t, conn, "navigator.clipboard.readText()", &copied)
 		if copied != bundleDotenv() {
@@ -878,21 +1001,21 @@ func TestRShareBundleWebUI(t *testing.T) {
 		waitForPageText(t, conn, "Share is live.")
 		h.expectPrompts([]string{"POST", "/api/shares"}, before, h.entries(), 1, reason)
 		var values []string
-		chromeEval(t, conn, `[...document.querySelectorAll('.share-dialog .share-copy-value')].map(e => e.textContent)`, &values)
+		chromeEval(t, conn, `[...document.querySelectorAll('.msc-dialog .msc-copy-value')].map(e => e.textContent)`, &values)
 		if len(values) != 2 {
 			t.Fatalf("share dialog values: %q", values)
 		}
 		creds := shareCredentials{URL: values[0], Password: values[1]}
 		checkLocalShare(t, creds)
 		var opening string
-		chromeEval(t, conn, `document.querySelector('.share-dialog')?.innerText ?? ''`, &opening)
+		chromeEval(t, conn, `document.querySelector('.msc-dialog')?.innerText ?? ''`, &opening)
 		if strings.Contains(opening, "Opening a Cloudflare tunnel…") {
 			t.Fatalf("local share announced a tunnel: %q", opening)
 		}
 		clickExact(t, conn, "Done")
 		if !waitFor(10*time.Second, func() bool {
 			var open bool
-			chromeEval(t, conn, `Boolean(document.querySelector('.share-dialog'))`, &open)
+			chromeEval(t, conn, `Boolean(document.querySelector('.msc-dialog'))`, &open)
 			return !open
 		}) {
 			t.Fatal("share dialog stayed open")
@@ -919,7 +1042,7 @@ func TestRShareBundleWebUI(t *testing.T) {
 		Names string `json:"names"`
 		Text  string `json:"text"`
 	}
-	chromeEval(t, conn, `[...document.querySelectorAll('.share-list-row')].map(row => ({title: row.querySelector('h2')?.innerText ?? '', names: row.querySelector('.share-names')?.innerText ?? '', text: row.innerText}))`, &rows)
+	chromeEval(t, conn, `[...document.querySelectorAll('.msc-list-row')].map(row => ({title: row.querySelector('h2')?.innerText ?? '', names: row.querySelector('.msc-names')?.innerText ?? '', text: row.innerText}))`, &rows)
 	wantNames := bundleAlpha + ", " + bundleBeta
 	var sawMulti, sawAll bool
 	for _, row := range rows {
