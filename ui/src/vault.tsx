@@ -1,6 +1,6 @@
 import { toast } from '@ui-sdk/react/toast'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, ApiError, onRead, setCsrf, type Env, type Project, type Selection, type Status } from './api'
+import { api, ApiError, onRead, setCsrf, type Env, type Project, type Selection, type SessionInfo, type Status } from './api'
 import { ClockContext } from './clock'
 import { formatUntil, lockState, pathOf, untilOf, type LockState } from './locks'
 import { parseRoute, routeHref, sameRoute, type Route, type View } from './route'
@@ -25,6 +25,7 @@ type VaultState = {
   selection: Selection
   view: View
   clearAfter: string
+  shareTunnel: string
   revealed: Revealed | null
   setClearAfter: (value: string) => void
   select: (selection: Selection) => void
@@ -63,6 +64,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash))
   const [creating, setCreating] = useState<Creating>(null)
   const [clearAfter, setClearAfter] = useState('45s')
+  const [shareTunnel, setShareTunnel] = useState('cloudflared')
   const [revealed, setRevealed] = useState<Revealed | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const revision = useRef(0)
@@ -189,9 +191,10 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     let live = true
     ;(async () => {
       try {
-        const session = await api<{ csrf_token: string; clear_after: string }>('session')
+        const session = await api<SessionInfo>('session')
         setCsrf(session.csrf_token)
         setClearAfter(session.clear_after)
+        setShareTunnel(session.share_tunnel || 'cloudflared')
         await refresh()
       } catch (error) {
         if (live) setFatal(error instanceof Error ? error.message : String(error))
@@ -251,10 +254,10 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo(
     () => ({
-      ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv, currentProject, creating,
+      ready, fatal, projects, status, selection, view, clearAfter, shareTunnel, revealed, currentEnv, currentProject, creating,
       setClearAfter, select, setView, hrefFor, setCreating, refresh, syncLocks, reveal, hide,
     }),
-    [ready, fatal, projects, status, selection, view, clearAfter, revealed, currentEnv, currentProject, creating, select, setView, hrefFor, refresh, syncLocks, reveal, hide],
+    [ready, fatal, projects, status, selection, view, clearAfter, shareTunnel, revealed, currentEnv, currentProject, creating, select, setView, hrefFor, refresh, syncLocks, reveal, hide],
   )
   return (
     <VaultContext value={value}>

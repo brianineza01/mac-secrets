@@ -10,8 +10,8 @@ import type { Selection } from '../api'
 import { ClockIcon, LinkIcon, SpinnerIcon, XIcon } from '../icons'
 import { CONFIRM_ON_MAC, usePrompting } from '../prompt'
 import { parseShareExpiry } from '../share-options'
-import { shareOutcome, useCancelShare, useShares } from '../shares'
-import { errorMessage } from '../vault'
+import { previewNames, shareOutcome, useCancelShare, useShares } from '../shares'
+import { errorMessage, useVault } from '../vault'
 import { PromptStatus } from './Prompt'
 import { ShareChips, ShareCopy } from './ShareStatus'
 
@@ -51,18 +51,51 @@ function ExpiryCountdown({ expiresAt }: { expiresAt: string }) {
 function CopyRow({ kind, value }: { kind: 'link' | 'password'; value: string }) {
   return (
     <div className="share-copy-row">
-      <code className="share-copy-value" title={value} data-agent-hidden>{value}</code>
+      <code className="share-copy-value" data-agent-hidden>{value}</code>
       <ShareCopy kind={kind} value={value} />
     </div>
   )
 }
 
+export type ShareDialogTarget = Selection & (
+  | { name: string }
+  | { names: string[] }
+  | { all: true; count: number }
+)
+
+function describeTarget(target: ShareDialogTarget) {
+  if ('names' in target) {
+    const count = target.names.length
+    return {
+      label: `${count} secrets`,
+      request: { names: target.names },
+      title: <>Share {count} secrets</>,
+      description: `${target.project}/${target.env}: ${previewNames(target.names)}`,
+    }
+  }
+  if ('all' in target) {
+    return {
+      label: `all ${target.count} secrets in ${target.project}/${target.env}`,
+      request: { all: true as const },
+      title: <>Share <span className="mono">{target.project}/{target.env}</span></>,
+      description: `All ${target.count} ${target.count === 1 ? 'secret' : 'secrets'} in this environment`,
+    }
+  }
+  return {
+    label: target.name,
+    request: { name: target.name },
+    title: <>Share <span className="mono">{target.name}</span></>,
+    description: `${target.project}/${target.env}`,
+  }
+}
+
 export function ShareDialog({ target, onClose, finalFocus }: {
-  target: Selection & { name: string }
+  target: ShareDialogTarget
   onClose: () => void
   finalFocus: () => HTMLElement | null
 }) {
   const { shares, create, error: statusError, refresh } = useShares()
+  const { shareTunnel } = useVault()
   const [id, setId] = useState<string>()
   const [expires, setExpires] = useState('15m')
   const [customExpiry, setCustomExpiry] = useState('')
@@ -73,6 +106,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
   const [pending, setPending] = useState(false)
   const waiting = usePrompting(pending)
   const title = useRef<HTMLHeadingElement>(null)
+  const { label, request, title: heading, description } = describeTarget(target)
   const share = shares.find((item) => item.id === id)
   const phase = share?.state ?? (id ? 'missing' : 'options')
   const { cancel, canceling } = useCancelShare(id)
@@ -81,7 +115,8 @@ export function ShareDialog({ target, onClose, finalFocus }: {
   const outcome = share?.state === 'closed' ? shareOutcome(share).message : ''
   const opening = phase === 'starting' && !canceling
   const unavailable = phase === 'missing' && !statusError
-  const announcement = opening ? 'Opening a Cloudflare tunnel…' : phase === 'live' ? 'Share is live.' : outcome
+  const openingText = shareTunnel === 'none' ? 'Starting local share link…' : 'Opening a Cloudflare tunnel…'
+  const announcement = opening ? openingText : phase === 'live' ? 'Share is live.' : outcome
 
   useEffect(() => {
     if (phase !== 'options') title.current?.focus()
@@ -94,7 +129,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
     setError('')
     try {
       setId(await create({
-        ...target, expires: duration, no_password: !password, attempts: password ? Number(attempts) : undefined, note,
+        project: target.project, env: target.env, ...request, expires: duration, no_password: !password, attempts: password ? Number(attempts) : undefined, note,
       }))
       setNote('')
     } catch (error) {
@@ -115,8 +150,8 @@ export function ShareDialog({ target, onClose, finalFocus }: {
         <header className="dialog-head">
           <span className="dialog-icon"><LinkIcon /></span>
           <div>
-            <DialogTitle className="share-dialog-title" ref={title} tabIndex={-1}>Share <span className="mono">{target.name}</span></DialogTitle>
-            <DialogDescription>{target.project}/{target.env}</DialogDescription>
+            <DialogTitle className="share-dialog-title" ref={title} tabIndex={-1}>{heading}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
           </div>
         </header>
 
@@ -175,7 +210,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
             <div className="dialog-actions">
               <DialogClose disabled={pending}>Cancel</DialogClose>
               <Button type="submit" data-variant="solid" disabled={pending || noteTooLong || !duration} aria-busy={pending || undefined}
-                data-agent-confirm={`Create a single-use sharing link for ${target.name}.`}>
+                data-agent-confirm={`Create a single-use sharing link for ${label}.`}>
                 {waiting ? CONFIRM_ON_MAC : 'Create share'}
               </Button>
             </div>
@@ -184,7 +219,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
           <div className="stack">
             {share && <ShareChips share={share} canceling={canceling} />}
             {opening && (
-              <p className="prompt-status" aria-hidden="true"><SpinnerIcon className="spin" />Opening a Cloudflare tunnel…</p>
+              <p className="prompt-status" aria-hidden="true"><SpinnerIcon className="spin" />{openingText}</p>
             )}
             {share?.state === 'live' && !canceling && (
               <>
@@ -226,7 +261,7 @@ export function ShareDialog({ target, onClose, finalFocus }: {
 function TrustNote() {
   return (
     <p className="share-trust note">
-      The recipient can decrypt the secret on their Mac with <strong>Receive a link</strong> or <code>{"mac-secrets receive '<link>'"}</code>.
+      Anyone can open this link directly in a browser — no mac-secrets needed. Recipients who use mac-secrets can also import it with <strong>Receive a link</strong> or <code>{"mac-secrets receive '<link>'"}</code>.
     </p>
   )
 }

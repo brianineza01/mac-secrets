@@ -16,7 +16,7 @@
   --amber-ink: #271b0a;
   --focus: light-dark(#815019, #f3cb8b);
   --error: light-dark(#9e261d, #f39c94);
-  --font: "Comic Sans MS", "Comic Sans", "Chalkboard SE", cursive, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   font-family: var(--font);
   line-height: 1.5;
@@ -211,6 +211,8 @@ body {
   font-size: 0.8125rem;
 }
 
+.share-footer code { font-family: var(--mono); font-size: 0.9em; }
+
 .visually-hidden {
   position: absolute;
   inline-size: 1px;
@@ -219,3 +221,85 @@ body {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+.share-shell:has(.share-secrets) { inline-size: min(100% - 2rem, 38rem); }
+
+.share-bundle-count { margin: 0; }
+
+.share-badge {
+  display: inline-block;
+  padding: 0.125rem 0.625rem;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  background: var(--well);
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.share-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.share-button.small {
+  min-block-size: 2.25rem;
+  padding: 0.25rem 0.75rem;
+  border-radius: 0.625rem;
+  font-size: 0.875rem;
+}
+
+.share-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.share-secrets {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.share-secret {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.875rem;
+  background: var(--well);
+}
+
+.share-secret-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+}
+
+.share-secret-name {
+  font: 700 0.875rem/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.share-secret-value {
+  margin: 0;
+  max-block-size: 10rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font: 0.875rem/1.5 var(--mono);
+}
+
+.share-secret-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.share-secret .share-copy-status { margin: 0; }

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime"
@@ -41,11 +42,12 @@ func (r Reason) Shared() bool { return r == ReasonDelivered || r == ReasonClaime
 
 // Event kinds.
 const (
-	EventReady   = "ready"   // the link works
-	EventVisited = "visited" // first time someone loaded the page or its status
-	EventClaimed = "claimed" // ciphertext released
-	EventWrong   = "wrong"   // a claim with the wrong key or password
-	EventClosed  = "closed"
+	EventReady    = "ready"    // the link works
+	EventVisited  = "visited"  // first time someone loaded the page or its status
+	EventClaimed  = "claimed"  // ciphertext released
+	EventReleased = "released" // claim released back to live
+	EventWrong    = "wrong"    // a claim with the wrong key or password
+	EventClosed   = "closed"
 )
 
 // Event is something that happened to a share.
@@ -61,15 +63,16 @@ type Event struct {
 // server answers for one share. It holds only the ciphertext and the hash of
 // the claim token.
 type server struct {
-	id          string
-	claimHash   [32]byte
-	password    bool
-	maxAttempts int
-	page        fs.FS
-	trustCF     bool // take the client IP from CF-Connecting-IP
-	now         func() time.Time
-	emit        func(Event)
-	closeWith   func(Reason, error)
+	id           string
+	linkAuthHash [32]byte
+	claimHash    [32]byte
+	password     bool
+	maxAttempts  int
+	page         fs.FS
+	trustCF      bool // take the client IP from CF-Connecting-IP
+	now          func() time.Time
+	emit         func(Event)
+	closeWith    func(Reason, error)
 
 	mu        sync.Mutex
 	blob      []byte
@@ -78,32 +81,28 @@ type server struct {
 	claimedAt time.Time
 	visited   bool
 	closed    bool
+	ready     bool
+	reason    Reason
+	err       error
+	lease     string
 	hosts     map[string]bool
 	origins   map[string]bool
-	limiter   limiter
+	limiters  map[string]*limiter
 }
 
 func (s *server) allow(host string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	host = strings.ToLower(host)
 	s.hosts[host] = true
 	s.origins["https://"+host] = true
 	s.origins["http://"+host] = true
 }
 
-// shutdown stops answering and drops the ciphertext.
-func (s *server) shutdown() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	clear(s.blob)
-	s.blob = nil
-}
-
 func (s *server) clientIP(r *http.Request) string {
 	if s.trustCF {
-		if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
-			return ip
+		if ip := net.ParseIP(r.Header.Get("CF-Connecting-IP")); ip != nil {
+			return ip.String()
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -125,17 +124,24 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 
 	s.mu.Lock()
-	hostOK := s.hosts[r.Host]
-	limited := !s.limiter.take(s.now())
-	closed := s.closed
+	hostOK := s.hosts[strings.ToLower(r.Host)]
 	s.mu.Unlock()
 	if !hostOK {
 		fail(w, http.StatusMisdirectedRequest, "unknown host")
 		return
 	}
+	s.mu.Lock()
+	limited := !s.takeIP(s.clientIP(r))
+	closed := s.closed
+	ready := s.ready
+	s.mu.Unlock()
 	if limited {
 		h.Set("Retry-After", "5")
 		fail(w, http.StatusTooManyRequests, "too many requests; try again in a few seconds")
+		return
+	}
+	if !ready && r.URL.Path != "/"+s.id+"/ping" {
+		fail(w, http.StatusServiceUnavailable, "share starting")
 		return
 	}
 
@@ -178,8 +184,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.claim(w, r)
 	case "POST ack":
 		s.ack(w, r)
+	case "POST release":
+		s.release(w, r)
 	default:
-		if action == "" || action == "meta" || action == "ping" || action == "claim" || action == "ack" {
+		if action == "" || action == "meta" || action == "ping" || action == "claim" || action == "ack" || action == "release" {
 			fail(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
@@ -200,6 +208,18 @@ func (s *server) asset(w http.ResponseWriter, r *http.Request, name string) {
 	if err != nil {
 		fail(w, http.StatusNotFound, "not found")
 		return
+	}
+	if name == "index.html" {
+		nonce, err := randomToken(24)
+		if err != nil {
+			fail(w, 500, "nonce generation failed")
+			return
+		}
+		tag := `<meta property="csp-nonce" content="` + nonce + `" />`
+		html := strings.ReplaceAll(string(data), `<meta property="csp-nonce" />`, tag)
+		html = strings.ReplaceAll(html, `<meta property="csp-nonce">`, tag)
+		data = []byte(html)
+		w.Header().Set("Content-Security-Policy", strings.Replace(CSP, "style-src 'self'", "style-src 'self' 'nonce-"+nonce+"'", 1))
 	}
 	media := mime.TypeByExtension(path.Ext(name))
 	switch path.Ext(name) {
@@ -239,7 +259,7 @@ type metaResponse struct {
 
 func (s *server) meta(w http.ResponseWriter) {
 	s.mu.Lock()
-	m := metaResponse{Password: s.password, ExpiresAt: s.expiresAt.UTC(), AttemptsLeft: s.maxAttempts - s.attempts, Claimed: !s.claimedAt.IsZero()}
+	m := metaResponse{Password: s.password, ExpiresAt: s.expiresAt.UTC(), AttemptsLeft: max(s.maxAttempts-s.attempts, 0), Claimed: !s.claimedAt.IsZero()}
 	s.mu.Unlock()
 	respond(w, http.StatusOK, m)
 }
@@ -275,94 +295,183 @@ func (s *server) checkPost(w http.ResponseWriter, r *http.Request, dst any) bool
 }
 
 type claimRequest struct {
-	Claim string `json:"claim"`
+	LinkAuth string `json:"link_auth"`
+	Claim    string `json:"claim"`
+	ClientID string `json:"client_id,omitempty"`
+	Lease    string `json:"lease,omitempty"`
 }
-
 type claimResponse struct {
-	Blob string `json:"blob"`
+	Blob  string `json:"blob"`
+	Lease string `json:"lease"`
 }
-
 type errorResponse struct {
 	Error        string `json:"error"`
+	Code         string `json:"code,omitempty"`
 	AttemptsLeft *int   `json:"attempts_left,omitempty"`
+	Burned       bool   `json:"burned"`
 }
 
-func (s *server) claim(w http.ResponseWriter, r *http.Request) {
+// terminateLocked commits the terminal reason and erases ciphertext before cleanup.
+func (s *server) terminateLocked(reason Reason, err error) bool {
+	if s.closed {
+		return false
+	}
+	s.closed, s.reason, s.err = true, reason, err
+	clear(s.blob)
+	s.blob = nil
+	s.lease = ""
+	return true
+}
+func (s *server) expireLocked() bool {
+	if s.closed {
+		return true
+	}
+	if !s.claimedAt.IsZero() {
+		if !s.now().Before(s.claimedAt.Add(claimGrace)) {
+			s.terminateLocked(ReasonClaimed, nil)
+		}
+	} else if !s.now().Before(s.expiresAt) {
+		s.terminateLocked(ReasonExpired, nil)
+	}
+	return s.closed
+}
+func proofMatch(token string, hash [32]byte) bool {
+	raw, _ := b64.DecodeString(token)
+	sum := sha256.Sum256(raw)
+	return subtle.ConstantTimeCompare(sum[:], hash[:]) == 1
+}
+func (s *server) request(w http.ResponseWriter, r *http.Request) (claimRequest, bool) {
 	var req claimRequest
 	if !s.checkPost(w, r, &req) {
+		return req, false
+	}
+	if !ValidToken(req.LinkAuth) || !ValidToken(req.Claim) || (req.Lease != "" && !ValidToken(req.Lease)) {
+		respond(w, 400, errorResponse{Error: "invalid request", Code: "invalid_request"})
+		return req, false
+	}
+	return req, true
+}
+func (s *server) claim(w http.ResponseWriter, r *http.Request) {
+	req, ok := s.request(w, r)
+	if !ok {
 		return
 	}
-	token, err := b64.DecodeString(req.Claim)
-	sum := sha256.Sum256(token)
-	match := err == nil && len(token) == 32 && subtle.ConstantTimeCompare(sum[:], s.claimHash[:]) == 1
-
 	s.mu.Lock()
-	if s.closed {
+	if s.expireLocked() {
+		reason, err := s.reason, s.err
 		s.mu.Unlock()
-		fail(w, http.StatusGone, "this share is closed")
+		s.closeWith(reason, err)
+		fail(w, 410, "this share is closed")
 		return
 	}
-	if !match {
-		s.attempts++
-		left := max(s.maxAttempts-s.attempts, 0)
+	if !proofMatch(req.LinkAuth, s.linkAuthHash) {
 		s.mu.Unlock()
-		ip := s.clientIP(r)
-		s.emit(Event{Kind: EventWrong, At: s.now(), IP: ip, AttemptsLeft: left})
-		if left == 0 {
-			s.closeWith(ReasonBurned, nil)
-			respond(w, http.StatusForbidden, errorResponse{Error: "wrong link or password; this share has been destroyed", AttemptsLeft: &left})
+		respond(w, 403, errorResponse{Error: "invalid link key", Code: "invalid_link"})
+		return
+	}
+	if !proofMatch(req.Claim, s.claimHash) {
+		if !s.password {
+			s.mu.Unlock()
+			respond(w, 403, errorResponse{Error: "invalid link key", Code: "invalid_link"})
 			return
 		}
-		respond(w, http.StatusForbidden, errorResponse{Error: "wrong link or password", AttemptsLeft: &left})
+		s.attempts++
+		left := max(s.maxAttempts-s.attempts, 0)
+		burned := left == 0
+		if burned {
+			s.terminateLocked(ReasonBurned, nil)
+		}
+		s.mu.Unlock()
+		s.emit(Event{Kind: EventWrong, At: s.now(), IP: s.clientIP(r), AttemptsLeft: left})
+		msg, code := fmt.Sprintf("wrong password; %d attempts left", left), "wrong_password"
+		if left == 1 {
+			msg = "wrong password; 1 attempt left"
+		}
+		if burned {
+			msg, code = "wrong password; this share has been destroyed", "burned"
+			s.closeWith(ReasonBurned, nil)
+		}
+		respond(w, 403, errorResponse{Error: msg, Code: code, AttemptsLeft: &left, Burned: burned})
 		return
 	}
 	first := s.claimedAt.IsZero()
-	if first {
-		s.claimedAt = s.now()
+	if !first && req.ClientID != s.lease && req.Lease != s.lease {
+		s.mu.Unlock()
+		respond(w, 410, errorResponse{Error: "this share is claimed by another recipient", Code: "claimed"})
+		return
 	}
-	blob := b64.EncodeToString(s.blob)
+	if first {
+		lease := req.ClientID
+		if !ValidToken(lease) {
+			lease = ""
+		}
+		if lease == "" {
+			var err error
+			lease, err = randomToken(32)
+			if err != nil {
+				s.mu.Unlock()
+				fail(w, 500, "lease generation failed")
+				return
+			}
+		}
+		s.lease, s.claimedAt = lease, s.now()
+	}
+	blob, lease := b64.EncodeToString(s.blob), s.lease
 	s.mu.Unlock()
 	if first {
 		s.emit(Event{Kind: EventClaimed, At: s.now(), IP: s.clientIP(r)})
 	}
-	respond(w, http.StatusOK, claimResponse{Blob: blob})
+	respond(w, 200, claimResponse{Blob: blob, Lease: lease})
 }
-
-// ack ends the share once the recipient has decrypted it. It needs the claim
-// token too, so nobody else can cut a recipient's retry window short.
-func (s *server) ack(w http.ResponseWriter, r *http.Request) {
-	var req claimRequest
-	if !s.checkPost(w, r, &req) {
-		return
-	}
-	token, err := b64.DecodeString(req.Claim)
-	sum := sha256.Sum256(token)
-	if err != nil || subtle.ConstantTimeCompare(sum[:], s.claimHash[:]) != 1 {
-		fail(w, http.StatusForbidden, "wrong claim")
+func (s *server) ack(w http.ResponseWriter, r *http.Request)     { s.finish(w, r, false) }
+func (s *server) release(w http.ResponseWriter, r *http.Request) { s.finish(w, r, true) }
+func (s *server) finish(w http.ResponseWriter, r *http.Request, release bool) {
+	req, ok := s.request(w, r)
+	if !ok {
 		return
 	}
 	s.mu.Lock()
-	claimed := !s.claimedAt.IsZero()
-	s.mu.Unlock()
-	if !claimed {
-		fail(w, http.StatusConflict, "not claimed yet")
+	if s.expireLocked() {
+		reason, err := s.reason, s.err
+		s.mu.Unlock()
+		s.closeWith(reason, err)
+		fail(w, 410, "this share is closed")
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
+	if !proofMatch(req.LinkAuth, s.linkAuthHash) || !proofMatch(req.Claim, s.claimHash) {
+		s.mu.Unlock()
+		respond(w, 403, errorResponse{Error: "invalid link key", Code: "invalid_link"})
+		return
 	}
-	s.closeWith(ReasonDelivered, nil)
-}
-
-// claimDeadline is when a claimed share closes without an ack, or zero.
-func (s *server) claimDeadline() time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.claimedAt.IsZero() {
-		return time.Time{}
+		s.mu.Unlock()
+		fail(w, 409, "not claimed yet")
+		return
 	}
-	return s.claimedAt.Add(claimGrace)
+	if req.Lease != s.lease {
+		s.mu.Unlock()
+		respond(w, 410, errorResponse{Error: "another recipient holds the lease", Code: "claimed"})
+		return
+	}
+	closed := !release
+	if release {
+		s.claimedAt, s.lease = time.Time{}, ""
+		if !s.now().Before(s.expiresAt) {
+			s.terminateLocked(ReasonExpired, nil)
+			closed = true
+		}
+	} else {
+		s.terminateLocked(ReasonDelivered, nil)
+	}
+	reason, err := s.reason, s.err
+	s.mu.Unlock()
+	// The terminal state is committed before the response is visible.
+	w.WriteHeader(http.StatusNoContent)
+	if closed {
+		s.closeWith(reason, err)
+	} else if release {
+		s.emit(Event{Kind: EventReleased, At: s.now(), IP: s.clientIP(r)})
+	}
 }
 
 func respond(w http.ResponseWriter, status int, value any) {
@@ -372,11 +481,11 @@ func respond(w http.ResponseWriter, status int, value any) {
 }
 
 func fail(w http.ResponseWriter, status int, message string) {
-	respond(w, status, errorResponse{Error: message})
+	respond(w, status, errorResponse{Error: message, Code: map[int]string{400: "invalid_request", 410: "gone"}[status]})
 }
 
-// limiter is a token bucket shared by every client of one share; the claim
-// attempt cap is the real brute-force limit.
+// limiter is one client IP's token bucket; the claim attempt cap bounds
+// online password guessing independently.
 type limiter struct {
 	tokens float64
 	last   time.Time
@@ -398,4 +507,27 @@ func (l *limiter) take(now time.Time) bool {
 	}
 	l.tokens--
 	return true
+}
+
+// takeIP maintains a bounded set of independent buckets. Holds s.mu.
+func (s *server) takeIP(ip string) bool {
+	if s.limiters == nil {
+		s.limiters = make(map[string]*limiter)
+	}
+	l := s.limiters[ip]
+	if l == nil {
+		if len(s.limiters) >= 1024 {
+			var oldest string
+			var at time.Time
+			for k, v := range s.limiters {
+				if oldest == "" || v.last.Before(at) {
+					oldest, at = k, v.last
+				}
+			}
+			delete(s.limiters, oldest)
+		}
+		l = &limiter{}
+		s.limiters[ip] = l
+	}
+	return l.take(s.now())
 }

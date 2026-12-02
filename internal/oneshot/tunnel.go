@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -104,16 +105,30 @@ func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost f
 	if err != nil {
 		return nil, err
 	}
-	args := append(append([]string(nil), c.args...), "tunnel", "--no-autoupdate", "--loglevel", "info", "--metrics", metrics, "--url", origin)
+	config, err := os.CreateTemp("", "mac-secrets-cloudflared-*.yml")
+	if err != nil {
+		return nil, err
+	}
+	config.Close()
+	configPath := config.Name()
+	opened := false
+	defer func() {
+		if !opened {
+			os.Remove(configPath)
+		}
+	}()
+	args := append(append([]string(nil), c.args...), "tunnel", "--config", configPath, "--no-autoupdate", "--loglevel", "info", "--metrics", metrics, "--url", origin)
 	cmd := exec.Command(bin, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = cloudflaredEnv()
+	cmd.WaitDelay = 3 * time.Second
 	out := &tailBuffer{max: 8 << 10, log: c.Log}
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start cloudflared: %w", err)
 	}
-	e := &cloudflaredEndpoint{cmd: cmd, done: make(chan struct{}), out: out}
+	e := &cloudflaredEndpoint{cmd: cmd, done: make(chan struct{}), out: out, config: configPath}
+	recordTunnel(cmd.Process.Pid)
 	go func() {
 		err := cmd.Wait()
 		e.mu.Lock()
@@ -121,10 +136,10 @@ func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost f
 			e.err = fmt.Errorf("cloudflared exited (%v): %s", err, out.problem())
 		}
 		e.mu.Unlock()
+		os.Remove(configPath)
 		forgetTunnel(cmd.Process.Pid)
 		close(e.done)
 	}()
-	recordTunnel(cmd.Process.Pid)
 
 	fail := func(err error) (Endpoint, error) {
 		e.Close()
@@ -143,6 +158,7 @@ func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost f
 	if err := reach(); err != nil {
 		return fail(err)
 	}
+	opened = true
 	return e, nil
 }
 
@@ -151,13 +167,17 @@ func (c Cloudflared) Open(ctx context.Context, origin, probe string, allowHost f
 func (c Cloudflared) waitReady(ctx context.Context, e *cloudflaredEndpoint, metrics string) (string, error) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	get := func(p string, dst any) int {
-		resp, err := client.Get("http://" + metrics + p)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+metrics+p, nil)
+		if err != nil {
+			return 0
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return 0
 		}
 		defer resp.Body.Close()
 		if dst != nil {
-			json.NewDecoder(resp.Body).Decode(dst)
+			json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(dst)
 		}
 		return resp.StatusCode
 	}
@@ -214,16 +234,27 @@ func (c Cloudflared) waitReachable(ctx context.Context, e *cloudflaredEndpoint, 
 	client := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				h, port, err := net.SplitHostPort(addr)
 				if err != nil {
 					return nil, err
 				}
-				ips, err := r.LookupHost(ctx, h)
+				ips, err := lookupWithFallback(ctx, r, h)
 				if err != nil {
 					return nil, err
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0], port))
+				for _, ip := range ips {
+					var conn net.Conn
+					conn, err = dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+					if err == nil {
+						return conn, nil
+					}
+				}
+				if err == nil {
+					err = errors.New("DNS returned no addresses")
+				}
+				return nil, err
 			},
 			TLSHandshakeTimeout: 5 * time.Second,
 			DisableKeepAlives:   true,
@@ -232,9 +263,11 @@ func (c Cloudflared) waitReachable(ctx context.Context, e *cloudflaredEndpoint, 
 	}
 	last := errors.New("not tried")
 	for {
-		if _, err := r.LookupHost(ctx, host); err != nil {
-			last = fmt.Errorf("DNS: %w", err)
-		} else if resp, err := client.Get("https://" + host + probe); err != nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+probe, nil)
+		if err != nil {
+			return err
+		}
+		if resp, err := client.Do(req); err != nil {
 			last = err
 		} else {
 			resp.Body.Close()
@@ -243,6 +276,7 @@ func (c Cloudflared) waitReachable(ctx context.Context, e *cloudflaredEndpoint, 
 			}
 			last = fmt.Errorf("probe returned %s", resp.Status)
 		}
+
 		if c.Log != nil {
 			c.Log("mac-secrets: link not reachable yet: " + last.Error())
 		}
@@ -286,21 +320,36 @@ func freeLoopbackAddr() (string, error) {
 // cloudflaredEnv drops TUNNEL_* variables that would change what the quick
 // tunnel does (a token or named tunnel, a different origin).
 func cloudflaredEnv() []string {
+	allowed := map[string]bool{}
+	for _, k := range []string{"PATH", "HOME", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		allowed[k] = true
+	}
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TUNNEL_") {
-			continue
+		k, _, _ := strings.Cut(kv, "=")
+		if allowed[k] {
+			env = append(env, kv)
 		}
-		env = append(env, kv)
 	}
 	return env
 }
 
+func lookupWithFallback(ctx context.Context, r *net.Resolver, host string) ([]string, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ips, err := r.LookupHost(lookupCtx, host)
+	cancel()
+	if err == nil && len(ips) > 0 {
+		return ips, nil
+	}
+	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
 type cloudflaredEndpoint struct {
-	cmd  *exec.Cmd
-	url  string
-	done chan struct{}
-	out  *tailBuffer
+	config string
+	cmd    *exec.Cmd
+	url    string
+	done   chan struct{}
+	out    *tailBuffer
 
 	mu      sync.Mutex
 	closing bool
@@ -328,8 +377,12 @@ func (e *cloudflaredEndpoint) Close() error {
 	case <-e.done:
 	case <-time.After(3 * time.Second):
 		syscall.Kill(-e.cmd.Process.Pid, syscall.SIGKILL)
-		<-e.done
+		select {
+		case <-e.done:
+		case <-time.After(3 * time.Second):
+		}
 	}
+	os.Remove(e.config)
 	return nil
 }
 
@@ -351,6 +404,9 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	}
 	if t.log != nil {
 		t.line = append(t.line, p...)
+		if len(t.line) > t.max {
+			t.line = t.line[len(t.line)-t.max:]
+		}
 		for {
 			i := bytes.IndexByte(t.line, '\n')
 			if i < 0 {
@@ -413,16 +469,31 @@ func (t *tailBuffer) lastLines(n int) string {
 
 func tunnelDir() string { return filepath.Join(os.TempDir(), "mac-secrets-tunnels") }
 
-func recordTunnel(pid int) {
-	dir := tunnelDir()
-	if os.MkdirAll(dir, 0o700) != nil {
-		return
-	}
-	os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)), []byte(strconv.Itoa(os.Getpid())), 0o600)
+type tunnelRecord struct {
+	Owner    int    `json:"owner"`
+	Identity string `json:"identity"`
 }
 
+func processIdentity(pid int) string {
+	out, err := exec.Command("ps", "-ww", "-o", "lstart=,args=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+func recordTunnel(pid int) {
+	dir := tunnelDir()
+	if os.MkdirAll(dir, 0700) != nil {
+		return
+	}
+	identity := processIdentity(pid)
+	if identity == "" {
+		return
+	}
+	data, _ := json.Marshal(tunnelRecord{Owner: os.Getpid(), Identity: identity})
+	os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)), data, 0600)
+}
 func forgetTunnel(pid int) { os.Remove(filepath.Join(tunnelDir(), strconv.Itoa(pid))) }
-
 func reapTunnels() {
 	entries, err := os.ReadDir(tunnelDir())
 	if err != nil {
@@ -430,16 +501,26 @@ func reapTunnels() {
 	}
 	for _, ent := range entries {
 		pid, err := strconv.Atoi(ent.Name())
-		if err != nil {
+		if err != nil || pid <= 1 {
 			continue
 		}
 		raw, _ := os.ReadFile(filepath.Join(tunnelDir(), ent.Name()))
-		owner, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if owner > 0 && alive(owner) {
+		var record tunnelRecord
+		if json.Unmarshal(raw, &record) != nil || record.Identity == "" {
+			forgetTunnel(pid)
 			continue
 		}
-		if alive(pid) && isCloudflared(pid) {
+		if record.Owner > 0 && alive(record.Owner) {
+			continue
+		}
+		if alive(pid) && processIdentity(pid) == record.Identity && isCloudflared(pid) {
 			syscall.Kill(-pid, syscall.SIGTERM)
+			// Re-check identity before escalation; a reused PID must never be killed.
+			time.AfterFunc(3*time.Second, func() {
+				if alive(pid) && processIdentity(pid) == record.Identity && isCloudflared(pid) {
+					syscall.Kill(-pid, syscall.SIGKILL)
+				}
+			})
 		}
 		forgetTunnel(pid)
 	}
@@ -452,7 +533,7 @@ func alive(pid int) bool {
 
 func isCloudflared(pid int) bool {
 	out, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
-	return err == nil && strings.HasSuffix(strings.TrimSpace(string(out)), "cloudflared")
+	return err == nil && filepath.Base(strings.TrimSpace(string(out))) == "cloudflared"
 }
 
 // parseLink splits a share link into its base URL, id and fragment.
@@ -469,12 +550,13 @@ func parseLink(link string) (base, id, fragment string, err error) {
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return "", "", "", badLinkError("not a share link")
 	}
-	id = strings.Trim(u.Path, "/")
-	if id == "" || strings.Contains(id, "/") {
-		return "", "", "", badLinkError("not a share link: expected https://<host>/<id>#<key>")
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.RawPath != "" {
+		return "", "", "", badLinkError("not a share link: unexpected URL components")
 	}
-	if u.Fragment == "" {
-		return "", "", "", badLinkError("the link is incomplete: the part after # is missing (some apps cut it off; copy the whole link)")
+	path := strings.TrimSuffix(u.Path, "/")
+	id = strings.TrimPrefix(path, "/")
+	if path != "/"+id || !ValidID(id) || !ValidLinkKey(u.Fragment) {
+		return "", "", "", badLinkError("not a share link: expected https://<host>/<id>#<key>")
 	}
 	return u.Scheme + "://" + u.Host, id, u.Fragment, nil
 }

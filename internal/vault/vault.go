@@ -426,6 +426,20 @@ type revealPlan struct {
 // policy. With names, each name must exist in at least one environment and is
 // read from every environment that has it.
 func (v *Vault) RevealMany(envs []store.Env, names []string, purpose string) ([]Revealed, error) {
+	return v.revealMany(envs, names, purpose, false)
+}
+
+// RevealForced requires fresh owner authentication, even during a timed unlock.
+// Empty names selects all active secrets; an empty environment needs no prompt.
+func (v *Vault) RevealForced(env store.Env, names []string, purpose string) (map[string][]byte, error) {
+	sets, err := v.revealMany([]store.Env{env}, names, purpose, true)
+	if err != nil {
+		return nil, err
+	}
+	return sets[0].Values, nil
+}
+
+func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, force bool) ([]Revealed, error) {
 	if len(envs) == 0 {
 		return nil, errors.New("no environment selected")
 	}
@@ -480,7 +494,7 @@ func (v *Vault) RevealMany(envs []store.Env, names []string, purpose string) ([]
 		if len(p.secrets) == 0 {
 			continue
 		}
-		if p.env.UnlockTTLSeconds == 0 {
+		if force || p.env.UnlockTTLSeconds == 0 {
 			p.auth = true
 			continue
 		}
@@ -502,7 +516,11 @@ func (v *Vault) RevealMany(envs []store.Env, names []string, purpose string) ([]
 			p.auth, p.grant = true, p.env.UnlockTTLSeconds
 		}
 	}
-	if reason := revealManyReason(plans, purpose); reason != "" {
+	reason := revealManyReason(plans, purpose)
+	if force && reason != "" && len(names) == 0 && (purpose == "share" || purpose == "ui-share") {
+		reason = "share all secrets from " + planPaths(plans)
+	}
+	if reason != "" {
 		if err := v.Auth.Authenticate(reason); err != nil {
 			return nil, err
 		}

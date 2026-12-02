@@ -16,12 +16,14 @@ import (
 const (
 	DefaultTTL         = 15 * time.Minute
 	MaxTTL             = 24 * time.Hour
+	MaxExpiry          = MaxTTL
 	DefaultMaxAttempts = 5
 	MaxMaxAttempts     = 20
 )
 
 // Options configure one share.
 type Options struct {
+	Expires     time.Duration // alias for TTL; takes precedence when nonzero
 	TTL         time.Duration // from when the link works; DefaultTTL when zero
 	MaxAttempts int           // wrong claims before the share is destroyed
 	Tunnel      Tunnel        // Local{} when nil
@@ -45,11 +47,12 @@ type Share struct {
 	endpoint Endpoint
 	stopWake func()
 
-	once   sync.Once
-	done   chan struct{}
-	reason Reason
-	err    error
-	mu     sync.Mutex
+	once        sync.Once
+	done        chan struct{}
+	startupDone chan struct{}
+	reason      Reason
+	err         error
+	mu          sync.Mutex
 }
 
 // Done is closed after the share has fully shut down.
@@ -66,6 +69,10 @@ func (s *Share) Result() (Reason, error) {
 func (s *Share) Revoke() { s.close(ReasonRevoked, nil) }
 
 func (s *Share) close(reason Reason, err error) {
+	s.srv.mu.Lock()
+	s.srv.terminateLocked(reason, err)
+	reason, err = s.srv.reason, s.srv.err
+	s.srv.mu.Unlock()
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.reason, s.err = reason, err
@@ -75,7 +82,7 @@ func (s *Share) close(reason Reason, err error) {
 }
 
 func (s *Share) teardown() {
-	s.srv.shutdown()
+	<-s.startupDone
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	if err := s.httpSrv.Shutdown(ctx); err != nil {
 		s.httpSrv.Close()
@@ -97,14 +104,23 @@ func (s *Share) teardown() {
 // returns, use Revoke. The share closes itself when the secret is delivered,
 // when it expires, or after too many wrong passwords.
 func Start(ctx context.Context, sealed Sealed, opt Options) (*Share, error) {
+	if opt.Expires != 0 {
+		opt.TTL = opt.Expires
+	}
 	if opt.TTL == 0 {
 		opt.TTL = DefaultTTL
 	}
-	if opt.TTL < 0 || opt.TTL > MaxTTL {
+	if opt.TTL < time.Second || opt.TTL > MaxTTL {
 		return nil, fmt.Errorf("expiry must be between 1s and %s", MaxTTL)
 	}
-	if opt.MaxAttempts <= 0 {
+	if opt.MaxAttempts == 0 {
 		opt.MaxAttempts = DefaultMaxAttempts
+	}
+	if opt.MaxAttempts < 1 || opt.MaxAttempts > MaxMaxAttempts {
+		return nil, fmt.Errorf("attempts must be between 1 and %d", MaxMaxAttempts)
+	}
+	if !ValidID(sealed.ID) || !ValidLinkKey(sealed.Key) {
+		return nil, ErrBadLink
 	}
 	if opt.Tunnel == nil {
 		opt.Tunnel = Local{}
@@ -122,9 +138,9 @@ func Start(ctx context.Context, sealed Sealed, opt Options) (*Share, error) {
 		return nil, err
 	}
 	origin := "http://" + listener.Addr().String()
-	sh := &Share{ID: sealed.ID, Password: sealed.Password, done: make(chan struct{})}
+	sh := &Share{ID: sealed.ID, Password: sealed.Password, done: make(chan struct{}), startupDone: make(chan struct{})}
 	srv := &server{
-		id: sealed.ID, claimHash: sealed.ClaimHash, password: sealed.Password != "",
+		id: sealed.ID, linkAuthHash: sealed.LinkAuthHash, claimHash: sealed.ClaimHash, password: sealed.Password != "",
 		maxAttempts: opt.MaxAttempts, page: opt.Page, trustCF: opt.Tunnel.TrustsForwardedIP(),
 		now: opt.Now, emit: emit, closeWith: sh.close,
 		blob:  append([]byte(nil), sealed.Blob...),
@@ -139,37 +155,57 @@ func Start(ctx context.Context, sealed Sealed, opt Options) (*Share, error) {
 
 	endpoint, err := opt.Tunnel.Open(ctx, origin, "/"+sealed.ID+"/ping", srv.allow)
 	if err != nil {
-		srv.shutdown()
-		sh.httpSrv.Close()
+		sh.close(ReasonFailed, err)
+		close(sh.startupDone)
+		<-sh.Done()
 		return nil, err
 	}
-	sh.endpoint = endpoint
+	var stopWake func()
+	if ctx.Err() == nil && opt.KeepAwake != nil {
+		stopWake = opt.KeepAwake()
+	}
+	srv.mu.Lock()
+	sh.endpoint, sh.stopWake = endpoint, stopWake
 	sh.URL = endpoint.URL() + "/" + sealed.ID + "#" + sealed.Fragment()
 	sh.ExpiresAt = opt.Now().Add(opt.TTL)
-	srv.mu.Lock()
 	srv.expiresAt = sh.ExpiresAt
-	srv.mu.Unlock()
-	if opt.KeepAwake != nil {
-		sh.stopWake = opt.KeepAwake()
+	if ctx.Err() != nil {
+		srv.terminateLocked(ReasonRevoked, ctx.Err())
 	}
-	emit(Event{Kind: EventReady, At: opt.Now()})
-	go sh.watch(opt.TTL)
+	select {
+	case <-endpoint.Done():
+		err := endpoint.Err()
+		if err == nil {
+			err = errors.New("the tunnel stopped during startup")
+		}
+		srv.terminateLocked(ReasonFailed, err)
+	default:
+	}
+	closed := srv.closed
+	if !closed {
+		srv.ready = true
+		emit(Event{Kind: EventReady, At: opt.Now()})
+	}
+	srv.mu.Unlock()
+	close(sh.startupDone)
+	if closed {
+		sh.close(ReasonRevoked, ctx.Err())
+		<-sh.Done()
+		return nil, errors.New("share closed during startup")
+	}
+	go sh.watch()
 	return sh, nil
 }
 
 // watch closes the share on expiry, after the claim grace period, or when
 // the tunnel stops.
-func (s *Share) watch(ttl time.Duration) {
-	expire := time.NewTimer(ttl)
-	defer expire.Stop()
+func (s *Share) watch() {
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		select {
 		case <-s.done:
 			return
-		case <-expire.C:
-			s.close(ReasonExpired, nil)
 		case <-s.endpoint.Done():
 			err := s.endpoint.Err()
 			if err == nil {
@@ -178,8 +214,13 @@ func (s *Share) watch(ttl time.Duration) {
 			s.close(ReasonFailed, err)
 			return
 		case <-tick.C:
-			if d := s.srv.claimDeadline(); !d.IsZero() && !s.srv.now().Before(d) {
-				s.close(ReasonClaimed, nil)
+			s.srv.mu.Lock()
+			closed := s.srv.expireLocked()
+			reason, err := s.srv.reason, s.srv.err
+			s.srv.mu.Unlock()
+			if closed {
+				s.close(reason, err)
+				return
 			}
 		}
 	}

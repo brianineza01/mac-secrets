@@ -20,6 +20,13 @@ export function useShares() {
   return state
 }
 
+const PREVIEW_NAMES = 5
+
+export function previewNames(names: string[]) {
+  const shown = names.slice(0, PREVIEW_NAMES).join(', ')
+  return names.length > PREVIEW_NAMES ? `${shown} +${names.length - PREVIEW_NAMES} more` : shown
+}
+
 const outcomes = {
   delivered: { label: 'Sent', tone: 'ok', message: 'Sent. The link is closed.' },
   claimed: { label: 'Sent', tone: 'ok', message: 'Sent. The link is closed.' },
@@ -48,8 +55,9 @@ export function useCancelShare(id: string | undefined) {
     try {
       await revoke(id)
     } catch (error) {
-      setCanceling(false)
       toast.error(errorMessage(error))
+    } finally {
+      setCanceling(false)
     }
   }
 

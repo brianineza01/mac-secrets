@@ -3,8 +3,11 @@ import { Field, FieldLabel } from '@ui-sdk/react/field'
 import { Input } from '@ui-sdk/react/input'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { claimToken, deriveKeys, openBlob } from './crypto'
+import { claimToken, deriveKeys, linkAuthToken, newClientId, normalizePassword, openBlob } from './crypto'
 import type { Payload } from './crypto'
+import { revealedTitle } from './payload'
+import type { Closure } from './payload'
+import { Revealed } from './Revealed'
 
 type Meta = {
   password: boolean
@@ -14,9 +17,15 @@ type Meta = {
 }
 
 type ShareState =
-  | { kind: 'loading' | 'incomplete' | 'gone' | 'destroyed' | 'unreadable' }
+  | { kind: 'loading' | 'incomplete' | 'gone' | 'claimed' | 'destroyed' | 'unreadable' }
+  | { kind: 'unreachable'; message: string }
   | { kind: 'ready'; meta: Meta }
-  | { kind: 'revealed'; payload: Payload; value: string; binary: boolean }
+  | { kind: 'revealed'; payload: Payload; closure: Closure }
+
+type ApiFailure = { error?: string; code?: string; attempts_left?: number; burned?: boolean }
+
+const UNREACHABLE = 'Could not reach the share. Check your connection and try again.'
+const BLOCKED = 'The request did not reach the share. Try again in a moment.'
 
 const relativeTime = new Intl.RelativeTimeFormat(undefined, { numeric: 'always' })
 
@@ -43,34 +52,37 @@ function attemptCount(count: number): string {
   return `${count} ${count === 1 ? 'attempt' : 'attempts'} left`
 }
 
-function postClaim(endpoint: string, claim: string, keepalive = false) {
+function postJson(endpoint: string, body: Record<string, string>, { keepalive = false, timeout = 15000 } = {}) {
   return fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ claim }),
+    body: JSON.stringify(body),
     credentials: 'omit',
     redirect: 'error',
     keepalive,
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(timeout),
   })
 }
 
-function decodeValue(base64: string) {
-  const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))
+// Proxies in front of the share can answer with an HTML page instead of JSON.
+async function readJson<T>(response: Response): Promise<T | undefined> {
   try {
-    return { value: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), binary: false }
+    return await response.json()
   } catch {
-    return { value: base64, binary: true }
+    return undefined
   }
 }
+
+const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms))
 
 export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }) {
   const [state, setState] = useState<ShareState>({ kind: linkKey ? 'loading' : 'incomplete' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [retryable, setRetryable] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  const [clientId] = useState(newClientId)
   const [wrongPassword, setWrongPassword] = useState(false)
-  const [shown, setShown] = useState(false)
-  const [copyStatus, setCopyStatus] = useState('')
   const inFlight = useRef(false)
   const passwordInput = useRef<HTMLInputElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -80,19 +92,25 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
     if (!linkKey) return
 
     let active = true
+    const show = (next: ShareState) => { if (active) setState(next) }
     fetch(base + '/meta', {
       credentials: 'omit',
       redirect: 'error',
+      cache: 'no-store',
       signal: AbortSignal.timeout(15000),
     }).then(async (response) => {
-      if (!response.ok) throw new Error('Share unavailable')
-      const meta: Meta = await response.json()
-      if (active) setState({ kind: 'ready', meta })
-    }).catch(() => {
-      if (active) setState({ kind: 'gone' })
-    })
+      if (response.status === 404 || response.status === 410) return show({ kind: 'gone' })
+      const meta = response.ok ? await readJson<Meta>(response) : undefined
+      if (!meta || typeof meta.password !== 'boolean') return show({ kind: 'unreachable', message: response.ok ? BLOCKED : UNREACHABLE })
+      show(meta.claimed ? { kind: 'claimed' } : { kind: 'ready', meta })
+    }).catch(() => show({ kind: 'unreachable', message: UNREACHABLE }))
     return () => { active = false }
-  }, [base, linkKey])
+  }, [base, linkKey, attempt])
+
+  function retryMeta() {
+    setState({ kind: 'loading' })
+    setAttempt((count) => count + 1)
+  }
 
   useEffect(() => {
     if (state.kind !== 'loading') heading.current?.focus()
@@ -105,76 +123,95 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
     }
   }, [wrongPassword])
 
+  async function confirmClosed(lease: string, claim: string, linkAuth: string) {
+    for (let tries = 0; tries < 2; tries++) {
+      try {
+        const response = await postJson(base + '/ack', { link_auth: linkAuth, claim, lease }, { keepalive: true, timeout: 5000 })
+        if (response.ok) return true
+        if (response.status >= 400 && response.status < 500) return false
+      } catch {
+        // Retry once, then report the closure as unconfirmed.
+      }
+      if (tries === 0) await wait(1000)
+    }
+    return false
+  }
+
   async function reveal(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!linkKey || state.kind !== 'ready' || inFlight.current) return
 
     const { meta } = state
     const password = passwordInput.current?.value ?? ''
-    if (meta.password && password === '') return
+    if (meta.password && normalizePassword(password) === '') {
+      setError('Enter the password from the sender.')
+      passwordInput.current?.focus()
+      return
+    }
 
     inFlight.current = true
     setBusy(true)
     setError('')
+    setRetryable(false)
     setWrongPassword(false)
+
+    const transient = (message: string) => {
+      setError(message)
+      setRetryable(true)
+    }
 
     try {
       const keys = await deriveKeys(id, linkKey, password)
       const claim = claimToken(keys.claim)
+      const linkAuth = linkAuthToken(keys.linkAuth)
       let response: Response
       try {
-        response = await postClaim(base + '/claim', claim)
+        response = await postJson(base + '/claim', { link_auth: linkAuth, claim, client_id: clientId })
       } catch {
-        setState({ kind: 'gone' })
+        transient(UNREACHABLE + ' You can retry for a short time.')
         return
       }
 
-      if (response.status === 403) {
-        const { attempts_left: left } = await response.json()
-        if (typeof left !== 'number') {
-          setState({ kind: 'gone' })
-        } else if (left <= 0) {
+      if (!response.ok) {
+        const failure = await readJson<ApiFailure>(response)
+        const left = failure?.attempts_left
+        if (failure?.code === 'burned' || failure?.burned || (failure?.code === 'wrong_password' && left === 0)) {
           setState({ kind: 'destroyed' })
-        } else if (meta.password) {
-          setState({ kind: 'ready', meta: { ...meta, attempts_left: left } })
+        } else if (failure?.code === 'wrong_password') {
+          const remaining = typeof left === 'number' ? left : meta.attempts_left - 1
+          setState({ kind: 'ready', meta: { ...meta, attempts_left: remaining } })
           setWrongPassword(true)
-          setError('Wrong password. ' + attemptCount(left) + '.')
-        } else {
+          setError('Wrong password. ' + attemptCount(remaining) + '.')
+        } else if (failure?.code === 'invalid_link') {
           setState({ kind: 'incomplete' })
+        } else if (failure?.code === 'claimed') {
+          setState({ kind: 'claimed' })
+        } else if (failure?.code === 'gone' || response.status === 404 || response.status === 410) {
+          setState({ kind: 'gone' })
+        } else if (response.status === 429) {
+          transient('Too many requests. Wait a few seconds and try again.')
+        } else {
+          transient(BLOCKED)
         }
         return
       }
 
-      if (response.status === 429) {
-        setError('Too many requests. Wait a few seconds and try again.')
+      const body = await readJson<{ blob?: string; lease?: string }>(response)
+      if (!body || typeof body.blob !== 'string' || typeof body.lease !== 'string') {
+        transient(BLOCKED)
         return
       }
-      if (!response.ok) {
-        setState({ kind: 'gone' })
-        return
-      }
+      const { blob, lease } = body
 
-      const { blob } = await response.json()
       const payload = await openBlob(id, keys.encryption, blob)
-      const decoded = decodeValue(payload.value)
-      void postClaim(base + '/ack', claim, true).catch(() => {})
-      setState({ kind: 'revealed', payload, ...decoded })
+      setState({ kind: 'revealed', payload, closure: 'pending' })
+      const closed = await confirmClosed(lease, claim, linkAuth)
+      setState((current) => current.kind === 'revealed' ? { ...current, closure: closed ? 'closed' : 'unconfirmed' } : current)
     } catch {
       setState({ kind: 'unreadable' })
     } finally {
       inFlight.current = false
       setBusy(false)
-    }
-  }
-
-  async function copy(value: string) {
-    try {
-      await navigator.clipboard.writeText(value)
-      setCopyStatus('Copied to clipboard.')
-    } catch {
-      setCopyStatus(shown
-        ? 'Could not copy. Select the value to copy it manually.'
-        : 'Could not copy. Show the value to copy it manually.')
     }
   }
 
@@ -186,11 +223,19 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
       break
     case 'incomplete':
       title = 'This link is incomplete'
-      message = 'Ask the sender for the full link. Some apps cut off the part after #.'
+      message = 'The key in this link is missing or incorrect. Ask the sender for the full link. Some apps cut off the part after #.'
       break
     case 'gone':
       title = 'This link is unavailable'
       message = 'This link has already been opened, has expired, or was cancelled.'
+      break
+    case 'claimed':
+      title = 'This link is being opened elsewhere'
+      message = 'Another browser or device already opened this link. Ask the sender for a new link if that wasn’t you.'
+      break
+    case 'unreachable':
+      title = 'Could not check this link'
+      message = state.message
       break
     case 'destroyed':
       title = 'This share was destroyed'
@@ -206,7 +251,7 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
         : 'You can open this link once. Open it when you’re ready to copy the secret.'
       break
     case 'revealed':
-      title = state.payload.name
+      title = revealedTitle(state.payload)
       break
   }
 
@@ -221,6 +266,12 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
         <h1 id="share-title" ref={heading} tabIndex={-1}>{title}</h1>
         {message && <p className="share-message" role={state.kind === 'loading' ? 'status' : undefined}>{message}</p>}
 
+        {state.kind === 'unreachable' && (
+          <div className="share-form">
+            <Button className="share-button primary" onClick={retryMeta}>Retry</Button>
+          </div>
+        )}
+
         {state.kind === 'ready' && (
           <form className="share-form" onSubmit={reveal}>
             {state.meta.password && (
@@ -234,7 +285,7 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
                   spellCheck={false}
                   required
                   readOnly={busy}
-                  onValueChange={() => { setWrongPassword(false); setError('') }}
+                  onValueChange={() => { setWrongPassword(false); setRetryable(false); setError('') }}
                 />
               </Field>
             )}
@@ -246,7 +297,7 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
               focusableWhenDisabled
               data-agent-confirm="Open this one-shot share?"
             >
-              {busy ? 'Revealing…' : 'Reveal secret'}
+              {busy ? 'Revealing…' : retryable ? 'Retry' : 'Reveal secret'}
             </Button>
             <div className="share-meta">
               <Expiry timestamp={state.meta.expires_at} />
@@ -256,34 +307,13 @@ export function ShareApp({ id, linkKey }: { id: string; linkKey: string | null }
           </form>
         )}
 
-        {state.kind === 'revealed' && (
-          <div className="share-result">
-            {state.payload.note && <p className="share-message share-note">{state.payload.note}</p>}
-            <div className="share-value">
-              <p className="share-value-label">{state.binary ? 'Value (Base64)' : 'Value'}</p>
-              <pre id="secret-value" data-agent-secret>
-                {shown ? state.value : (
-                  <>
-                    <span aria-hidden="true">••••••••••••</span>
-                    <span className="visually-hidden">Value hidden</span>
-                  </>
-                )}
-              </pre>
-            </div>
-            <div className="share-actions">
-              <Button className="share-button" aria-controls="secret-value" onClick={() => setShown((visible) => !visible)}>
-                {shown ? 'Hide' : 'Show'}
-              </Button>
-              <Button className="share-button primary" onClick={() => copy(state.value)}>Copy</Button>
-            </div>
-            <p className="share-copy-status" role="status">{copyStatus}</p>
-            <p className="share-closed">This link has been used and is now closed. Copy the value before leaving.</p>
-          </div>
-        )}
+        {state.kind === 'revealed' && <Revealed payload={state.payload} closure={state.closure} />}
       </section>
 
       <footer className="share-footer">
-        End-to-end encrypted: the key is in the link after #, which is never sent to the server.
+        The decryption key stays in the URL fragment (#) and is not sent in API requests. This page is served by the
+        sender’s tunnel host; for full end-to-end trust without relying on that host, open the link with{' '}
+        <code>mac-secrets receive</code>.
       </footer>
     </main>
   )

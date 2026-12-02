@@ -12,15 +12,18 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
+	"github.com/brianineza/mac-secrets/internal/dotenv"
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
@@ -30,21 +33,26 @@ type shareLink struct {
 	URL       string    `json:"url"`
 	Password  string    `json:"password"`
 	ExpiresAt time.Time `json:"expires_at"`
+	Count     int       `json:"count"`
+	Names     []string  `json:"names"`
 }
 
 func (a *App) shareCmd() *cobra.Command {
 	var ttl time.Duration
 	var attempts int
 	var tunnelKind, note string
-	var noPassword, asJSON bool
+	var noPassword, asJSON, all bool
 	cmd := &cobra.Command{
-		Use:               "share <key>",
-		Short:             "Share one secret through a short-lived, single-use link",
-		Args:              cobra.ExactArgs(1),
+		Use:               "share [key...]",
+		Short:             "Share secrets through a short-lived, single-use link",
+		Args:              cobra.ArbitraryArgs,
 		ValidArgsFunction: a.completeFirstSecret,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if ttl <= 0 || ttl > oneshot.MaxTTL {
-				return errors.New("--expires must be greater than zero and at most 24h")
+			if ttl < time.Second || ttl > oneshot.MaxTTL {
+				return errors.New("--expires must be at least 1s and at most 24h")
+			}
+			if utf8.RuneCountInString(note) > oneshot.MaxNoteRunes {
+				return errors.New("--note must be at most 500 characters")
 			}
 			if attempts < 1 || attempts > oneshot.MaxMaxAttempts {
 				return fmt.Errorf("--attempts must be between 1 and %d", oneshot.MaxMaxAttempts)
@@ -54,9 +62,22 @@ func (a *App) shareCmd() *cobra.Command {
 				return err
 			}
 
-			key := args[0]
-			if !store.ValidName(key) {
-				return invalidKeyError()
+			if all == (len(args) > 0) {
+				return errors.New("provide one or more keys, or --all without keys")
+			}
+			names := slices.Clone(args)
+			seen := make(map[string]bool, len(names))
+			for _, name := range names {
+				if !store.ValidName(name) {
+					return invalidKeyError()
+				}
+				if seen[name] {
+					return fmt.Errorf("duplicate key %q", name)
+				}
+				seen[name] = true
+			}
+			if len(names) > oneshot.MaxBundleSecrets {
+				return fmt.Errorf("cannot share more than %d secrets", oneshot.MaxBundleSecrets)
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -65,13 +86,52 @@ func (a *App) shareCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			values, err := v.Reveal(env, []string{key}, "share")
+			if all {
+				secrets, err := v.Store.ListSecrets(env, false)
+				if err != nil {
+					return err
+				}
+				if len(secrets) == 0 {
+					return fmt.Errorf("no secrets in %s", env.Path())
+				}
+				if len(secrets) > oneshot.MaxBundleSecrets {
+					return fmt.Errorf("cannot share more than %d secrets", oneshot.MaxBundleSecrets)
+				}
+				names = nil
+			}
+			values, err := v.RevealForced(env, names, "share")
 			if err != nil {
 				return err
 			}
-			value := values[key]
-			sealed, err := oneshot.Seal(oneshot.Payload{Name: key, Value: value, Note: note}, !noPassword)
-			clear(value)
+			defer func() {
+				for _, value := range values {
+					clear(value)
+				}
+			}()
+			if all {
+				for name := range values {
+					names = append(names, name)
+				}
+				slices.Sort(names)
+				if len(names) == 0 {
+					return fmt.Errorf("no secrets in %s", env.Path())
+				}
+			}
+			payload := oneshot.Payload{Note: note}
+			key := ""
+			if !all && len(names) == 1 {
+				key = names[0]
+				payload.Name, payload.Value = key, values[key]
+			} else {
+				for _, name := range names {
+					payload.Secrets = append(payload.Secrets, oneshot.SecretItem{Name: name, Value: values[name]})
+				}
+				if all {
+					payload.Title = env.Path()
+				}
+			}
+			sealed, err := oneshot.Seal(payload, !noPassword)
+			payload.Clear()
 			if err != nil {
 				return err
 			}
@@ -99,7 +159,18 @@ func (a *App) shareCmd() *cobra.Command {
 
 			var mu sync.Mutex
 			var createErr error
+			auditDetail := func(detail string) string {
+				if key != "" {
+					return detail
+				}
+				scope := fmt.Sprintf("%d secrets (%s)", len(names), strings.Join(names, ", "))
+				if all {
+					scope = "all " + scope
+				}
+				return scope + ", " + detail
+			}
 			logEvent := func(action, detail string) {
+				detail = auditDetail(detail)
 				if err := v.Store.LogEvent(action, env, key, detail); err != nil {
 					a.note("Could not write %s to the audit log", action)
 				}
@@ -121,7 +192,7 @@ func (a *App) shareCmd() *cobra.Command {
 					}
 					switch event.Kind {
 					case oneshot.EventReady:
-						createErr = v.Store.LogEvent(store.ActionShareCreate, env, key, createDetail)
+						createErr = v.Store.LogEvent(store.ActionShareCreate, env, key, auditDetail(createDetail))
 					case oneshot.EventVisited:
 						a.note("Link opened from %s", ip)
 					case oneshot.EventWrong:
@@ -157,7 +228,14 @@ func (a *App) shareCmd() *cobra.Command {
 				return errors.New("share cancelled")
 			}
 
-			link := shareLink{URL: share.URL, Password: share.Password, ExpiresAt: share.ExpiresAt}
+			link := shareLink{URL: share.URL, Password: share.Password, ExpiresAt: share.ExpiresAt, Count: len(names), Names: names}
+			if !asJSON {
+				if all {
+					a.note("Sharing all %d secrets from %s", len(names), env.Path())
+				} else {
+					a.note("Sharing %d secrets from %s", len(names), env.Path())
+				}
+			}
 			mu.Lock()
 			err = link.print(a.Stdout, asJSON, duration)
 			mu.Unlock()
@@ -189,7 +267,8 @@ func (a *App) shareCmd() *cobra.Command {
 		},
 	}
 	flags := cmd.Flags()
-	flags.DurationVar(&ttl, "expires", oneshot.DefaultTTL, "how long the link stays open (maximum 24h)")
+	flags.BoolVar(&all, "all", false, "share all secrets in the selected environment")
+	flags.DurationVar(&ttl, "expires", oneshot.DefaultTTL, "how long the link stays open (1s–24h)")
 	flags.BoolVar(&noPassword, "no-password", false, "share with the link alone")
 	flags.IntVar(&attempts, "attempts", oneshot.DefaultMaxAttempts, "wrong passwords allowed before the link is destroyed (1–20)")
 	flags.StringVar(&tunnelKind, "tunnel", "cloudflare", "tunnel to use (cloudflare or none for a local link)")
@@ -243,14 +322,17 @@ func keepShareAwake() func() {
 }
 
 func (a *App) receiveCmd() *cobra.Command {
-	var save bool
+	var save, allowLocal, overwrite bool
 	var name string
 	cmd := &cobra.Command{
-		Use:               "receive <link>",
+		Use:               "receive [link|-]",
 		Short:             "Open and decrypt a single-use share link locally",
-		Args:              cobra.ExactArgs(1),
+		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if overwrite && !save {
+				return errors.New("--overwrite requires --save")
+			}
 			var v *vault.Vault
 			var env store.Env
 			if cmd.Flags().Changed("as") {
@@ -267,46 +349,130 @@ func (a *App) receiveCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				// Check before claiming: a claimed link can't be opened again.
-				if name != "" {
-					if _, err := v.Store.GetSecret(env, name); err == nil {
-						return fmt.Errorf("secret %q in %s: %w", name, env.Path(), store.ErrExists)
-					} else if !errors.Is(err, store.ErrNotFound) {
-						return err
-					}
-				}
 			}
-
-			payload, err := a.receiveShare(cmd.Context(), args[0])
+			input := bufio.NewReader(a.Stdin)
+			link := ""
+			if len(args) > 0 {
+				link = args[0]
+			}
+			if link == "" || link == "-" {
+				line, err := input.ReadString('\n')
+				if err != nil && !errors.Is(err, io.EOF) {
+					return fmt.Errorf("read share link: %w", err)
+				}
+				link = strings.TrimSpace(line)
+			}
+			claimed, err := a.receiveShare(cmd.Context(), link, allowLocal || a.Getenv("MAC_SECRETS_ALLOW_LOCAL_SHARE") == "1", input)
 			if err != nil {
 				return err
 			}
-			defer clear(payload.Value)
-
-			if save {
-				targetName := name
-				if targetName == "" {
-					targetName = payload.Name
+			payload := claimed.Payload
+			defer claimed.Payload.Clear()
+			items := payload.Items()
+			bundle := payload.IsBundle() || len(items) > 1
+			finish := func(f func(context.Context) error) error {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 5*time.Second)
+				defer cancel()
+				return f(cleanupCtx)
+			}
+			release := func() {
+				if err := finish(claimed.Release); err != nil {
+					a.note("Could not release the share; it may no longer be usable")
 				}
-				if err := v.Add(env, targetName, payload.Value, vault.Options{}); err != nil {
-					// The link is used up now, so don't lose the value.
-					a.Stdout.Write(payload.Value)
-					if a.StdoutTTY {
-						io.WriteString(a.Stdout, "\n")
+			}
+
+			if bundle && cmd.Flags().Changed("as") {
+				release()
+				return errors.New("--as can only be used with a single-secret share")
+			}
+			savedNames := make([]string, 0, len(items))
+			if save {
+				invalid, conflicts := []string{}, []string{}
+				for _, item := range items {
+					targetName := item.Name
+					if !bundle && name != "" {
+						targetName = name
 					}
-					return fmt.Errorf("not saved (the value is printed above; the link is used up): %w", err)
+					savedNames = append(savedNames, targetName)
+					if !store.ValidName(targetName) {
+						invalid = append(invalid, targetName)
+						continue
+					}
+					if !overwrite {
+						if _, err := v.Store.GetSecret(env, targetName); err == nil {
+							conflicts = append(conflicts, targetName)
+						} else if !errors.Is(err, store.ErrNotFound) {
+							release()
+							return err
+						}
+					}
+				}
+				if len(invalid) > 0 {
+					release()
+					return fmt.Errorf("invalid secret names: %q", invalid)
+				}
+				if len(conflicts) > 0 {
+					release()
+					return fmt.Errorf("not saved; secrets already exist in %s: %s; use --overwrite, a different -p/-e, or --as <new-name> for a single secret: %w", env.Path(), strings.Join(conflicts, ", "), store.ErrExists)
+				}
+				for i, item := range items {
+					var saveErr error
+					if overwrite {
+						_, saveErr = v.Set(env, savedNames[i], item.Value, vault.Options{})
+					} else {
+						saveErr = v.Add(env, savedNames[i], item.Value, vault.Options{})
+					}
+					if saveErr != nil {
+						release()
+						return fmt.Errorf("not saved: %w", saveErr)
+					}
 				}
 			} else {
-				if _, err := a.Stdout.Write(payload.Value); err != nil {
+				output := payload.Value
+				if bundle {
+					entries := make([]dotenv.Entry, 0, len(items))
+					for _, item := range items {
+						if !store.ValidName(item.Name) {
+							release()
+							return fmt.Errorf("invalid secret name %q; cannot format as dotenv", item.Name)
+						}
+						if !utf8.Valid(item.Value) || strings.ContainsRune(string(item.Value), 0) {
+							release()
+							return fmt.Errorf("cannot print binary secret %q as dotenv; use --save", item.Name)
+						}
+						entries = append(entries, dotenv.Entry{Key: item.Name, Value: string(item.Value)})
+					}
+					output = dotenv.Format(entries)
+					defer clear(output)
+				}
+				n, err := a.Stdout.Write(output)
+				if err == nil && n != len(output) {
+					err = io.ErrShortWrite
+				}
+				if err != nil {
+					release()
 					return err
 				}
-				if a.StdoutTTY {
+				if a.StdoutTTY && !bundle {
 					if _, err := io.WriteString(a.Stdout, "\n"); err != nil {
+						release()
 						return err
 					}
 				}
 			}
-			a.note("Received %q", payload.Name)
+			if err := finish(claimed.Ack); err != nil {
+				return fmt.Errorf("received, but could not acknowledge the share: %w", err)
+			}
+
+			if bundle {
+				if save {
+					a.note("Saved %d secrets to %s: %s", len(items), env.Path(), strings.Join(savedNames, ", "))
+				} else {
+					a.note("Received %d secrets", len(items))
+				}
+			} else {
+				a.note("Received %q", payload.Name)
+			}
 			if payload.Note != "" {
 				note := strings.Map(func(r rune) rune {
 					if unicode.IsPrint(r) || r == '\n' || r == '\t' {
@@ -319,40 +485,42 @@ func (a *App) receiveCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&save, "save", false, "add the received secret to the selected environment")
+	cmd.Flags().BoolVar(&allowLocal, "allow-local", false, "allow loopback share links (also MAC_SECRETS_ALLOW_LOCAL_SHARE=1)")
+	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "overwrite existing secrets (requires --save)")
+	cmd.Flags().BoolVar(&save, "save", false, "add received secrets to the selected environment")
 	cmd.Flags().StringVar(&name, "as", "", "store under this name (requires --save)")
 	return cmd
 }
 
-func (a *App) receiveShare(ctx context.Context, link string) (oneshot.Payload, error) {
-	receiver := oneshot.Receiver{}
-	payload, err := receiver.Receive(ctx, link, "")
+func (a *App) receiveShare(ctx context.Context, link string, allowLocal bool, input *bufio.Reader) (*oneshot.Claimed, error) {
+	receiver := oneshot.Receiver{AllowLoopback: allowLocal}
+	payload, err := receiver.Claim(ctx, link, "")
 	if !errors.Is(err, oneshot.ErrPasswordRequired) {
 		return payload, err
 	}
 
 	if !a.StdinTTY {
-		line, readErr := bufio.NewReader(a.Stdin).ReadBytes('\n')
+		line, readErr := input.ReadBytes('\n')
 		defer clear(line)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return oneshot.Payload{}, fmt.Errorf("read share password: %w", readErr)
+			return nil, fmt.Errorf("read share password: %w", readErr)
 		}
-		return receiver.Receive(ctx, link, strings.TrimRight(string(line), "\r\n"))
+		return receiver.Claim(ctx, link, strings.TrimRight(string(line), "\r\n"))
 	}
 
 	for {
 		password, readErr := a.ReadPassword("Password: ")
 		if readErr != nil {
 			clear(password)
-			return oneshot.Payload{}, fmt.Errorf("read share password: %w", readErr)
+			return nil, fmt.Errorf("read share password: %w", readErr)
 		}
-		payload, err = receiver.Receive(ctx, link, string(password))
+		payload, err = receiver.Claim(ctx, link, string(password))
 		clear(password)
 		if !errors.Is(err, oneshot.ErrWrongKey) {
 			return payload, err
 		}
-		info, inspectErr := receiver.Inspect(ctx, link)
-		if inspectErr != nil || info.AttemptsLeft <= 0 {
+		var claimErr *oneshot.ClaimError
+		if !errors.As(err, &claimErr) || claimErr.Code != "wrong_password" || claimErr.Burned || claimErr.AttemptsLeft <= 0 {
 			return payload, err
 		}
 		a.note("%s", capitalize(err.Error()))

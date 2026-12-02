@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,12 +24,14 @@ import (
 	"time"
 )
 
-var update = flag.Bool("update", false, "rewrite testdata/vectors.json")
+var update = flag.Bool("update", false, "rewrite testdata/vectors.json and testdata/vectors_v2.json")
 
 func TestMain(m *testing.M) {
-	if os.Getenv("ONESHOT_FAKE_CLOUDFLARED") != "" {
-		fakeCloudflared()
-		return
+	for _, arg := range os.Args[1:] {
+		if mode, ok := strings.CutPrefix(arg, "--oneshot-fake="); ok {
+			fakeCloudflared(mode)
+			return
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -44,6 +47,7 @@ type vector struct {
 	Value    string `json:"value"` // base64
 	Note     string `json:"note"`
 	Claim    string `json:"claim"`
+	LinkAuth string `json:"link_auth"`
 	Blob     string `json:"blob"`
 }
 
@@ -64,9 +68,10 @@ func TestVectors(t *testing.T) {
 				t.Fatal(err)
 			}
 			claim, _ := Claim(id, s.Key, c.password)
+			auth, _ := LinkAuthToken(id, s.Key)
 			vs = append(vs, vector{ID: id, Key: s.Key, Password: c.password, Nonce: b64.EncodeToString(nonce),
 				Name: c.name, Value: base64.StdEncoding.EncodeToString([]byte(c.value)), Note: c.note,
-				Claim: b64.EncodeToString(claim), Blob: b64.EncodeToString(s.Blob)})
+				LinkAuth: auth, Claim: b64.EncodeToString(claim), Blob: b64.EncodeToString(s.Blob)})
 		}
 		data, _ := json.MarshalIndent(vs, "", "  ")
 		os.MkdirAll("testdata", 0o755)
@@ -100,10 +105,95 @@ func TestVectors(t *testing.T) {
 		if err != nil || b64.EncodeToString(claim) != v.Claim {
 			t.Errorf("%s: claim mismatch", v.Name)
 		}
+		auth, err := LinkAuthToken(v.ID, v.Key)
+		if err != nil || auth != v.LinkAuth {
+			t.Errorf("%s: link_auth mismatch", v.Name)
+		}
 		blob, _ := b64.DecodeString(v.Blob)
 		p, err := Open(v.ID, v.Key, v.Password, blob)
 		if err != nil || p.Name != v.Name || !bytes.Equal(p.Value, value) || p.Note != v.Note {
 			t.Errorf("%s: open = %+v, %v", v.Name, p, err)
+		}
+	}
+}
+
+// V2 vectors are separate so existing browser v1 parity tests keep their
+// original schema and ciphertexts unchanged.
+type vectorV2 struct {
+	ID       string       `json:"id"`
+	Key      string       `json:"key"`
+	Password string       `json:"password"`
+	Nonce    string       `json:"nonce"`
+	Secrets  []SecretItem `json:"secrets"`
+	Title    string       `json:"title"`
+	Note     string       `json:"note"`
+	Claim    string       `json:"claim"`
+	LinkAuth string       `json:"link_auth"`
+	Blob     string       `json:"blob"`
+}
+
+func TestVectorsV2(t *testing.T) {
+	path := filepath.Join("testdata", "vectors_v2.json")
+	if *update {
+		v := vectorV2{
+			ID:       b64.EncodeToString(bytes.Repeat([]byte{4}, idBytes)),
+			Key:      b64.EncodeToString(bytes.Repeat([]byte{0x43}, keyBytes)),
+			Password: "7KQM-4X29-PRT3",
+			Nonce:    b64.EncodeToString(bytes.Repeat([]byte{0x93}, 12)),
+			Secrets:  []SecretItem{{Name: "API_KEY", Value: []byte("clé 日本語")}, {Name: "BINARY", Value: []byte{0, 0xff, 0x10}}},
+			Title:    "default/prod", Note: "Use once — 本番",
+		}
+		key, _ := b64.DecodeString(v.Key)
+		nonce, _ := b64.DecodeString(v.Nonce)
+		s, err := sealWith(Payload{Secrets: v.Secrets, Title: v.Title, Note: v.Note}, v.ID, key, v.Password, nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim, err := Claim(v.ID, v.Key, v.Password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.LinkAuth, err = LinkAuthToken(v.ID, v.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Claim, v.Blob = b64.EncodeToString(claim), b64.EncodeToString(s.Blob)
+		data, err := json.MarshalIndent([]vectorV2{v}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vs []vectorV2
+	if err := json.Unmarshal(data, &vs); err != nil || len(vs) == 0 {
+		t.Fatalf("no valid v2 vectors: %v", err)
+	}
+	for _, v := range vs {
+		key, _ := b64.DecodeString(v.Key)
+		nonce, _ := b64.DecodeString(v.Nonce)
+		p := Payload{V: 2, Secrets: v.Secrets, Title: v.Title, Note: v.Note}
+		s, err := sealWith(p, v.ID, key, v.Password, nonce)
+		if err != nil || b64.EncodeToString(s.Blob) != v.Blob {
+			t.Fatalf("v2 blob mismatch: %v", err)
+		}
+		claim, err := Claim(v.ID, v.Key, v.Password)
+		if err != nil || b64.EncodeToString(claim) != v.Claim {
+			t.Fatalf("v2 claim mismatch: %v", err)
+		}
+		auth, err := LinkAuthToken(v.ID, v.Key)
+		if err != nil || auth != v.LinkAuth {
+			t.Fatalf("v2 link_auth mismatch: %v", err)
+		}
+		blob, _ := b64.DecodeString(v.Blob)
+		opened, err := Open(v.ID, v.Key, v.Password, blob)
+		if err != nil || !reflect.DeepEqual(opened, p) {
+			t.Fatalf("v2 open mismatch: %+v, %v", opened, err)
 		}
 	}
 }
@@ -203,7 +293,7 @@ func TestReceiveDelivers(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	r := Receiver{}
+	r := Receiver{AllowLoopback: true}
 	if _, err := r.Receive(context.Background(), sh.URL, ""); !errors.Is(err, ErrPasswordRequired) {
 		t.Fatalf("no password: %v", err)
 	}
@@ -228,10 +318,10 @@ func TestReceiveDelivers(t *testing.T) {
 
 func TestWrongPasswordBurns(t *testing.T) {
 	sh, _, rec := start(t, true, Options{MaxAttempts: 3})
-	r := Receiver{}
+	r := Receiver{AllowLoopback: true}
 	for i := 2; i >= 1; i-- {
 		_, err := r.Receive(context.Background(), sh.URL, "AAAA-BBBB-CCCC")
-		if !errors.Is(err, ErrWrongKey) || !strings.Contains(err.Error(), fmt.Sprintf("%d attempts left", i)) {
+		if !errors.Is(err, ErrWrongKey) || !strings.Contains(err.Error(), fmt.Sprintf("%d attempt", i)) {
 			t.Fatalf("attempt: %v", err)
 		}
 	}
@@ -251,7 +341,7 @@ func TestWrongPasswordBurns(t *testing.T) {
 }
 
 func TestExpires(t *testing.T) {
-	sh, _, _ := start(t, false, Options{TTL: 300 * time.Millisecond})
+	sh, _, _ := start(t, false, Options{TTL: time.Second})
 	if reason := waitDone(t, sh); reason != ReasonExpired {
 		t.Fatalf("reason %s", reason)
 	}
@@ -274,13 +364,32 @@ func TestClaimWithoutAckClosesAfterGrace(t *testing.T) {
 	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 	sh, s, _ := start(t, false, Options{Now: clock})
 	claim, _ := Claim(s.ID, s.Key, "")
-	body, _ := json.Marshal(claimRequest{Claim: b64.EncodeToString(claim)})
+	auth, _ := LinkAuthToken(s.ID, s.Key)
+	clientID, _ := randomToken(32)
+	body, _ := json.Marshal(claimRequest{LinkAuth: auth, Claim: b64.EncodeToString(claim), ClientID: clientID})
 	for range 2 { // a retry inside the grace period gets the same blob
 		resp, err := http.Post(base(sh)+"/"+s.ID+"/claim", "application/json", bytes.NewReader(body))
 		if err != nil || resp.StatusCode != 200 {
 			t.Fatalf("claim: %v %v", resp, err)
 		}
+		var out claimResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
 		resp.Body.Close()
+		if out.Blob != b64.EncodeToString(s.Blob) || out.Lease != clientID {
+			t.Fatalf("retry returned wrong ciphertext or lease: %+v", out)
+		}
+	}
+	other, _ := randomToken(32)
+	otherBody, _ := json.Marshal(claimRequest{LinkAuth: auth, Claim: b64.EncodeToString(claim), ClientID: other})
+	resp, err := http.Post(base(sh)+"/"+s.ID+"/claim", "application/json", bytes.NewReader(otherBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 410 {
+		t.Fatalf("second recipient: %d", resp.StatusCode)
 	}
 	mu.Lock()
 	now = now.Add(claimGrace + time.Second)
@@ -294,7 +403,9 @@ func TestServerChecks(t *testing.T) {
 	sh, s, _ := start(t, false, Options{})
 	b := base(sh)
 	claim, _ := Claim(s.ID, s.Key, "")
-	body, _ := json.Marshal(claimRequest{Claim: b64.EncodeToString(claim)})
+	auth, _ := LinkAuthToken(s.ID, s.Key)
+	clientID, _ := randomToken(32)
+	body, _ := json.Marshal(claimRequest{LinkAuth: auth, Claim: b64.EncodeToString(claim), ClientID: clientID})
 	do := func(method, path, host, origin, ctype string, body []byte) int {
 		req, _ := http.NewRequest(method, b+path, bytes.NewReader(body))
 		if host != "" {
@@ -312,7 +423,7 @@ func TestServerChecks(t *testing.T) {
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		if got := resp.Header.Get("Content-Security-Policy"); got != CSP {
+		if got := resp.Header.Get("Content-Security-Policy"); got != CSP && !(path == "/"+s.ID && strings.Contains(got, "style-src 'self' 'nonce-")) {
 			t.Errorf("%s %s: CSP %q", method, path, got)
 		}
 		if resp.Header.Get("Cache-Control") != "no-store" {
@@ -338,7 +449,7 @@ func TestServerChecks(t *testing.T) {
 		{"not json", "POST", "/" + s.ID + "/claim", "", "", "text/plain", body, 415},
 		{"extra field", "POST", "/" + s.ID + "/claim", "", "", "application/json", []byte(`{"claim":"x","more":1}`), 400},
 		{"ack before claim", "POST", "/" + s.ID + "/ack", "", "", "application/json", body, 409},
-		{"ack wrong token", "POST", "/" + s.ID + "/ack", "", "", "application/json", []byte(`{"claim":"AAAA"}`), 403},
+		{"ack wrong token", "POST", "/" + s.ID + "/ack", "", "", "application/json", []byte(`{"claim":"AAAA"}`), 400},
 		{"ping", "GET", "/" + s.ID + "/ping", "", "", "", nil, 204},
 	}
 	for _, c := range cases {
@@ -354,8 +465,10 @@ func TestParseLink(t *testing.T) {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	b, id, frag, err := parseLink(" https://a-b.trycloudflare.com/ID123#KEY ")
-	if err != nil || b != "https://a-b.trycloudflare.com" || id != "ID123" || frag != "KEY" {
+	validID := b64.EncodeToString(make([]byte, 16))
+	validKey := b64.EncodeToString(make([]byte, 32))
+	b, id, frag, err := parseLink(" https://a-b.trycloudflare.com/" + validID + "#" + validKey + " ")
+	if err != nil || b != "https://a-b.trycloudflare.com" || id != validID || frag != validKey {
 		t.Fatalf("%q %q %q %v", b, id, frag, err)
 	}
 }
@@ -397,7 +510,7 @@ func TestManager(t *testing.T) {
 	if m.Active() != 2 {
 		t.Fatalf("active %d", m.Active())
 	}
-	if _, err := (Receiver{}).Receive(context.Background(), list[1].URL, ""); err != nil {
+	if _, err := (Receiver{AllowLoopback: true}).Receive(context.Background(), list[1].URL, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Revoke(s2.ID); err != nil {
@@ -421,7 +534,7 @@ func TestManager(t *testing.T) {
 
 // fakeCloudflared stands in for cloudflared: it serves the metrics endpoints
 // for a made-up hostname and runs until signalled, or exits early on request.
-func fakeCloudflared() {
+func fakeCloudflared(mode string) {
 	var metrics string
 	args := os.Args[1:]
 	for i, a := range args {
@@ -430,13 +543,13 @@ func fakeCloudflared() {
 		}
 	}
 	fmt.Fprintln(os.Stderr, "INF fake cloudflared starting")
-	if os.Getenv("ONESHOT_FAKE_CLOUDFLARED") == "fail" {
+	if mode == "fail" {
 		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:39Z INF Thank you for trying Cloudflare Tunnel.")
 		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:39Z ERR failed to request quick tunnel")
 		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:40Z INF bye")
 		os.Exit(1)
 	}
-	if os.Getenv("ONESHOT_FAKE_CLOUDFLARED") == "429" {
+	if mode == "429" {
 		fmt.Fprintln(os.Stderr, "2026-12-01T00:47:39Z INF Requesting new quick Tunnel on trycloudflare.com...")
 		fmt.Fprintln(os.Stderr, "quick tunnel provisioning failed with status 429")
 		os.Exit(1)
@@ -447,7 +560,7 @@ func fakeCloudflared() {
 	})
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `{"status":200}`) })
 	go http.ListenAndServe(metrics, mux)
-	if os.Getenv("ONESHOT_FAKE_CLOUDFLARED") == "die" {
+	if mode == "die" {
 		time.Sleep(time.Second)
 		os.Exit(3)
 	}
@@ -457,12 +570,11 @@ func fakeCloudflared() {
 }
 
 func fakeTunnel(t *testing.T, mode string) Cloudflared {
-	t.Setenv("ONESHOT_FAKE_CLOUDFLARED", mode)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Cloudflared{Path: exe, Timeout: 10 * time.Second, reach: func(ctx context.Context, origin, probe string) error {
+	return Cloudflared{args: []string{"--oneshot-fake=" + mode}, Path: exe, Timeout: 10 * time.Second, reach: func(ctx context.Context, origin, probe string) error {
 		resp, err := http.Get(origin + probe)
 		if err != nil {
 			return err

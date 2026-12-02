@@ -55,12 +55,16 @@ export type ShareStatus = Selection & {
   claimed: boolean
   wrong_tries: number
   attempts: number
+  names?: string[]
+  count?: number
+  all_env?: boolean
   reason?: 'delivered' | 'claimed' | 'expired' | 'burned' | 'revoked' | 'failed'
   error?: string
 }
 
-export type CreateShare = Selection & {
-  name: string
+export type ShareTarget = { name: string } | { names: string[] } | { all: true }
+
+export type CreateShare = Selection & ShareTarget & {
   expires?: string
   no_password?: boolean
   attempts?: number
@@ -76,12 +80,35 @@ export type ReceiveInfo = {
 export type ReceiveRequest = {
   link: string
   password: string
-} & ({ save: false } | ({ save: true; name?: string } & Selection))
+} & ({ save: false } | ({ save: true; name?: string; overwrite?: boolean } & Selection))
+
+export type ReceiveSecretItem = {
+  name: string
+  value?: string
+  value_base64?: string
+  binary?: boolean
+}
 
 export type ReceiveResult = {
   name: string
+  title?: string
   note?: string
-} & ({ saved: true } & Selection | { saved: false; value?: string; save_error?: string })
+  count?: number
+  saved_names?: string[]
+  secrets?: ReceiveSecretItem[]
+} & ({ saved: true } & Selection | {
+  saved: false
+  value?: string
+  value_base64?: string
+  binary?: boolean
+  save_error?: string
+})
+
+export type SessionInfo = {
+  csrf_token: string
+  clear_after: string
+  share_tunnel?: 'cloudflared' | 'none' | (string & {})
+}
 
 export type ImportResult = {
   added: string[]
@@ -91,11 +118,21 @@ export type ImportResult = {
   dry_run: boolean
 }
 
+export type ApiErrorDetails = { code?: string; attemptsLeft?: number; burned?: boolean; conflicts?: string[] }
+
 export class ApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  code?: string
+  attemptsLeft?: number
+  burned?: boolean
+  conflicts?: string[]
+  constructor(message: string, status: number, details: ApiErrorDetails = {}) {
     super(message)
     this.status = status
+    this.code = details.code
+    this.attemptsLeft = details.attemptsLeft
+    this.burned = details.burned
+    this.conflicts = details.conflicts
   }
 }
 
@@ -125,7 +162,14 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   }
   const response = await fetch('/api/' + path, init)
   const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw new ApiError(result.error || `Request failed (${response.status})`, response.status)
+  if (!response.ok) {
+    throw new ApiError(result.error || `Request failed (${response.status})`, response.status, {
+      code: typeof result.code === 'string' ? result.code : undefined,
+      attemptsLeft: typeof result.attempts_left === 'number' ? result.attempts_left : undefined,
+      burned: typeof result.burned === 'boolean' ? result.burned : undefined,
+      conflicts: Array.isArray(result.conflicts) ? result.conflicts.filter((name: unknown) => typeof name === 'string') : undefined,
+    })
+  }
   if (method === 'POST' && READ_PATHS.has(path)) readListeners.forEach((listener) => listener((body ?? {}) as Record<string, unknown>))
   return result as T
 }

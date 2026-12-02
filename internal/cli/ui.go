@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -56,12 +58,17 @@ func (a *App) uiCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		shares, err := a.uiShares(v, shareTunnel)
+		vaultMu := &sync.Mutex{}
+		shares, err := a.uiShares(v, shareTunnel, vaultMu)
 		if err != nil {
 			return err
 		}
-		defer shares.Close() // closing the UI revokes its live shares
-		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv, Shares: shares}, "http://"+listener.Addr().String())
+		defer shares.Close() // stopping this process revokes its live shares
+		transport := "cloudflared"
+		if shareTunnel == "none" {
+			transport = "none"
+		}
+		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv, Shares: shares, ShareTunnel: transport, VaultMutex: vaultMu, Receiver: oneshot.Receiver{AllowLoopback: shareTunnel == "none" || a.Getenv("MAC_SECRETS_ALLOW_LOCAL_SHARE") == "1"}}, "http://"+listener.Addr().String())
 		if err != nil {
 			return err
 		}
@@ -89,7 +96,7 @@ func (a *App) uiCmd() *cobra.Command {
 
 // uiShares runs the web UI's share links through Cloudflare quick tunnels and
 // records them in the audit log like the share command does.
-func (a *App) uiShares(v *vault.Vault, kind string) (*oneshot.Manager, error) {
+func (a *App) uiShares(v *vault.Vault, kind string, vaultMu *sync.Mutex) (*oneshot.Manager, error) {
 	tunnel, err := a.shareTunnel(kind)
 	if err != nil {
 		return nil, err
@@ -97,18 +104,38 @@ func (a *App) uiShares(v *vault.Vault, kind string) (*oneshot.Manager, error) {
 	return &oneshot.Manager{
 		Options: oneshot.Options{Tunnel: tunnel, Page: oneshot.Page(), KeepAwake: a.KeepAwake, Now: a.Now},
 		OnEvent: func(l oneshot.Label, e oneshot.Event) {
+			vaultMu.Lock()
+			defer vaultMu.Unlock()
 			env := store.Env{Project: l.Project, Name: l.Env}
+			logEvent := func(action, detail string) {
+				key := l.Name
+				if l.AllEnv || l.Count > 1 {
+					key = ""
+					scope := fmt.Sprintf("%d secrets (%s)", l.Count, strings.Join(l.Names, ", "))
+					if l.AllEnv {
+						scope = "all " + scope
+					}
+					detail = scope + ", " + detail
+				}
+				if err := v.Store.LogEvent(action, env, key, detail); err != nil {
+					a.note("Could not write %s to the audit log", action)
+				}
+			}
+			ip := e.IP
+			if net.ParseIP(ip) == nil {
+				ip = "unknown address"
+			}
 			switch e.Kind {
 			case oneshot.EventReady:
-				v.Store.LogEvent(store.ActionShareCreate, env, l.Name, "web UI, "+kind)
+				logEvent(store.ActionShareCreate, "web UI, "+kind)
 			case oneshot.EventClaimed:
-				v.Store.LogEvent(store.ActionShareClaim, env, l.Name, "from "+e.IP)
+				logEvent(store.ActionShareClaim, "from "+ip)
 			case oneshot.EventClosed:
 				detail := string(e.Reason)
 				if e.Err != nil && e.Reason == oneshot.ReasonFailed {
-					detail += ": " + e.Err.Error()
+					detail += ": share transport failed (details redacted)"
 				}
-				v.Store.LogEvent(store.ActionShareClose, env, l.Name, detail)
+				logEvent(store.ActionShareClose, detail)
 			}
 		},
 	}, nil
