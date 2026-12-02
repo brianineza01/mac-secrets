@@ -100,27 +100,38 @@ type importRequest struct {
 	Filename     string `json:"filename"`
 	Format       string `json:"format"`
 	Overwrite    bool   `json:"overwrite"`
-	SkipExisting bool   `json:"skip_existing"`
-	DryRun       bool   `json:"dry_run"`
-	Expand       bool   `json:"expand"`
-	Prefix       string `json:"prefix"`
-	StripPrefix  string `json:"strip_prefix"`
-	SkipInvalid  bool   `json:"skip_invalid"`
-	NoHint       bool   `json:"no_hint"`
+	SkipExisting bool     `json:"skip_existing"`
+	SkipKeys     []string `json:"skip_keys"`
+	DryRun       bool     `json:"dry_run"`
+	Expand       bool     `json:"expand"`
+	Prefix       string   `json:"prefix"`
+	StripPrefix  string   `json:"strip_prefix"`
+	SkipInvalid  bool     `json:"skip_invalid"`
+	NoHint       bool     `json:"no_hint"`
 }
 
-func (s *Server) parseImport(req importRequest) ([]vault.ImportEntry, []string, error) {
+func detectFormat(filename, text string) string {
+	switch name := strings.ToLower(filepath.Base(filename)); {
+	case strings.HasSuffix(name, ".json"):
+		return "json"
+	case strings.HasSuffix(name, ".tfvars"):
+		return "tfvars"
+	case strings.HasPrefix(strings.TrimSpace(text), "{"):
+		return "json"
+	}
+	return "dotenv"
+}
+
+func (s *Server) parseImport(req importRequest) ([]vault.ImportEntry, []string, string, error) {
 	format := req.Format
 	if format == "" || format == "auto" {
-		switch name := strings.ToLower(filepath.Base(req.Filename)); {
-		case strings.HasSuffix(name, ".json"):
-			format = "json"
-		case strings.HasSuffix(name, ".tfvars"):
-			format = "tfvars"
-		default:
-			format = "dotenv"
-		}
+		format = detectFormat(req.Filename, req.Text)
 	}
+	entries, warnings, err := s.parseImportAs(format, req)
+	return entries, warnings, format, err
+}
+
+func (s *Server) parseImportAs(format string, req importRequest) ([]vault.ImportEntry, []string, error) {
 	if req.Expand && format != "dotenv" {
 		return nil, nil, bad("expand is only valid for dotenv input")
 	}

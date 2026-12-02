@@ -612,10 +612,12 @@ type ImportEntry struct {
 }
 
 // ImportOptions controls Import. Overwrite and SkipExisting contradict each
-// other. DryRun classifies the import and writes nothing, and does not prompt.
+// other. SkipKeys names keys to leave alone whether or not they exist.
+// DryRun classifies the import and writes nothing, and does not prompt.
 type ImportOptions struct {
 	Overwrite    bool
 	SkipExisting bool
+	SkipKeys     []string
 	NoHint       bool
 	DryRun       bool
 }
@@ -658,6 +660,10 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 	}
 	var plan []planned
 	for _, name := range order {
+		if slices.Contains(opt.SkipKeys, name) {
+			res.Skipped = append(res.Skipped, name)
+			continue
+		}
 		_, err := v.Store.GetSecret(env, name)
 		switch {
 		case err == nil:
