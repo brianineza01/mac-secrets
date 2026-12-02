@@ -362,12 +362,16 @@ func waitForPageText(t *testing.T, conn *ws, want ...string) {
 	}
 }
 
-// pageIsVisibleJS defines isVisible, which a cosmetic filter can't fake: an
-// element hidden by display, visibility, opacity or a collapsed box fails it.
+// pageIsVisibleJS checks display, visibility, ancestor opacity, and a non-empty
+// layout box (covering cosmetic display:none rules; not clipping or occlusion).
 const pageIsVisibleJS = `const isVisible = el => {
-	const style = getComputedStyle(el)
 	const rect = el.getBoundingClientRect()
-	return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0 && rect.width > 0 && rect.height > 0
+	if (rect.width <= 0 || rect.height <= 0) return false
+	for (let cur = el; cur; cur = cur.parentElement) {
+		const style = getComputedStyle(cur)
+		if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0) return false
+	}
+	return true
 }`
 
 func clickShareButton(t *testing.T, conn *ws, label string) {
@@ -969,6 +973,30 @@ func TestQShareBundleRecipientChrome(t *testing.T) {
 	}
 	s.wait("")
 	s.checkPortClosed()
+
+	t.Run("blocker_named_secret", func(t *testing.T) {
+		const blockerName, blockerVal = "share-button", "visible-under-blocker"
+		h.check("", 0, "", "add", blockerName, blockerVal)
+		sb := h.startShareCmd(bundleMultiReason, "share", bundleAlpha, blockerName, "--tunnel", "none")
+		chromeCall(t, conn, "Page.navigate", map[string]any{"url": sb.URL})
+		waitForPageText(t, conn, "Reveal secret")
+		simulateContentBlocker(t, conn)
+		chromeEval(t, conn, `document.querySelector('input[type=password]').focus()`, nil)
+		chromeEval(t, conn, `document.querySelector('input[type=password]').select()`, nil)
+		chromeCall(t, conn, "Input.insertText", map[string]any{"text": sb.Password})
+		clickExact(t, conn, "Reveal secret")
+		waitForPageText(t, conn, "Link closed. Copy before leaving.")
+		checkRecipientNotBlockable(t, conn, "bundle with share-button secret")
+		clickAria(t, conn, "Show "+blockerName)
+		var values []string
+		chromeEval(t, conn, `[...document.querySelectorAll('.msr-secret-value')].map(e => e.textContent)`, &values)
+		if !slices.Contains(values, blockerVal) {
+			t.Fatalf("revealed values = %q, want %q", values, blockerVal)
+		}
+		checkRecipientNotBlockable(t, conn, "bundle with share-button revealed")
+		sb.wait("")
+		sb.checkPortClosed()
+	})
 }
 
 func TestRShareBundleWebUI(t *testing.T) {

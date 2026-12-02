@@ -1,5 +1,5 @@
 import { Button } from '@ui-sdk/react/button'
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { CopyIcon, DownloadIcon, EyeIcon } from '../icons'
 import { formatDotenv, isExportable, isValidEnvKey, toBase64 } from './crypto'
 import type { OpenedSecret, Payload } from './crypto'
@@ -81,14 +81,14 @@ function SingleSecret({ payload, closure }: { payload: Payload; closure: Closure
   )
 }
 
-function SecretRow({ secret, shown, onToggle, copy }: {
+function SecretRow({ secret, valueId, shown, onToggle, copy }: {
   secret: OpenedSecret
+  valueId: string
   shown: boolean
   onToggle: () => void
   copy: (text: string, hidden: boolean) => void
 }) {
   const value = displayValue(secret)
-  const valueId = 'secret-' + secret.name
   const [status, setStatus] = useState('')
 
   function download() {
@@ -134,7 +134,9 @@ function SecretRow({ secret, shown, onToggle, copy }: {
 function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
   const [shown, setShown] = useState<ReadonlySet<string>>(new Set())
   const { status, copy, setStatus } = useCopy()
+  const idPrefix = useId()
   const { secrets } = payload
+  const valueIds = secrets.map((_, index) => `${idPrefix}-v-${index}`)
   const allShown = secrets.every((secret) => shown.has(secret.name))
   const textCount = secrets.filter((secret) => !secret.binary).length
   const binaryCount = secrets.length - textCount
@@ -163,7 +165,7 @@ function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
       <p className="msr-bundle-count"><span className="msr-badge">{secretCount(secrets.length)}</span></p>
       {payload.note && <p className="msr-note">{payload.note}</p>}
       <div className="msr-toolbar">
-        <Button className="msr-btn small" aria-controls={secrets.map((secret) => 'secret-' + secret.name).join(' ')}
+        <Button className="msr-btn small" aria-controls={valueIds.join(' ')}
           onClick={() => setShown(allShown ? new Set() : new Set(secrets.map((secret) => secret.name)))}>
           <EyeIcon /><span>{allShown ? 'Hide all' : 'Reveal all'}</span>
         </Button>
@@ -185,8 +187,8 @@ function Bundle({ payload, closure }: { payload: Payload; closure: Closure }) {
         </p>
       )}
       <ul className="msr-secrets">
-        {secrets.map((secret) => (
-          <SecretRow key={secret.name} secret={secret} shown={shown.has(secret.name)} onToggle={() => toggle(secret.name)} copy={copy} />
+        {secrets.map((secret, index) => (
+          <SecretRow key={secret.name} secret={secret} valueId={valueIds[index]} shown={shown.has(secret.name)} onToggle={() => toggle(secret.name)} copy={copy} />
         ))}
       </ul>
       <p className="msr-copy-status" role="status">{status}</p>
