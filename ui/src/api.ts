@@ -48,6 +48,7 @@ export type ImportResult = {
   skipped: string[]
   warnings: string[]
   dry_run: boolean
+  format?: string
 }
 
 export class ApiError extends Error {

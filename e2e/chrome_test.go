@@ -208,19 +208,26 @@ func (w *ws) eval(js string) (string, error) {
 	return fmt.Sprint(r.Result.Value), nil
 }
 
-// driveChrome starts headless Chrome with a DevTools port, opens url, clicks the
-// sidebar item `nav`, and saves a screenshot. It returns the page text.
-func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
+type chromeSession struct {
+	t    *testing.T
+	conn *ws
+	stop func()
+}
+
+func openChrome(t *testing.T, chrome, url string) *chromeSession {
 	t.Helper()
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	c := exec.CommandContext(ctx, chrome, append(chromeFlags(dir), "--remote-debugging-port=0", "about:blank")...)
 	c.Stdout, c.Stderr = io.Discard, io.Discard
 	if err := c.Start(); err != nil {
+		cancel()
 		t.Fatal(err)
 	}
-	defer func() { cancel(); c.Wait() }()
+	cleanup := func() {
+		cancel()
+		c.Wait()
+	}
 	var port string
 	if !waitFor(20*time.Second, func() bool {
 		b, err := os.ReadFile(filepath.Join(dir, "DevToolsActivePort"))
@@ -230,6 +237,7 @@ func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
 		port = strings.SplitN(string(b), "\n", 2)[0]
 		return port != ""
 	}) {
+		cleanup()
 		t.Fatal("chrome did not open a DevTools port")
 	}
 	addr := "127.0.0.1:" + port
@@ -259,13 +267,14 @@ func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
 		}
 		return false
 	}) || !found {
+		cleanup()
 		t.Fatal("chrome has no page target")
 	}
 	conn, err := wsDial(addr, strings.TrimPrefix(target.WS, "ws://"+addr))
 	if err != nil {
+		cleanup()
 		t.Fatal(err)
 	}
-	defer conn.conn.Close()
 	for _, step := range []struct {
 		method string
 		params any
@@ -275,45 +284,75 @@ func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
 		{"Page.navigate", map[string]any{"url": url}},
 	} {
 		if _, err := conn.call(step.method, step.params); err != nil {
+			conn.conn.Close()
+			cleanup()
 			t.Fatal(err)
 		}
 	}
-	page := func(want string) string {
-		var text string
-		waitFor(20*time.Second, func() bool {
-			text, _ = conn.eval(`document.body ? document.body.innerText : ""`)
-			return strings.Contains(text, want)
-		})
-		return text
+	return &chromeSession{
+		t:    t,
+		conn: conn,
+		stop: func() {
+			conn.conn.Close()
+			cleanup()
+		},
 	}
-	if text := page("Secrets"); !strings.Contains(text, "Secrets") {
-		t.Fatalf("the secrets page did not render:\n%s", text)
-	}
+}
+
+func (s *chromeSession) waitText(want string) string {
+	s.t.Helper()
+	var text string
+	waitFor(20*time.Second, func() bool {
+		text, _ = s.conn.eval(`document.body ? document.body.innerText : ""`)
+		return strings.Contains(text, want)
+	})
+	return text
+}
+
+func (s *chromeSession) clickNav(nav string) {
+	s.t.Helper()
 	click := fmt.Sprintf(`(function(){var b=[].slice.call(document.querySelectorAll('nav[aria-label="Workspace"] a')).filter(function(x){return x.textContent.trim()===%q})[0]; if(!b) return 'missing'; b.click(); return 'clicked'})()`, nav)
-	if got, err := conn.eval(click); err != nil || got != "clicked" {
-		t.Fatalf("click %q: %q %v", nav, got, err)
+	if got, err := s.conn.eval(click); err != nil || got != "clicked" {
+		s.t.Fatalf("click %q: %q %v", nav, got, err)
 	}
-	text := page(wantText)
-	if !strings.Contains(text, wantText) {
-		t.Fatalf("page %q lacks %q:\n%s", nav, wantText, text)
-	}
-	res, err := conn.call("Page.captureScreenshot", map[string]any{"format": "png"})
+}
+
+func (s *chromeSession) screenshot(png string) {
+	s.t.Helper()
+	res, err := s.conn.call("Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
 	var shot struct {
 		Data string `json:"data"`
 	}
 	if err := json.Unmarshal(res, &shot); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
 	b, err := base64.StdEncoding.DecodeString(shot.Data)
 	if err != nil || len(b) < 5000 {
-		t.Fatalf("screenshot data: %d bytes, %v", len(b), err)
+		s.t.Fatalf("screenshot data: %d bytes, %v", len(b), err)
 	}
 	if err := os.WriteFile(png, b, 0600); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
+}
+
+// driveChrome starts headless Chrome with a DevTools port, opens url, clicks the
+// sidebar item `nav`, and saves a screenshot. It returns the page text.
+func driveChrome(t *testing.T, chrome, url, nav, wantText, png string) string {
+	t.Helper()
+	s := openChrome(t, chrome, url)
+	defer s.stop()
+	if text := s.waitText("Secrets"); !strings.Contains(text, "Secrets") {
+		t.Fatalf("the secrets page did not render:\n%s", text)
+	}
+	s.clickNav(nav)
+	text := s.waitText(wantText)
+	if !strings.Contains(text, wantText) {
+		t.Fatalf("page %q lacks %q:\n%s", nav, wantText, text)
+	}
+	s.screenshot(png)
 	return text
 }
 
@@ -367,8 +406,96 @@ func TestKChromeScreenshots(t *testing.T) {
 			t.Errorf("vault page text:\n%s", text)
 		}
 	})
+	h.step("transfer_import_and_review_dialog", func(t *testing.T) {
+		srv := h.startUI("10m", "-p", "default", "-e", "default")
+		s := openChrome(t, chrome, srv.login)
+		defer s.stop()
+		if text := s.waitText("Secrets"); !strings.Contains(text, "Secrets") {
+			t.Fatalf("the secrets page did not render:\n%s", text)
+		}
+		s.clickNav("Import & export")
+		text := s.waitText("Import plan")
+		if !strings.Contains(text, "Import plan") {
+			t.Fatalf("transfer page did not render:\n%s", text)
+		}
+		tabsOrder, err := s.conn.eval(`JSON.stringify([].slice.call(document.querySelectorAll('[role="tab"]')).map(function(el){return el.textContent.trim()+':'+el.getAttribute('aria-selected')}))`)
+		if err != nil || tabsOrder != `["Import:true","Export:false"]` {
+			t.Fatalf("tab order/default: %q %v", tabsOrder, err)
+		}
+		moreExpanded, err := s.conn.eval(`(function(){var el=document.querySelector('.more-options [data-slot="collapsible-trigger"]'); return el ? el.getAttribute('aria-expanded') : 'missing'})()`)
+		if err != nil || moreExpanded != "false" {
+			t.Fatalf("more options initial aria-expanded = %q (%v)", moreExpanded, err)
+		}
+		setInput := `(function(){
+			var el = document.querySelector('textarea[aria-label="Contents to import"]');
+			if (!el) return 'missing';
+			var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+			setter.call(el, "API_TOKEN=sk-live-rotated-999999\nDB_PASSWORD=keep-original-value\nSTRIPE_WEBHOOK_SECRET=whsec_live_123456\n");
+			el.dispatchEvent(new Event('input', { bubbles: true }));
+			return 'ok';
+		})()`
+		if got, err := s.conn.eval(setInput); err != nil || got != "ok" {
+			t.Fatalf("set import text: %q %v", got, err)
+		}
+		planText := s.waitText("STRIPE_WEBHOOK_SECRET")
+		for _, want := range []string{"Detected .env (dotenv)", "API_TOKEN", "DB_PASSWORD", "STRIPE_WEBHOOK_SECRET", "Existing keys are updated by default"} {
+			if !strings.Contains(planText, want) {
+				t.Errorf("live import plan lacks %q:\n%s", want, planText)
+			}
+		}
+		s.screenshot(filepath.Join(dir, "4-transfer-import-plan.png"))
+
+		clickImport := `(function(){var b=document.querySelector('aside[aria-label="Import plan"] button'); if(!b) return 'missing'; b.click(); return 'clicked'})()`
+		if got, err := s.conn.eval(clickImport); err != nil || got != "clicked" {
+			t.Fatalf("click Import: %q %v", got, err)
+		}
+		dialogText := s.waitText("Review import")
+		for _, want := range []string{"Review import", "Already in default", "New keys", "API_TOKEN", "DB_PASSWORD", "STRIPE_WEBHOOK_SECRET"} {
+			if !strings.Contains(dialogText, want) {
+				t.Errorf("review dialog lacks %q:\n%s", want, dialogText)
+			}
+		}
+		skipDB := `(function(){
+			var g = document.querySelector('[aria-label="When DB_PASSWORD exists"]');
+			if (!g) return 'missing-group';
+			var b = [].slice.call(g.querySelectorAll('[data-slot="segmented-control-item"]')).filter(function(el){return el.textContent.trim()==='Skip'})[0];
+			if (!b) return 'missing-skip';
+			b.click();
+			return 'clicked';
+		})()`
+		if got, err := s.conn.eval(skipDB); err != nil || got != "clicked" {
+			t.Fatalf("toggle DB_PASSWORD skip: %q %v", got, err)
+		}
+		dialogText = s.waitText("Adds 1, updates 1 and skips 1")
+		if !strings.Contains(dialogText, "Adds 1, updates 1 and skips 1") {
+			t.Fatalf("review dialog summary did not update:\n%s", dialogText)
+		}
+		s.screenshot(filepath.Join(dir, "5-transfer-review-dialog.png"))
+
+		before := h.count()
+		clickSubmit := `(function(){var b=document.querySelector('[role="dialog"] button[type="submit"]'); if(!b) return 'missing'; b.click(); return 'clicked'})()`
+		if got, err := s.conn.eval(clickSubmit); err != nil || got != "clicked" {
+			t.Fatalf("submit review dialog: %q %v", got, err)
+		}
+		toastText := s.waitText("Imported into default/default")
+		if !strings.Contains(toastText, "1 added, 1 updated, 1 skipped") {
+			t.Fatalf("import toast text:\n%s", toastText)
+		}
+		if got := h.count() - before; got != 1 {
+			t.Errorf("import prompted %d times, want 1", got)
+		}
+		if got := h.reveal("", 1, `reveal secret "API_TOKEN" from default/default`, "show", "API_TOKEN"); got != "sk-live-rotated-999999\n" {
+			t.Errorf("API_TOKEN = %q, want updated value", got)
+		}
+		if got := h.reveal("", 1, `reveal secret "DB_PASSWORD" from default/default`, "show", "DB_PASSWORD"); got != "hunter2hunter2\n" {
+			t.Errorf("DB_PASSWORD = %q, want skipped original value", got)
+		}
+		if got := h.reveal("", 1, `reveal secret "STRIPE_WEBHOOK_SECRET" from default/default`, "show", "STRIPE_WEBHOOK_SECRET"); got != "whsec_live_123456\n" {
+			t.Errorf("STRIPE_WEBHOOK_SECRET = %q, want added value", got)
+		}
+	})
 	h.step("screenshots_are_non_empty", func(t *testing.T) {
-		for _, name := range []string{"1-secrets-always.png", "2-secrets-timed-unlocked.png", "3-vault.png"} {
+		for _, name := range []string{"1-secrets-always.png", "2-secrets-timed-unlocked.png", "3-vault.png", "4-transfer-import-plan.png", "5-transfer-review-dialog.png"} {
 			fi, err := os.Stat(filepath.Join(dir, name))
 			if err != nil || fi.Size() < 5000 {
 				t.Errorf("%s: %v size %v", name, err, fi)
