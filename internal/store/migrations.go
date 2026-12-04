@@ -76,6 +76,13 @@ CREATE TABLE unlocks (
 );
 CREATE INDEX unlocks_environment ON unlocks(environment_id);
 `,
+	// 3: active-grant lookups skip the ever-growing revoked history. Every
+	// unlock check asks for an environment's grants WHERE revoked_at IS NULL;
+	// this partial index holds only those rows, so the lookup stays O(active
+	// grants) however many grants were revoked or replaced before.
+	`
+CREATE INDEX IF NOT EXISTS unlocks_active_env_idx ON unlocks(environment_id) WHERE revoked_at IS NULL;
+`,
 }
 
 func migrate(db *sql.DB) error {

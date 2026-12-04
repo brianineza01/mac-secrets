@@ -22,6 +22,9 @@ func (v *Vault) unlockAuth(create bool) (store.UnlockAuth, error) {
 	if err != nil {
 		return store.UnlockAuth{}, err
 	}
+	defer crypto.Zero(key)
+	// Read the key id again: masterKey(true) may just have created the key, and
+	// with it the id.
 	return v.unlockAuthForKey(key)
 }
 
@@ -55,7 +58,29 @@ func (v *Vault) UnlockedUntil(env store.Env) (*time.Time, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer crypto.Zero(a.Key)
 	return v.Store.UnlockedUntil(e, a)
+}
+
+// UnlockStatus is one environment's live row and when its unlock ends (nil when
+// locked, or when the environment asks for Touch ID on every read).
+type UnlockStatus = store.UnlockState
+
+// UnlockStatuses is UnlockedUntil for many environments at once, keyed by
+// environment id. The master key is read from the Keychain, and the unlock
+// subkey derived from it, once for the whole batch (and not at all when no
+// environment has a timed policy); the live environments and their active
+// grants are each one SQL query, not one per environment. Every grant is still
+// MAC-verified against the current policy. A stale handle fails the call with
+// store.ErrNotFound, like UnlockedUntil does.
+func (v *Vault) UnlockStatuses(envs []store.Env) (map[int64]UnlockStatus, error) {
+	var a store.UnlockAuth
+	defer func() { crypto.Zero(a.Key) }()
+	return v.Store.UnlockStates(envs, func() (store.UnlockAuth, error) {
+		var err error
+		a, err = v.unlockAuth(false)
+		return a, err
+	})
 }
 
 // SetUnlockPolicy always authenticates, including when the value is unchanged.
@@ -144,6 +169,7 @@ func (v *Vault) UnlockMany(envs []store.Env, raw string) ([]Unlocked, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer crypto.Zero(a.Key)
 	out := make([]Unlocked, len(grants))
 	for i, g := range grants {
 		until, err := v.Store.GrantUnlock(g.env, a, g.seconds, "manual")
@@ -163,5 +189,6 @@ func unlockReason(e store.Env, seconds int) string {
 // unavailable. In that case there is no verifiable active grant to report.
 func (v *Vault) Lock(env *store.Env) ([]string, error) {
 	a, _ := v.unlockAuth(false)
+	defer crypto.Zero(a.Key)
 	return v.Store.Lock(env, a)
 }

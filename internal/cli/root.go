@@ -91,7 +91,7 @@ func (a *App) completeSecrets(cmd *cobra.Command, args []string, toComplete stri
 	}
 	var out []string
 	for _, env := range envs {
-		secs, _ := a.vault.Store.ListSecrets(env, false)
+		secs, _ := a.vault.Store.ListSecretMetas(env, false)
 		for _, s := range secs {
 			if !slices.Contains(out, s.Name) {
 				out = append(out, s.Name)

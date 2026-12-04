@@ -55,9 +55,23 @@ type UnlockAuth struct {
 
 type unlockGrant struct {
 	id               int64
+	env              int64 // only set by activeGrants
 	granted, expires string
 	revoked          sql.NullString
 	mac              []byte
+}
+
+// revokeActive revokes every active grant of an environment. It also blanks the
+// grant's MAC, not just stamps revoked_at: revoked_at is plain data, so
+// otherwise anyone able to write the database file could run
+// UPDATE unlocks SET revoked_at = NULL and bring a locked environment back
+// without Touch ID, the MAC of the old grant still being valid. With the MAC
+// gone, no database edit can revive a revoked grant; only a fresh
+// authenticated grant is accepted. secure_delete overwrites the old MAC bytes
+// in the page, and the callers' checkpoint clears them from the WAL.
+func revokeActive(x execer, envID int64, at string) error {
+	_, err := x.Exec(`UPDATE unlocks SET revoked_at=?, mac=X'' WHERE environment_id=? AND revoked_at IS NULL`, at, envID)
+	return err
 }
 
 func (a UnlockAuth) mac(e Env, g unlockGrant) []byte {
@@ -119,15 +133,11 @@ func (s *Store) UnlockedUntil(env Env, a UnlockAuth) (*time.Time, error) {
 
 // checkedPolicy rejects identity or policy changes while an auth sheet was open.
 func checkedPolicy(tx *sql.Tx, e Env) error {
-	if err := checkEnv(tx, e); err != nil {
+	ttl, err := checkEnvRow(tx, e)
+	if err != nil {
 		return err
 	}
-	var ttl int
-	var created string
-	if err := tx.QueryRow(`SELECT unlock_ttl_seconds, created_at FROM environments WHERE id=?`, e.ID).Scan(&ttl, &created); err != nil {
-		return err
-	}
-	if ttl != e.UnlockTTLSeconds || !parseTime(created).Equal(e.CreatedAt) {
+	if ttl != e.UnlockTTLSeconds {
 		return errors.New("environment or unlock policy changed; retry")
 	}
 	if !validTTL(ttl) {
@@ -140,14 +150,14 @@ func (s *Store) SetUnlockPolicy(e Env, seconds int) error {
 	if !validTTL(seconds) {
 		return errors.New("unlock duration must be between 1m and 24h")
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	return s.txWipe(func(tx *sql.Tx) error {
 		if err := checkedPolicy(tx, e); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`UPDATE environments SET unlock_ttl_seconds=? WHERE id=?`, seconds, e.ID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE unlocks SET revoked_at=? WHERE environment_id=? AND revoked_at IS NULL`, s.now(), e.ID); err != nil {
+		if err := revokeActive(tx, e.ID, s.now()); err != nil {
 			return err
 		}
 		return s.logEvent(tx, ActionEnvPolicy, e.Project, e.Name, "", FormatUnlockPolicy(e.UnlockTTLSeconds)+" -> "+FormatUnlockPolicy(seconds))
@@ -161,7 +171,7 @@ func (s *Store) grantUnlock(tx *sql.Tx, e Env, a UnlockAuth, seconds int, purpos
 	// Timestamp after authentication, retaining the store's microsecond precision.
 	start := parseTime(s.now())
 	end := start.Add(time.Duration(seconds) * time.Second)
-	if _, err := tx.Exec(`UPDATE unlocks SET revoked_at=? WHERE environment_id=? AND revoked_at IS NULL`, formatTime(start), e.ID); err != nil {
+	if err := revokeActive(tx, e.ID, formatTime(start)); err != nil {
 		return time.Time{}, err
 	}
 	g := unlockGrant{granted: formatTime(start), expires: formatTime(end)}
@@ -182,7 +192,7 @@ func (s *Store) grantUnlock(tx *sql.Tx, e Env, a UnlockAuth, seconds int, purpos
 
 func (s *Store) GrantUnlock(e Env, a UnlockAuth, seconds int, purpose string) (time.Time, error) {
 	var end time.Time
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.txWipe(func(tx *sql.Tx) error {
 		if err := checkedPolicy(tx, e); err != nil {
 			return err
 		}
@@ -196,7 +206,11 @@ func (s *Store) GrantUnlock(e Env, a UnlockAuth, seconds int, purpose string) (t
 // RecordReveal rechecks authorization at the commit boundary. New grants and
 // all reveal audit events are atomic; errors never authorize plaintext output.
 func (s *Store) RecordReveal(e Env, a UnlockAuth, names []string, purpose string, authenticated bool, grantSeconds int) error {
-	return s.tx(func(tx *sql.Tx) error {
+	run := s.tx
+	if grantSeconds > 0 {
+		run = s.txWipe // a new grant revokes the previous one
+	}
+	return run(func(tx *sql.Tx) error {
 		if err := checkedPolicy(tx, e); err != nil {
 			return err
 		}
@@ -218,8 +232,16 @@ func (s *Store) RecordReveal(e Env, a UnlockAuth, names []string, purpose string
 			}
 			detail += " (unlocked)"
 		}
+		if len(names) == 0 {
+			return nil
+		}
+		ev, err := eventStmt(tx)
+		if err != nil {
+			return err
+		}
+		defer ev.Close()
 		for _, name := range names {
-			if err := s.logEvent(tx, ActionSecretReveal, e.Project, e.Name, name, detail); err != nil {
+			if err := s.logEventStmt(ev, ActionSecretReveal, e.Project, e.Name, name, detail); err != nil {
 				return err
 			}
 		}
@@ -231,7 +253,7 @@ func (s *Store) RecordReveal(e Env, a UnlockAuth, names []string, purpose string
 // environments with a currently valid grant get an env.lock audit event.
 func (s *Store) Lock(env *Env, a UnlockAuth) ([]string, error) {
 	locked := []string{}
-	err := s.tx(func(tx *sql.Tx) error {
+	err := s.txWipe(func(tx *sql.Tx) error {
 		q := envSelect
 		var args []any
 		if env != nil {
@@ -264,7 +286,7 @@ func (s *Store) Lock(env *Env, a UnlockAuth) ([]string, error) {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`UPDATE unlocks SET revoked_at=? WHERE environment_id=? AND revoked_at IS NULL`, s.now(), e.ID); err != nil {
+			if err := revokeActive(tx, e.ID, s.now()); err != nil {
 				return err
 			}
 			if until != nil {
@@ -277,4 +299,147 @@ func (s *Store) Lock(env *Env, a UnlockAuth) ([]string, error) {
 		return nil
 	})
 	return locked, err
+}
+
+// UnlockGrant is an unlock grant row that has not been revoked. Nothing here
+// is verified: the MAC has to be checked against the current policy before a
+// grant counts (see UnlockStates).
+type UnlockGrant struct {
+	ID        int64
+	EnvID     int64
+	GrantedAt string
+	ExpiresAt string
+	MAC       []byte
+}
+
+// activeGrants loads the unrevoked grants of envIDs, a chunk of environments
+// per query, served by the partial index on active grants.
+func activeGrants(q querier, envIDs []int64) (map[int64][]unlockGrant, error) {
+	out := make(map[int64][]unlockGrant, len(envIDs))
+	for start := 0; start < len(envIDs); start += nameChunk {
+		chunk := envIDs[start:min(start+nameChunk, len(envIDs))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := q.Query(`SELECT id, environment_id, granted_at, expires_at, revoked_at, mac FROM unlocks WHERE revoked_at IS NULL AND environment_id IN (?`+strings.Repeat(",?", len(chunk)-1)+`) ORDER BY id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var g unlockGrant
+			if err := rows.Scan(&g.id, &g.env, &g.granted, &g.expires, &g.revoked, &g.mac); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[g.env] = append(out[g.env], g)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// ActiveGrantsByEnv returns the unrevoked grants of every environment in
+// envIDs, keyed by environment id, in about len(envIDs)/500 queries instead of
+// one per environment. The grants are unverified.
+func (s *Store) ActiveGrantsByEnv(envIDs []int64) (map[int64][]UnlockGrant, error) {
+	grants, err := activeGrants(s.db, envIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64][]UnlockGrant, len(grants))
+	for id, list := range grants {
+		for _, g := range list {
+			out[id] = append(out[id], UnlockGrant{ID: g.id, EnvID: g.env, GrantedAt: g.granted, ExpiresAt: g.expires, MAC: g.mac})
+		}
+	}
+	return out, nil
+}
+
+// UnlockState is one environment's current row and when its verified unlock
+// grant ends.
+type UnlockState struct {
+	Env   Env        // the live row: current policy and active secret count
+	Until *time.Time // nil when locked, or when the policy is "always"
+}
+
+// UnlockStates is UnlockedUntil for many environments at once: one query for
+// the live rows, one for their active grants, and a single call to auth for
+// the whole batch. auth is called at most once, and only when some
+// environment has a timed policy; the key it returns is used for every MAC
+// check. A nil auth, or one returning a zero UnlockAuth (no master key yet),
+// leaves every timed environment locked. A handle that no longer matches its
+// live row (removed, or replaced by a namesake) fails the whole call with
+// ErrNotFound, as UnlockedUntil does. The result is keyed by environment id.
+func (s *Store) UnlockStates(envs []Env, auth func() (UnlockAuth, error)) (map[int64]UnlockState, error) {
+	ids := make([]int64, 0, len(envs))
+	seen := make(map[int64]struct{}, len(envs))
+	for _, e := range envs {
+		if _, dup := seen[e.ID]; !dup {
+			seen[e.ID] = struct{}{}
+			ids = append(ids, e.ID)
+		}
+	}
+	live := make(map[int64]Env, len(ids))
+	for start := 0; start < len(ids); start += nameChunk {
+		chunk := ids[start:min(start+nameChunk, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.queryEnvs(s.db, ` WHERE e.id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range rows {
+			live[e.ID] = e
+		}
+	}
+	out := make(map[int64]UnlockState, len(ids))
+	var timed []int64
+	for _, h := range envs {
+		if _, done := out[h.ID]; done {
+			continue
+		}
+		cur, ok := live[h.ID]
+		if !ok || cur.ProjectID != h.ProjectID || cur.Project != h.Project || cur.Name != h.Name || !cur.CreatedAt.Equal(h.CreatedAt) {
+			return nil, fmt.Errorf("environment %q: %w", h.Path(), ErrNotFound)
+		}
+		out[h.ID] = UnlockState{Env: cur}
+		if cur.UnlockTTLSeconds != 0 {
+			timed = append(timed, cur.ID)
+		}
+	}
+	if len(timed) == 0 {
+		return out, nil
+	}
+	var a UnlockAuth
+	if auth != nil {
+		var err error
+		if a, err = auth(); err != nil {
+			return nil, err
+		}
+	}
+	grants, err := activeGrants(s.db, timed)
+	if err != nil {
+		return nil, err
+	}
+	now := s.Now()
+	for _, id := range timed {
+		st := out[id]
+		for _, g := range grants[id] {
+			if a.valid(st.Env, g, now) {
+				end := parseTime(g.expires)
+				if st.Until == nil || end.After(*st.Until) {
+					st.Until = &end
+				}
+			}
+		}
+		out[id] = st
+	}
+	return out, nil
 }

@@ -1,12 +1,9 @@
 package cli
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -14,9 +11,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/brianineza/mac-secrets/internal/crypto"
-	"github.com/brianineza/mac-secrets/internal/dotenv"
 	"github.com/brianineza/mac-secrets/internal/store"
-	"github.com/brianineza/mac-secrets/internal/tfvars"
+	"github.com/brianineza/mac-secrets/internal/transfer"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
@@ -290,7 +286,7 @@ names, one per line, like ks. Use --long or --short to force either form.`,
 			if err != nil {
 				return err
 			}
-			secs, err := v.Store.ListSecrets(env, all)
+			secs, err := v.List(env, all)
 			if err != nil {
 				return err
 			}
@@ -420,33 +416,6 @@ Events are kept after secrets, environments or projects are removed.`,
 	return cmd
 }
 
-var shellIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
-// applyOutputName lowercases the secret name, then prepends prefix. The
-// prefix itself is not lowercased, so DB_PASSWORD with prefix TF_VAR_ becomes
-// TF_VAR_db_password.
-func applyOutputName(name, prefix string, lower bool) string {
-	if lower {
-		name = strings.ToLower(name)
-	}
-	return prefix + name
-}
-
-func exportNameOK(format, name string) bool {
-	switch format {
-	case "shell":
-		return shellIdent.MatchString(name)
-	case "tfvars", "tfvars-json":
-		return tfvars.ValidName(name)
-	case "dotenv":
-		return store.ValidName(name)
-	case "json":
-		return true
-	default:
-		return false
-	}
-}
-
 func exportNameKind(format string) string {
 	switch format {
 	case "shell":
@@ -459,8 +428,8 @@ func exportNameKind(format string) string {
 }
 
 func (a *App) exportCmd() *cobra.Command {
-	var format, prefix string
-	var lower, tf bool
+	var format string
+	var naming transfer.Naming
 	cmd := &cobra.Command{
 		Use:   "export [key]...",
 		Short: "Print secrets as dotenv, shell, JSON or Terraform tfvars (one Touch ID / password prompt)",
@@ -472,71 +441,36 @@ func (a *App) exportCmd() *cobra.Command {
   mac-secrets export --prefix TF_VAR_ --lowercase`,
 		ValidArgsFunction: a.completeSecrets,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			switch format {
-			case "dotenv", "shell", "json", "tfvars", "tfvars-json":
-			default:
+			if !transfer.ValidFormat(format) {
 				return fmt.Errorf("unknown format %q (dotenv, shell, json, tfvars, tfvars-json)", format)
 			}
-			if tf && (format == "tfvars" || format == "tfvars-json") {
+			if naming.TF && (format == "tfvars" || format == "tfvars-json") {
 				return errors.New("--tf is for environment variables; use -f tfvars for Terraform variable files")
 			}
 			vals, _, err := a.revealLayered(args, "export")
 			if err != nil {
 				return err
 			}
-			pairs, err := a.mapSecrets(vals, prefix, lower, tf, func(name string) bool { return exportNameOK(format, name) }, exportNameKind(format))
+			pairs, err := a.mapSecrets(naming, vals, func(name string) bool { return transfer.NameOK(format, name) }, exportNameKind(format))
 			if err != nil {
 				return err
 			}
-			var out bytes.Buffer
-			switch format {
-			case "json", "tfvars-json":
-				obj := make(map[string]string, len(pairs))
-				for _, p := range pairs {
-					obj[p.name] = p.val
-				}
-				enc := json.NewEncoder(&out)
-				enc.SetIndent("", "  ")
-				if err := enc.Encode(obj); err != nil {
-					return err
-				}
-			case "shell":
-				for _, p := range pairs {
-					fmt.Fprintf(&out, "export %s=%s\n", p.name, shellQuote(p.val))
-				}
-			case "tfvars":
-				entries := make([]tfvars.Entry, len(pairs))
-				for i, p := range pairs {
-					entries[i] = tfvars.Entry{Key: p.name, Value: p.val}
-				}
-				out.Write(tfvars.Format(entries))
-			default:
-				entries := make([]dotenv.Entry, len(pairs))
-				for i, p := range pairs {
-					entries[i] = dotenv.Entry{Key: p.name, Value: p.val}
-				}
-				out.Write(dotenv.Format(entries))
+			out, err := transfer.Render(format, pairs)
+			if err != nil {
+				return err
 			}
 			// One write, so a failed export (e.g. disk full) is an error.
-			_, err = a.Stdout.Write(out.Bytes())
+			_, err = a.Stdout.Write(out)
 			return err
 		},
 	}
 	cmd.Flags().StringVarP(&format, "format", "f", "dotenv", "output format: dotenv, shell, json, tfvars, tfvars-json")
-	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each name (after --lowercase)")
-	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
-	cmd.Flags().BoolVar(&tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
+	registerNaming(cmd, &naming)
 	return cmd
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
 func (a *App) runCmd() *cobra.Command {
-	var keys []string
-	var prefix string
-	var lower, tf bool
+	var f sessionFlags
 	cmd := &cobra.Command{
 		Use:   "run [flags] -- <command> [args]...",
 		Short: "Run a command with the environment's secrets as env vars (one prompt)",
@@ -550,12 +484,13 @@ func (a *App) runCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			vals, _, err := a.revealLayered(keys, "run")
+			vals, _, err := a.revealLayered(f.keys, "run")
 			if err != nil {
 				return err
 			}
-			pairs, err := a.mapSecrets(vals, prefix, lower, tf, func(name string) bool {
-				return (prefix == "" && !lower) || shellIdent.MatchString(name)
+			// Without renaming, any name is passed through untouched.
+			pairs, err := a.mapSecrets(f.Naming, vals, func(name string) bool {
+				return (f.Prefix == "" && !f.Lowercase) || transfer.ShellIdent(name)
 			}, "environment variable")
 			if err != nil {
 				return err
@@ -565,10 +500,7 @@ func (a *App) runCmd() *cobra.Command {
 			return a.Exec(path, args, environ)
 		},
 	}
-	cmd.Flags().StringSliceVarP(&keys, "key", "k", nil, "only inject these keys (default: all)")
-	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each variable name (after --lowercase)")
-	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
-	cmd.Flags().BoolVar(&tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
+	f.register(cmd)
 	return cmd
 }
 

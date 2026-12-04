@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -99,7 +98,7 @@ func (s *Server) shares(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if req.All {
-		secrets, err := s.vault.Store.ListSecrets(e, false)
+		secrets, err := s.vault.List(e, false)
 		if err != nil {
 			return nil, err
 		}
@@ -115,53 +114,31 @@ func (s *Server) shares(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		for _, value := range vals {
-			clear(value)
-		}
-	}()
-	if req.All {
-		for name := range vals {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-		if len(names) == 0 {
-			return nil, bad("no secrets in " + e.Path())
-		}
-	}
-	items := make([]oneshot.SecretItem, 0, len(names))
-	total := 0
-	for _, name := range names {
-		value := vals[name]
-		if len(value) > oneshot.MaxSecretSize {
-			return nil, &httpError{status: http.StatusRequestEntityTooLarge, message: "secret exceeds 1 MiB"}
-		}
-		total += len(value)
-		items = append(items, oneshot.SecretItem{Name: name, Value: value})
-	}
-	if total > oneshot.MaxPayloadSize {
-		return nil, &httpError{status: http.StatusRequestEntityTooLarge, message: "bundle exceeds 4 MiB"}
-	}
-	payload := oneshot.Payload{Note: req.Note}
-	labelName := ""
-	if !req.All && len(items) == 1 {
-		payload.Name, payload.Value = items[0].Name, items[0].Value
-		labelName = items[0].Name
-	} else {
-		payload.Secrets = items
-		if req.All {
-			payload.Title = oneshot.TruncateTitle(e.Path())
-			labelName = fmt.Sprintf("All secrets (%d)", len(items))
-		} else {
-			labelName = fmt.Sprintf("%d secrets", len(items))
-		}
-	}
-	sealed, err := oneshot.Seal(payload, !req.NoPassword)
-	payload.Clear()
+	// PrepareSharePayload clears every revealed value, whether or not it succeeds.
+	prepared, err := oneshot.PrepareSharePayload(names, vals, oneshot.PrepareShareOptions{All: req.All, Title: e.Path(), Note: req.Note, WithPassword: !req.NoPassword})
 	if err != nil {
-		return nil, err
+		var pe *oneshot.PrepareError
+		switch {
+		case !errors.As(err, &pe):
+			return nil, err
+		case pe.Kind == oneshot.PrepareEmpty:
+			return nil, bad("no secrets in " + e.Path())
+		case pe.Kind == oneshot.PrepareSecretTooLarge:
+			return nil, &httpError{status: http.StatusRequestEntityTooLarge, message: "secret exceeds 1 MiB"}
+		case pe.Kind == oneshot.PrepareBundleTooLarge:
+			return nil, &httpError{status: http.StatusRequestEntityTooLarge, message: "bundle exceeds 4 MiB"}
+		}
+		return nil, bad(err.Error())
 	}
-	id, err := m.Launch(sealed, oneshot.Label{Name: labelName, Names: names, Count: len(items), AllEnv: req.All, Project: e.Project, Env: e.Name}, ttl, req.Attempts)
+	names = prepared.Names
+	labelName := names[0]
+	switch {
+	case req.All:
+		labelName = fmt.Sprintf("All secrets (%d)", len(names))
+	case len(names) > 1:
+		labelName = fmt.Sprintf("%d secrets", len(names))
+	}
+	id, err := m.Launch(prepared.Sealed, oneshot.Label{Name: labelName, Names: names, Count: len(names), AllEnv: req.All, Project: e.Project, Env: e.Name}, ttl, req.Attempts)
 	if err != nil {
 		if errors.Is(err, oneshot.ErrTooManyShares) {
 			return nil, &httpError{status: http.StatusTooManyRequests, message: err.Error()}

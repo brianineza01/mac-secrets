@@ -68,6 +68,7 @@ func (a *App) projectCmd() *cobra.Command {
 				return nil
 			}
 			cur, _ := v.Current()
+			byProject, _ := v.Store.ListAllEnvsByProject()
 			tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "\tPROJECT\tENVIRONMENTS\tCREATED")
 			for _, p := range ps {
@@ -75,9 +76,8 @@ func (a *App) projectCmd() *cobra.Command {
 				if p.Name == cur.Project {
 					mark = "*"
 				}
-				envs, _ := v.Store.ListEnvs(p.Name)
 				var names []string
-				for _, e := range envs {
+				for _, e := range byProject[p.ID] {
 					names = append(names, e.Name)
 				}
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", mark, p.Name, strings.Join(names, ", "), fmtTime(p.CreatedAt))
@@ -202,6 +202,10 @@ func (a *App) envCmd() *cobra.Command {
 				return nil
 			}
 			cur, _ := v.Current()
+			states, err := v.UnlockStatuses(envs)
+			if err != nil {
+				return err
+			}
 			tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "\tENVIRONMENT\tSECRETS\tCREATED\tPOLICY\tUNLOCKED")
 			for _, e := range envs {
@@ -209,12 +213,8 @@ func (a *App) envCmd() *cobra.Command {
 				if e.Project == cur.Project && e.Name == cur.Env {
 					mark = "*"
 				}
-				until, err := v.UnlockedUntil(e)
-				if err != nil {
-					return err
-				}
 				unlocked := "-"
-				if until != nil {
+				if until := states[e.ID].Until; until != nil {
 					unlocked = "until " + until.Local().Format("15:04:05")
 				}
 				fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n", mark, e.Path(), e.SecretCount, fmtTime(e.CreatedAt), store.FormatUnlockPolicy(e.UnlockTTLSeconds), unlocked)

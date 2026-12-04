@@ -1,7 +1,8 @@
 // Package tfvars reads and writes Terraform variable files.
 //
 // Format emits HCL through hclwrite, so string values follow cty's rules:
-// they are NFC-normalized Unicode. Invalid UTF-8 cannot round-trip.
+// they are NFC-normalized Unicode and invalid UTF-8 cannot round-trip. Format
+// refuses a value cty would change instead of silently writing a different one.
 // ${ and %{ are escaped as $${ and %%{ so the written file is a literal.
 package tfvars
 
@@ -11,12 +12,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	hcljson "github.com/hashicorp/hcl/v2/json"
 	"github.com/zclconf/go-cty/cty"
+	"golang.org/x/text/unicode/norm"
 )
 
 // NamePattern is the Terraform variable-name rule.
@@ -90,14 +93,21 @@ func isJSONName(name string) bool {
 
 // Format writes entries as `name = "value"` lines, in the given order, using
 // hclwrite. Keys should be valid Terraform names; hclwrite quotes anything
-// that is not an identifier.
-func Format(entries []Entry) []byte {
+// that is not an identifier. A value that is not valid UTF-8 or not in NFC form
+// is an error naming its key (never the value), because cty would rewrite it.
+func Format(entries []Entry) ([]byte, error) {
 	f := hclwrite.NewEmptyFile()
 	body := f.Body()
 	for _, e := range entries {
+		switch {
+		case !utf8.ValidString(e.Value):
+			return nil, fmt.Errorf("value of %q is not valid UTF-8; a tfvars file cannot hold it", e.Key)
+		case !norm.NFC.IsNormalString(e.Value):
+			return nil, fmt.Errorf("value of %q is not NFC-normalized Unicode; a tfvars file would silently change it", e.Key)
+		}
 		body.SetAttributeValue(e.Key, cty.StringVal(e.Value))
 	}
-	return f.Bytes()
+	return f.Bytes(), nil
 }
 
 func parseHCL(src []byte, filename string, opt Options) ([]Entry, []Skipped, error) {

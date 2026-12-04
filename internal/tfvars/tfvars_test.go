@@ -131,17 +131,44 @@ func TestFormatRoundTrip(t *testing.T) {
 		"%{",
 		"it's",
 		"cr\rlf",
-		"nfd " + string([]rune{'e', '\u0301'}),
+		"nfc caf\u00e9 \u00c5",
 	}
 	for _, v := range values {
-		got, err := Parse(Format([]Entry{{Key: "name", Value: v}}), "out.tfvars")
+		formatted, err := Format([]Entry{{Key: "name", Value: v}})
 		if err != nil {
-			t.Fatalf("value %q: %v\n%s", v, err, Format([]Entry{{Key: "name", Value: v}}))
+			t.Fatalf("value %q: %v", v, err)
 		}
-		want := cty.NormalizeString(v)
-		if len(got) != 1 || got[0].Key != "name" || got[0].Value != want {
-			t.Fatalf("value %q: got %q want %q\n%s", v, got[0].Value, want, Format([]Entry{{Key: "name", Value: v}}))
+		got, err := Parse(formatted, "out.tfvars")
+		if err != nil {
+			t.Fatalf("value %q: %v\n%s", v, err, formatted)
 		}
+		if len(got) != 1 || got[0].Key != "name" || got[0].Value != v {
+			t.Fatalf("value %q: got %+v\n%s", v, got, formatted)
+		}
+	}
+}
+
+// CE-4: cty NFC-normalizes strings and cannot hold invalid UTF-8, so Format
+// must refuse such a value, naming only the key, instead of writing another one.
+func TestFormatRejectsValuesItWouldChange(t *testing.T) {
+	for name, value := range map[string]string{
+		"decomposed":  "caf" + "e\u0301",
+		"angstrom":    "\u212b",
+		"invalid":     "ab\xffcd",
+		"lone-lead":   "x\xc3",
+		"overlong-nl": "\xc0\x8a",
+	} {
+		_, err := Format([]Entry{{Key: "OK", Value: "fine"}, {Key: "k-" + name, Value: value}})
+		if err == nil || !strings.Contains(err.Error(), `"k-`+name+`"`) {
+			t.Errorf("%s: error = %v", name, err)
+			continue
+		}
+		if strings.Contains(err.Error(), value) || strings.Contains(err.Error(), "fine") {
+			t.Errorf("%s: error leaks a value: %v", name, err)
+		}
+	}
+	if out, err := Format(nil); err != nil || len(out) != 0 {
+		t.Fatalf("empty: %q %v", out, err)
 	}
 }
 
@@ -172,25 +199,28 @@ func FuzzRoundTrip(f *testing.F) {
 		"%{",
 		"\x01",
 		"nfd " + string([]rune{'e', '\u0301'}),
+		"ab\xffcd",
 	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, value string) {
-		formatted := Format([]Entry{{Key: "name", Value: value}})
-		got, err := Parse(formatted, "fuzz.tfvars")
-		if !utf8.ValidString(value) {
-			// cty/hclwrite replaces invalid UTF-8; it cannot round-trip.
-			if err != nil {
-				t.Fatalf("invalid UTF-8 did not parse: %v\n%s", err, formatted)
+		formatted, err := Format([]Entry{{Key: "name", Value: value}})
+		if !utf8.ValidString(value) || cty.NormalizeString(value) != value {
+			// cty would change this value, so Format must refuse it.
+			if err == nil {
+				t.Fatalf("lossy value %q was formatted:\n%s", value, formatted)
 			}
 			return
 		}
 		if err != nil {
+			t.Fatalf("format %q: %v", value, err)
+		}
+		got, err := Parse(formatted, "fuzz.tfvars")
+		if err != nil {
 			t.Fatalf("parse: %v\n%s", err, formatted)
 		}
-		want := cty.NormalizeString(value)
-		if len(got) != 1 || got[0].Key != "name" || got[0].Value != want {
-			t.Fatalf("got %q want %q\n%s", got[0].Value, want, formatted)
+		if len(got) != 1 || got[0].Key != "name" || got[0].Value != value {
+			t.Fatalf("got %+v want %q\n%s", got, value, formatted)
 		}
 	})
 }

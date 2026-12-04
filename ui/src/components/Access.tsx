@@ -4,7 +4,7 @@ import { Input } from '@ui-sdk/react/input'
 import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio'
 import { toast } from '@ui-sdk/react/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip'
-import { useId, useMemo, useState } from 'react'
+import { useId, useMemo, useState, type ComponentProps } from 'react'
 import { lockAll, lockNow } from '../actions'
 import { setUnlockPolicy, unlockEnvironment, type Env } from '../api'
 import { LockIcon, PencilIcon, ShieldIcon, UnlockIcon } from '../icons'
@@ -158,12 +158,23 @@ function useOpening(open: boolean) {
 
 type DialogProps = { env: Env | null; open: boolean; onClose: () => void; returnFocus: () => HTMLElement | null }
 
-export function PolicyDialog({ env, open, onClose, returnFocus }: DialogProps) {
-  const opening = useOpening(open)
-  return <PolicyForm key={opening} env={env} open={open} onClose={onClose} returnFocus={returnFocus} />
+function FreshForm({ form: Form, ...props }: DialogProps & { form: (props: DialogProps) => React.ReactNode }) {
+  return <Form key={useOpening(props.open)} {...props} />
 }
 
-function PolicyForm({ env, open, onClose, returnFocus }: DialogProps) {
+function DurationDialog({ dialog, ...props }: { dialog: DialogProps } & Omit<ComponentProps<typeof FormDialog>, 'open' | 'onOpenChange' | 'finalFocus'>) {
+  return (
+    <FormDialog
+      open={dialog.open}
+      onOpenChange={(next) => { if (!next) dialog.onClose() }}
+      finalFocus={dialog.returnFocus}
+      {...props}
+    />
+  )
+}
+
+function PolicyForm(dialog: DialogProps) {
+  const { env } = dialog
   const { refresh } = useVault()
   const start = startingPolicy(env)
   const [choice, setChoice] = useState<Choice>(start.choice)
@@ -175,14 +186,12 @@ function PolicyForm({ env, open, onClose, returnFocus }: DialogProps) {
   const unchanged = seconds === current
 
   return (
-    <FormDialog
-      open={open}
-      onOpenChange={(next) => { if (!next) onClose() }}
+    <DurationDialog
+      dialog={dialog}
       title="Change unlock policy"
       description={<>Choose when <strong>{env ? pathOf(env) : ''}</strong> asks for Touch ID. Current policy: {describePolicy(current)}.</>}
       icon={<ShieldIcon />}
       submitLabel="Save policy"
-      finalFocus={returnFocus}
       canSubmit={seconds !== null && !unchanged}
       onSubmit={async () => {
         if (!env || seconds === null) return
@@ -209,16 +218,12 @@ function PolicyForm({ env, open, onClose, returnFocus }: DialogProps) {
       )}
       {unchanged && seconds !== null && <p className="note">This is already the current policy. Choose another one to save.</p>}
       <p className="note">Saving asks for Touch ID or your Mac password. If the environment is unlocked, changing its policy locks it again.</p>
-    </FormDialog>
+    </DurationDialog>
   )
 }
 
-export function UnlockDialog({ env, open, onClose, returnFocus }: DialogProps) {
-  const opening = useOpening(open)
-  return <UnlockForm key={opening} env={env} open={open} onClose={onClose} returnFocus={returnFocus} />
-}
-
-function UnlockForm({ env, open, onClose, returnFocus }: DialogProps) {
+function UnlockForm(dialog: DialogProps) {
+  const { env } = dialog
   const { syncLocks } = useVault()
   const policy = env?.unlock_ttl_seconds || DEFAULT_TIMED_SECONDS
   const [length, setLength] = useState(durationText(policy))
@@ -226,14 +231,12 @@ function UnlockForm({ env, open, onClose, returnFocus }: DialogProps) {
   const error = 'error' in read ? read.error : ''
 
   return (
-    <FormDialog
-      open={open}
-      onOpenChange={(next) => { if (!next) onClose() }}
+    <DurationDialog
+      dialog={dialog}
       title={`Unlock ${env ? pathOf(env) : ''}`}
       description="Reads stay silent for the length you choose. Writes and policy changes still ask for Touch ID."
       icon={<UnlockIcon />}
       submitLabel="Unlock"
-      finalFocus={returnFocus}
       canSubmit={!error}
       onSubmit={async () => {
         if (!env || 'error' in read) return
@@ -259,6 +262,9 @@ function UnlockForm({ env, open, onClose, returnFocus }: DialogProps) {
         {error && <FieldError match>{error}</FieldError>}
       </Field>
       <p className="note">Unlocking asks for Touch ID or your Mac password.</p>
-    </FormDialog>
+    </DurationDialog>
   )
 }
+
+export const PolicyDialog = (props: DialogProps) => <FreshForm form={PolicyForm} {...props} />
+export const UnlockDialog = (props: DialogProps) => <FreshForm form={UnlockForm} {...props} />

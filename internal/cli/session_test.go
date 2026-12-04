@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/transfer"
 )
 
 func TestSessionShell(t *testing.T) {
@@ -249,7 +250,7 @@ func TestDeniedShellNames(t *testing.T) {
 			if !strings.Contains(stderr, fmt.Sprintf("skipping %q", name)) {
 				t.Errorf("%s did not warn for %s:\n%s", command, name, stderr)
 			}
-			if strings.Contains(stdout, shellQuote("secret-"+name)) || strings.Contains(strings.Join(h.execd, "\n"), name+"=secret-"+name) {
+			if strings.Contains(stdout, transfer.ShellQuote("secret-"+name)) || strings.Contains(strings.Join(h.execd, "\n"), name+"=secret-"+name) {
 				t.Errorf("%s passed %s", command, name)
 			}
 		}

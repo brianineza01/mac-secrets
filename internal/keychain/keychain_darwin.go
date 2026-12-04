@@ -117,7 +117,12 @@ func (System) Get(service, account string) ([]byte, error) {
 	if st := C.ms_get(cs, ca, &out, &n); st != 0 {
 		return nil, statusErr("read", st)
 	}
-	defer C.free(out)
+	// Wipe the malloc'd copy of the secret before returning it to the heap,
+	// matching what Add does with its buffer.
+	defer func() {
+		C.memset(out, 0, C.size_t(n))
+		C.free(out)
+	}()
 	return C.GoBytes(out, C.int(n)), nil
 }
 

@@ -326,11 +326,12 @@ func (s *server) expireLocked() bool {
 	if s.closed {
 		return true
 	}
+	now := s.now()
 	if !s.claimedAt.IsZero() {
-		if !s.now().Before(s.claimedAt.Add(claimGrace)) {
+		if deadlineReached(now, s.claimedAt.Add(claimGrace)) {
 			s.terminateLocked(ReasonClaimed, nil)
 		}
-	} else if !s.now().Before(s.expiresAt) {
+	} else if deadlineReached(now, s.expiresAt) {
 		s.terminateLocked(ReasonExpired, nil)
 	}
 	return s.closed
@@ -458,7 +459,7 @@ func (s *server) finish(w http.ResponseWriter, r *http.Request, release bool) {
 	closed := !release
 	if release {
 		s.claimedAt, s.lease = time.Time{}, ""
-		if !s.now().Before(s.expiresAt) {
+		if deadlineReached(s.now(), s.expiresAt) {
 			s.terminateLocked(ReasonExpired, nil)
 			closed = true
 		}

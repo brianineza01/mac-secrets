@@ -12,5 +12,9 @@ export default defineConfig({
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 800,
     modulePreload: { polyfill: false },
+    rolldownOptions: {
+      // Content blockers match "share" in asset URLs, so lazy view chunks avoid the word too.
+      output: { chunkFileNames: (chunk) => `assets/${chunk.name.replace(/share/gi, 'link')}-[hash].js` },
+    },
   },
 })

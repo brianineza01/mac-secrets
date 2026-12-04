@@ -26,6 +26,7 @@ import (
 	"github.com/brianineza/mac-secrets/internal/dotenv"
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/transfer"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
@@ -87,7 +88,7 @@ func (a *App) shareCmd() *cobra.Command {
 				return err
 			}
 			if all {
-				secrets, err := v.Store.ListSecrets(env, false)
+				secrets, err := v.List(env, false)
 				if err != nil {
 					return err
 				}
@@ -103,37 +104,18 @@ func (a *App) shareCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer func() {
-				for _, value := range values {
-					clear(value)
-				}
-			}()
-			if all {
-				for name := range values {
-					names = append(names, name)
-				}
-				slices.Sort(names)
-				if len(names) == 0 {
-					return fmt.Errorf("no secrets in %s", env.Path())
-				}
+			// PrepareSharePayload clears every revealed value, whether or not it succeeds.
+			prepared, err := oneshot.PrepareSharePayload(names, values, oneshot.PrepareShareOptions{All: all, Title: env.Path(), Note: note, WithPassword: !noPassword})
+			var prepareErr *oneshot.PrepareError
+			if errors.As(err, &prepareErr) && prepareErr.Kind == oneshot.PrepareEmpty {
+				return fmt.Errorf("no secrets in %s", env.Path())
+			} else if err != nil {
+				return err
 			}
-			payload := oneshot.Payload{Note: note}
+			sealed, names := prepared.Sealed, prepared.Names
 			key := ""
 			if !all && len(names) == 1 {
 				key = names[0]
-				payload.Name, payload.Value = key, values[key]
-			} else {
-				for _, name := range names {
-					payload.Secrets = append(payload.Secrets, oneshot.SecretItem{Name: name, Value: values[name]})
-				}
-				if all {
-					payload.Title = oneshot.TruncateTitle(env.Path())
-				}
-			}
-			sealed, err := oneshot.Seal(payload, !noPassword)
-			payload.Clear()
-			if err != nil {
-				return err
 			}
 			if ctx.Err() != nil {
 				return errors.New("share cancelled")
@@ -389,41 +371,24 @@ func (a *App) receiveCmd() *cobra.Command {
 				release()
 				return errors.New("--as can only be used with a single-secret share")
 			}
-			savedNames := make([]string, 0, len(items))
+			var savedNames []string
 			if save {
-				invalid, conflicts := []string{}, []string{}
-				for _, item := range items {
-					targetName := item.Name
-					if !bundle && name != "" {
-						targetName = name
-					}
-					savedNames = append(savedNames, targetName)
-					if !store.ValidName(targetName) {
-						invalid = append(invalid, targetName)
-						continue
-					}
-					if !overwrite {
-						if _, err := v.Store.GetSecret(env, targetName); err == nil {
-							conflicts = append(conflicts, targetName)
-						} else if !errors.Is(err, store.ErrNotFound) {
-							release()
-							return err
-						}
-					}
-				}
-				if len(invalid) > 0 {
+				// --as is refused for a bundle above, so name only ever renames a single secret.
+				plan, err := transfer.PlanReceive(v.Store, env, items, name, overwrite)
+				if err != nil {
 					release()
-					return fmt.Errorf("invalid secret names: %q", invalid)
+					return err
 				}
-				if len(conflicts) > 0 {
+				savedNames = plan.Names
+				if len(plan.Invalid) > 0 {
 					release()
-					return fmt.Errorf("not saved; secrets already exist in %s: %s; use --overwrite, a different -p/-e, or --as <new-name> for a single secret: %w", env.Path(), strings.Join(conflicts, ", "), store.ErrExists)
+					return fmt.Errorf("invalid secret names: %q", plan.Invalid)
 				}
-				entries := make([]vault.ImportEntry, len(items))
-				for i, item := range items {
-					entries[i] = vault.ImportEntry{Name: savedNames[i], Value: item.Value}
+				if len(plan.Conflicts) > 0 {
+					release()
+					return fmt.Errorf("not saved; secrets already exist in %s: %s; use --overwrite, a different -p/-e, or --as <new-name> for a single secret: %w", env.Path(), strings.Join(plan.Conflicts, ", "), store.ErrExists)
 				}
-				if _, err := v.Import(env, entries, vault.ImportOptions{Overwrite: overwrite}); err != nil {
+				if _, err := v.Import(env, plan.Entries(items), vault.ImportOptions{Overwrite: overwrite}); err != nil {
 					release()
 					return fmt.Errorf("not saved: %w", err)
 				}

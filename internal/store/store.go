@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +49,14 @@ const (
 	MetaCurrentProject = "current_project"
 	MetaCurrentEnv     = "current_env"
 	metaBootstrapped   = "bootstrapped"
+
+	// Next row id to hand out for projects and environments. Row ids are never
+	// reused (see allocID): ciphertext is bound to its environment id, and open
+	// Env handles are matched by id, so a recycled id would let a deleted
+	// environment's data decrypt in, or a stale handle write to, an unrelated
+	// one.
+	metaNextProjectID = "next_project_id"
+	metaNextEnvID     = "next_env_id"
 )
 
 // DefaultName is the project and environment created in a fresh database.
@@ -215,6 +225,40 @@ func (s *Store) tx(fn func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
+// txWipe is tx for changes that destroy data: wiped ciphertext, replaced
+// ciphertext, removed environments, revoked unlock grants. secure_delete
+// zeroes the freed bytes in the page, but in WAL mode the commit only appends
+// the new page to the -wal file and the previous page image, ciphertext
+// included, stays there until a checkpoint. So once the transaction has
+// committed, fold the log back into the database and truncate it.
+func (s *Store) txWipe(fn func(*sql.Tx) error) error {
+	if err := s.tx(fn); err != nil {
+		return err
+	}
+	s.checkpoint()
+	return nil
+}
+
+// checkpoint is a best-effort PRAGMA wal_checkpoint(TRUNCATE). It runs after
+// the transaction has committed (a checkpoint cannot run inside one) and
+// never fails the caller: the data change already happened. A reader in
+// another process that still holds an old snapshot makes SQLite leave the
+// frames it can still see in the log (SQLITE_BUSY), and the next successful
+// checkpoint, or closing the last connection, cleans up. The wait for such a
+// reader is capped at 100ms instead of the usual 5s busy timeout.
+func (s *Store) checkpoint() {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.ExecContext(ctx, `PRAGMA busy_timeout(100)`)
+	var busy, logFrames, checkpointed int
+	conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed)
+	conn.ExecContext(ctx, `PRAGMA busy_timeout(5000)`)
+}
+
 // bootstrap creates default/default once, so a fresh install works like ks
 // without any setup. It is not re-created if the user later deletes it.
 func (s *Store) bootstrap() error {
@@ -309,6 +353,17 @@ func (s *Store) logEvent(x execer, action, project, env, secret, detail string) 
 	return err
 }
 
+// eventStmt prepares the event insert once for a transaction that logs many
+// events, so SQLite parses and plans it once instead of once per row.
+func eventStmt(tx *sql.Tx) (*sql.Stmt, error) {
+	return tx.Prepare(`INSERT INTO events (at, action, project, environment, secret, detail) VALUES (?, ?, ?, ?, ?, ?)`)
+}
+
+func (s *Store) logEventStmt(st *sql.Stmt, action, project, env, secret, detail string) error {
+	_, err := st.Exec(s.now(), action, project, env, secret, detail)
+	return err
+}
+
 // LogEvent appends an event outside of any other change (e.g. a reveal).
 func (s *Store) LogEvent(action string, env Env, secret, detail string) error {
 	return s.logEvent(s.db, action, env.Project, env.Name, secret, detail)
@@ -317,9 +372,17 @@ func (s *Store) LogEvent(action string, env Env, secret, detail string) error {
 // LogEvents appends one event per name in a single transaction. If any insert
 // fails, none of them are kept.
 func (s *Store) LogEvents(action string, env Env, names []string, detail string) error {
+	if len(names) == 0 {
+		return nil
+	}
 	return s.tx(func(tx *sql.Tx) error {
+		ev, err := eventStmt(tx)
+		if err != nil {
+			return err
+		}
+		defer ev.Close()
 		for _, name := range names {
-			if err := s.logEvent(tx, action, env.Project, env.Name, name, detail); err != nil {
+			if err := s.logEventStmt(ev, action, env.Project, env.Name, name, detail); err != nil {
 				return err
 			}
 		}
@@ -386,6 +449,29 @@ func (s *Store) ListEvents(f EventFilter) ([]Event, error) {
 
 // ---- projects ----
 
+// allocID returns a row id for table that has never been used, and records the
+// next one under metaKey. SQLite's INTEGER PRIMARY KEY reuses the highest id
+// once that row is deleted; here the counter, kept in the same IMMEDIATE
+// transaction as the insert, only ever moves forward. It starts from the larger
+// of the stored counter and the table's current maximum, so a database created
+// before the counter existed picks up where its rows end.
+func allocID(tx *sql.Tx, metaKey, table string) (int64, error) {
+	var stored int64
+	var raw string
+	switch err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, metaKey).Scan(&raw); {
+	case err == nil:
+		stored, _ = strconv.ParseInt(raw, 10, 64)
+	case !errors.Is(err, sql.ErrNoRows):
+		return 0, err
+	}
+	var top int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM ` + table).Scan(&top); err != nil {
+		return 0, err
+	}
+	id := max(stored, top+1)
+	return id, setMeta(tx, metaKey, strconv.FormatInt(id+1, 10))
+}
+
 // CreateProject creates a project and its environments (default: "default").
 func (s *Store) CreateProject(name string, envs []string) (Project, error) {
 	if !ValidName(name) {
@@ -407,11 +493,13 @@ func (s *Store) CreateProject(name string, envs []string) (Project, error) {
 			return fmt.Errorf("project %q: %w", name, ErrExists)
 		}
 		now := s.now()
-		res, err := tx.Exec(`INSERT INTO projects (name, created_at) VALUES (?, ?)`, name, now)
-		if err != nil {
+		var err error
+		if p.ID, err = allocID(tx, metaNextProjectID, "projects"); err != nil {
 			return err
 		}
-		p.ID, _ = res.LastInsertId()
+		if _, err := tx.Exec(`INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)`, p.ID, name, now); err != nil {
+			return err
+		}
 		p.CreatedAt = parseTime(now)
 		if err := s.logEvent(tx, ActionProjectCreate, name, "", "", ""); err != nil {
 			return err
@@ -422,7 +510,11 @@ func (s *Store) CreateProject(name string, envs []string) (Project, error) {
 				continue
 			}
 			seen[e] = true
-			if _, err := tx.Exec(`INSERT INTO environments (project_id, name, created_at) VALUES (?, ?, ?)`, p.ID, e, now); err != nil {
+			envID, err := allocID(tx, metaNextEnvID, "environments")
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO environments (id, project_id, name, created_at) VALUES (?, ?, ?, ?)`, envID, p.ID, e, now); err != nil {
 				return err
 			}
 			if err := s.logEvent(tx, ActionEnvCreate, name, e, "", ""); err != nil {
@@ -486,10 +578,13 @@ func (s *Store) DeleteProject(name string) error {
 
 // DeleteProjectChecked rejects changes to the project or its active secret count.
 func (s *Store) DeleteProjectChecked(p Project, count int) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.txWipe(func(tx *sql.Tx) error {
 		var id, n int
-		err := tx.QueryRow(`SELECT id, (SELECT COUNT(*) FROM secrets s JOIN environments e ON e.id=s.environment_id WHERE e.project_id=projects.id AND s.deleted_at IS NULL) FROM projects WHERE name=?`, p.Name).Scan(&id, &n)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && int64(id) != p.ID) {
+		var created string
+		err := tx.QueryRow(`SELECT id, created_at, (SELECT COUNT(*) FROM secrets s JOIN environments e ON e.id=s.environment_id WHERE e.project_id=projects.id AND s.deleted_at IS NULL) FROM projects WHERE name=?`, p.Name).Scan(&id, &created, &n)
+		// A handle to a deleted project must not delete a namesake created
+		// later, even one that ended up with the same row id.
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (int64(id) != p.ID || !parseTime(created).Equal(p.CreatedAt))) {
 			return fmt.Errorf("project %q: %w", p.Name, ErrNotFound)
 		}
 		if err != nil {
@@ -546,11 +641,13 @@ func (s *Store) CreateEnv(project, name string) (Env, error) {
 			return fmt.Errorf("environment %q: %w", e.Path(), ErrExists)
 		}
 		now := s.now()
-		res, err := tx.Exec(`INSERT INTO environments (project_id, name, created_at) VALUES (?, ?, ?)`, p.ID, name, now)
-		if err != nil {
+		var err error
+		if e.ID, err = allocID(tx, metaNextEnvID, "environments"); err != nil {
 			return err
 		}
-		e.ID, _ = res.LastInsertId()
+		if _, err := tx.Exec(`INSERT INTO environments (id, project_id, name, created_at) VALUES (?, ?, ?, ?)`, e.ID, p.ID, name, now); err != nil {
+			return err
+		}
 		e.CreatedAt = parseTime(now)
 		return s.logEvent(tx, ActionEnvCreate, p.Name, name, "", "")
 	})
@@ -580,18 +677,30 @@ func (s *Store) GetEnv(project, name string) (Env, error) {
 	return e, err
 }
 
-// ListEnvs lists a project's environments, or every environment when
-// project is empty.
-func (s *Store) ListEnvs(project string) ([]Env, error) {
-	q, args := envSelect, []any{}
-	if project != "" {
-		if _, err := s.GetProject(project); err != nil {
-			return nil, err
-		}
-		q += ` WHERE p.name = ?`
-		args = append(args, project)
+// ListAllEnvs returns every environment of every project in one query, ordered
+// by project name then environment name (the order of ListEnvs("") ).
+func (s *Store) ListAllEnvs() ([]Env, error) {
+	return s.queryEnvs(s.db, ` ORDER BY p.name, e.name`)
+}
+
+// ListAllEnvsByProject is ListAllEnvs grouped by project id. Within a project
+// the environments are ordered by name. Projects without environments have no
+// entry.
+func (s *Store) ListAllEnvsByProject() (map[int64][]Env, error) {
+	all, err := s.ListAllEnvs()
+	if err != nil {
+		return nil, err
 	}
-	rows, err := s.db.Query(q+` ORDER BY p.name, e.name`, args...)
+	out := make(map[int64][]Env)
+	for _, e := range all {
+		out[e.ProjectID] = append(out[e.ProjectID], e)
+	}
+	return out, nil
+}
+
+// queryEnvs runs envSelect with a trailing clause and scans every row.
+func (s *Store) queryEnvs(q querier, tail string, args ...any) ([]Env, error) {
+	rows, err := q.Query(envSelect+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -607,6 +716,20 @@ func (s *Store) ListEnvs(project string) ([]Env, error) {
 	return out, rows.Err()
 }
 
+// ListEnvs lists a project's environments, or every environment when
+// project is empty.
+func (s *Store) ListEnvs(project string) ([]Env, error) {
+	where, args := "", []any{}
+	if project != "" {
+		if _, err := s.GetProject(project); err != nil {
+			return nil, err
+		}
+		where = ` WHERE p.name = ?`
+		args = append(args, project)
+	}
+	return s.queryEnvs(s.db, where+` ORDER BY p.name, e.name`, args...)
+}
+
 func (s *Store) DeleteEnv(project, name string) error {
 	e, err := s.GetEnv(project, name)
 	if err != nil {
@@ -617,7 +740,7 @@ func (s *Store) DeleteEnv(project, name string) error {
 
 // DeleteEnvChecked verifies the selected environment and its active count.
 func (s *Store) DeleteEnvChecked(e Env) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.txWipe(func(tx *sql.Tx) error {
 		if err := checkEnv(tx, e); err != nil {
 			return err
 		}
@@ -644,9 +767,16 @@ func (s *Store) removeEnvTx(tx *sql.Tx, e Env) error {
 		names = append(names, n)
 	}
 	rows.Close()
-	for _, n := range names {
-		if err := s.logEvent(tx, ActionSecretRemove, e.Project, e.Name, n, "environment removed"); err != nil {
+	if len(names) > 0 {
+		ev, err := eventStmt(tx)
+		if err != nil {
 			return err
+		}
+		defer ev.Close()
+		for _, n := range names {
+			if err := s.logEventStmt(ev, ActionSecretRemove, e.Project, e.Name, n, "environment removed"); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := tx.Exec(`DELETE FROM environments WHERE id = ?`, e.ID); err != nil {
@@ -704,20 +834,132 @@ func (s *Store) ListSecrets(env Env, includeDeleted bool) ([]Secret, error) {
 	return out, rows.Err()
 }
 
-// checkEnv verifies inside a write transaction that env still exists under
-// the same id, name and project. Row ids can be reused after a removal, so a
-// command that resolved env earlier must not write into a newer namesake.
+// secretMetaSelect is secretSelect without the ciphertext column. SQLite
+// stores a large blob in overflow pages, and a column that is not selected is
+// not read from them at all, so listing names and hints stays cheap however
+// large the values are.
+const secretMetaSelect = `SELECT id, environment_id, name, hint, created_at, updated_at, deleted_at FROM secrets`
+
+func scanSecretMeta(sc interface{ Scan(...any) error }) (Secret, error) {
+	var sec Secret
+	var created, updated string
+	var deleted sql.NullString
+	err := sc.Scan(&sec.ID, &sec.EnvID, &sec.Name, &sec.Hint, &created, &updated, &deleted)
+	sec.CreatedAt, sec.UpdatedAt = parseTime(created), parseTime(updated)
+	if deleted.Valid {
+		t := parseTime(deleted.String)
+		sec.DeletedAt = &t
+	}
+	return sec, err
+}
+
+// ListSecretMetas is ListSecrets without the ciphertext: the returned Secrets
+// carry names, hints and timestamps, and a nil Ciphertext. Use it wherever the
+// values are not decrypted (listing, existence checks).
+func (s *Store) ListSecretMetas(env Env, includeRemoved bool) ([]Secret, error) {
+	q := secretMetaSelect + ` WHERE environment_id = ?`
+	if !includeRemoved {
+		q += ` AND deleted_at IS NULL`
+	}
+	rows, err := s.db.Query(q+` ORDER BY name, deleted_at IS NOT NULL, id DESC`, env.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Secret
+	for rows.Next() {
+		sec, err := scanSecretMeta(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sec)
+	}
+	return out, rows.Err()
+}
+
+// nameChunk is how many names go into one IN (...) query. It keeps the
+// statement far below SQLite's bound-parameter limit (999 on older builds).
+const nameChunk = 500
+
+// activeByNames reads the active secrets called names in env, a chunk of
+// names per query instead of one query per name. Names that do not exist are
+// simply absent from the result.
+func (s *Store) activeByNames(env Env, names []string, withCiphertext bool) (map[string]Secret, error) {
+	out := make(map[string]Secret, len(names))
+	sel, scan := secretMetaSelect, scanSecretMeta
+	if withCiphertext {
+		sel, scan = secretSelect, scanSecret
+	}
+	uniq := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		if _, dup := seen[n]; !dup {
+			seen[n] = struct{}{}
+			uniq = append(uniq, n)
+		}
+	}
+	for start := 0; start < len(uniq); start += nameChunk {
+		chunk := uniq[start:min(start+nameChunk, len(uniq))]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, env.ID)
+		for _, n := range chunk {
+			args = append(args, n)
+		}
+		rows, err := s.db.Query(sel+` WHERE environment_id = ? AND deleted_at IS NULL AND name IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			sec, err := scan(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[sec.Name] = sec
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// GetActiveSecretsByNames returns the active secrets called names in env,
+// keyed by name, in about len(names)/500 queries. Missing names are absent from
+// the map (compare GetSecret, which reports ErrNotFound).
+func (s *Store) GetActiveSecretsByNames(env Env, names []string) (map[string]Secret, error) {
+	return s.activeByNames(env, names, true)
+}
+
+// ActiveSecretMetasByNames is GetActiveSecretsByNames without the ciphertext,
+// for existence checks that never decrypt.
+func (s *Store) ActiveSecretMetasByNames(env Env, names []string) (map[string]Secret, error) {
+	return s.activeByNames(env, names, false)
+}
+
+// checkEnv verifies inside a write transaction that env is still the same
+// environment: same id, project and name, and the same creation time. A
+// command that resolved env earlier must not write into a namesake created
+// after the original was removed. Ids are never reused (allocID), but a
+// database created before that rule can still hold a recycled one, and the
+// creation time tells the two environments apart there.
 func checkEnv(tx *sql.Tx, env Env) error {
-	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM environments e JOIN projects p ON p.id = e.project_id
+	_, err := checkEnvRow(tx, env)
+	return err
+}
+
+// checkEnvRow is checkEnv that also returns the row's current unlock policy.
+func checkEnvRow(tx *sql.Tx, env Env) (ttl int, err error) {
+	var created string
+	err = tx.QueryRow(`SELECT e.created_at, e.unlock_ttl_seconds FROM environments e JOIN projects p ON p.id = e.project_id
 		WHERE e.id = ? AND e.project_id = ? AND e.name = ? AND p.name = ?`,
-		env.ID, env.ProjectID, env.Name, env.Project).Scan(&n); err != nil {
-		return err
+		env.ID, env.ProjectID, env.Name, env.Project).Scan(&created, &ttl)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !parseTime(created).Equal(env.CreatedAt)) {
+		return 0, fmt.Errorf("environment %q: %w", env.Path(), ErrNotFound)
 	}
-	if n == 0 {
-		return fmt.Errorf("environment %q: %w", env.Path(), ErrNotFound)
-	}
-	return nil
+	return ttl, err
 }
 
 // InsertSecret stores a new secret; ErrExists if an active one has the name.
@@ -747,7 +989,7 @@ func (s *Store) InsertSecret(env Env, name string, ciphertext []byte, hint strin
 
 // UpdateSecret replaces an active secret's value; ErrNotFound if missing.
 func (s *Store) UpdateSecret(env Env, name string, ciphertext []byte, hint string) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.txWipe(func(tx *sql.Tx) error {
 		if err := checkEnv(tx, env); err != nil {
 			return err
 		}
@@ -769,20 +1011,33 @@ func (s *Store) RemoveSecret(env Env, name string) error { return s.RemoveSecret
 
 // RemoveSecrets removes all names atomically.
 func (s *Store) RemoveSecrets(env Env, names ...string) error {
-	return s.tx(func(tx *sql.Tx) error {
+	return s.txWipe(func(tx *sql.Tx) error {
 		if err := checkEnv(tx, env); err != nil {
 			return err
 		}
+		if len(names) == 0 {
+			return nil
+		}
+		rm, err := tx.Prepare(`UPDATE secrets SET ciphertext = NULL, hint = '', updated_at = ?, deleted_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`)
+		if err != nil {
+			return err
+		}
+		defer rm.Close()
+		ev, err := eventStmt(tx)
+		if err != nil {
+			return err
+		}
+		defer ev.Close()
 		for _, name := range names {
 			now := s.now()
-			res, err := tx.Exec(`UPDATE secrets SET ciphertext = NULL, hint = '', updated_at = ?, deleted_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`, now, now, env.ID, name)
+			res, err := rm.Exec(now, now, env.ID, name)
 			if err != nil {
 				return err
 			}
 			if n, _ := res.RowsAffected(); n == 0 {
 				return fmt.Errorf("secret %q in %s: %w", name, env.Path(), ErrNotFound)
 			}
-			if err := s.logEvent(tx, ActionSecretRemove, env.Project, env.Name, name, ""); err != nil {
+			if err := s.logEventStmt(ev, ActionSecretRemove, env.Project, env.Name, name, ""); err != nil {
 				return err
 			}
 		}
@@ -795,7 +1050,7 @@ func (s *Store) RenameSecret(env Env, old, new string, transform func([]byte) ([
 	if !ValidName(new) {
 		return fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", new)
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	return s.txWipe(func(tx *sql.Tx) error {
 		if err := checkEnv(tx, env); err != nil {
 			return err
 		}
@@ -845,45 +1100,73 @@ type ImportItem struct {
 
 // ImportSecrets inserts and updates items in a single transaction. Each item
 // gets its own add or update event. The environment's identity is re-checked,
-// and any error rolls the whole batch back.
+// and any error rolls the whole batch back. The statements are prepared once
+// per batch rather than parsed again for every row.
 func (s *Store) ImportSecrets(env Env, items []ImportItem) error {
+	replaces := false
 	for _, it := range items {
 		if !ValidName(it.Name) {
 			return fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", it.Name)
 		}
+		replaces = replaces || it.Update
 	}
-	return s.tx(func(tx *sql.Tx) error {
+	run := s.tx
+	if replaces {
+		run = s.txWipe // replaced ciphertext must not linger in the WAL
+	}
+	return run(func(tx *sql.Tx) error {
 		if err := checkEnv(tx, env); err != nil {
 			return err
 		}
+		if len(items) == 0 {
+			return nil
+		}
+		update, err := tx.Prepare(`UPDATE secrets SET ciphertext = ?, hint = ?, updated_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`)
+		if err != nil {
+			return err
+		}
+		defer update.Close()
+		exists, err := tx.Prepare(`SELECT COUNT(*) FROM secrets WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`)
+		if err != nil {
+			return err
+		}
+		defer exists.Close()
+		insert, err := tx.Prepare(`INSERT INTO secrets (environment_id, name, ciphertext, hint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer insert.Close()
+		ev, err := eventStmt(tx)
+		if err != nil {
+			return err
+		}
+		defer ev.Close()
 		now := s.now()
 		for _, it := range items {
 			if it.Update {
-				res, err := tx.Exec(`UPDATE secrets SET ciphertext = ?, hint = ?, updated_at = ? WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`,
-					it.Ciphertext, it.Hint, now, env.ID, it.Name)
+				res, err := update.Exec(it.Ciphertext, it.Hint, now, env.ID, it.Name)
 				if err != nil {
 					return err
 				}
 				if n, _ := res.RowsAffected(); n == 0 {
 					return fmt.Errorf("secret %q in %s: %w", it.Name, env.Path(), ErrNotFound)
 				}
-				if err := s.logEvent(tx, ActionSecretUpdate, env.Project, env.Name, it.Name, ""); err != nil {
+				if err := s.logEventStmt(ev, ActionSecretUpdate, env.Project, env.Name, it.Name, ""); err != nil {
 					return err
 				}
 				continue
 			}
 			var n int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM secrets WHERE environment_id = ? AND name = ? AND deleted_at IS NULL`, env.ID, it.Name).Scan(&n); err != nil {
+			if err := exists.QueryRow(env.ID, it.Name).Scan(&n); err != nil {
 				return err
 			}
 			if n > 0 {
 				return fmt.Errorf("secret %q in %s: %w", it.Name, env.Path(), ErrExists)
 			}
-			if _, err := tx.Exec(`INSERT INTO secrets (environment_id, name, ciphertext, hint, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
-				env.ID, it.Name, it.Ciphertext, it.Hint, now, now); err != nil {
+			if _, err := insert.Exec(env.ID, it.Name, it.Ciphertext, it.Hint, now, now); err != nil {
 				return err
 			}
-			if err := s.logEvent(tx, ActionSecretAdd, env.Project, env.Name, it.Name, ""); err != nil {
+			if err := s.logEventStmt(ev, ActionSecretAdd, env.Project, env.Name, it.Name, ""); err != nil {
 				return err
 			}
 		}

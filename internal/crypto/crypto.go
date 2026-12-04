@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"runtime"
 	"unicode/utf8"
 )
 
@@ -41,36 +42,73 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// Seal encrypts plaintext and binds it to aad (additional authenticated data,
-// e.g. which environment and key it belongs to). Output: version|nonce|ciphertext.
-func Seal(key, plaintext, aad []byte) ([]byte, error) {
+// Zero overwrites b with zeros. Use it on buffers this code owns and that held
+// key material or plaintext once they are no longer needed. It cannot reach
+// copies the runtime or the garbage collector may have made.
+func Zero(b []byte) {
+	clear(b)
+	runtime.KeepAlive(b)
+}
+
+// Cipher is AES-256-GCM bound to one key. Building the AES key schedule and
+// GCM tables is the expensive part of Seal and Open, so code that handles many
+// values (import, reveal, rename) builds one Cipher and reuses it. It does not
+// keep the key slice it was built from, so the caller may Zero that slice
+// straight away. A Cipher is safe for concurrent use.
+type Cipher struct{ gcm cipher.AEAD }
+
+// NewCipher returns a Cipher for key, which must be KeySize bytes.
+func NewCipher(key []byte) (*Cipher, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, 1+gcm.NonceSize(), 1+gcm.NonceSize()+len(plaintext)+gcm.Overhead())
+	return &Cipher{gcm: gcm}, nil
+}
+
+// Seal encrypts plaintext and binds it to aad (additional authenticated data,
+// e.g. which environment and key it belongs to). Every call draws a fresh
+// random 96-bit nonce. Output: version|nonce|ciphertext.
+func (c *Cipher) Seal(plaintext, aad []byte) ([]byte, error) {
+	n := c.gcm.NonceSize()
+	out := make([]byte, 1+n, 1+n+len(plaintext)+c.gcm.Overhead())
 	out[0] = version
 	if _, err := rand.Read(out[1:]); err != nil {
 		return nil, fmt.Errorf("generate nonce: %w", err)
 	}
-	return gcm.Seal(out, out[1:], plaintext, aad), nil
+	return c.gcm.Seal(out, out[1:], plaintext, aad), nil
 }
 
 // Open reverses Seal. The same aad must be supplied.
-func Open(key, sealed, aad []byte) ([]byte, error) {
-	gcm, err := newGCM(key)
-	if err != nil {
-		return nil, err
-	}
-	if len(sealed) < 1+gcm.NonceSize()+gcm.Overhead() || sealed[0] != version {
+func (c *Cipher) Open(sealed, aad []byte) ([]byte, error) {
+	n := c.gcm.NonceSize()
+	if len(sealed) < 1+n+c.gcm.Overhead() || sealed[0] != version {
 		return nil, ErrDecrypt
 	}
-	nonce := sealed[1 : 1+gcm.NonceSize()]
-	pt, err := gcm.Open(nil, nonce, sealed[1+gcm.NonceSize():], aad)
+	pt, err := c.gcm.Open(nil, sealed[1:1+n], sealed[1+n:], aad)
 	if err != nil {
 		return nil, ErrDecrypt
 	}
 	return pt, nil
+}
+
+// Seal encrypts plaintext under key; see Cipher.Seal. Prefer a shared Cipher
+// when sealing more than one value.
+func Seal(key, plaintext, aad []byte) ([]byte, error) {
+	c, err := NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return c.Seal(plaintext, aad)
+}
+
+// Open reverses Seal; see Cipher.Open.
+func Open(key, sealed, aad []byte) ([]byte, error) {
+	c, err := NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return c.Open(sealed, aad)
 }
 
 // HintLen is how many leading characters of a secret are kept in plaintext.

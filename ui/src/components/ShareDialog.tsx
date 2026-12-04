@@ -7,6 +7,7 @@ import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { Textarea } from '@ui-sdk/react/textarea'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { Selection } from '../api'
+import { secondsUntil, useNow } from '../expiry'
 import { ClockIcon, LinkIcon, SpinnerIcon, XIcon } from '../icons'
 import { CONFIRM_ON_MAC, usePrompting } from '../prompt'
 import { parseShareExpiry } from '../share-options'
@@ -26,15 +27,7 @@ const EXPIRIES = [
 const ATTEMPTS = [1, 3, 5, 10, 20].map((count) => ({ value: String(count), label: String(count) }))
 
 function ExpiryCountdown({ expiresAt }: { expiresAt: string }) {
-  const expiry = new Date(expiresAt).getTime()
-  const [now, setNow] = useState(() => Date.now())
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
-
-  const seconds = Math.max(0, Math.ceil((expiry - now) / 1000))
+  const seconds = secondsUntil(expiresAt, useNow())
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor(seconds / 60) % 60
   const clock = `${minutes}:${String(seconds % 60).padStart(2, '0')}`

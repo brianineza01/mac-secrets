@@ -68,7 +68,7 @@ func (a *App) uiCmd() *cobra.Command {
 		if shareTunnel == "none" {
 			transport = "none"
 		}
-		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv, Shares: shares, ShareTunnel: transport, VaultMutex: vaultMu, Receiver: oneshot.Receiver{AllowLoopback: shareTunnel == "none" || a.Getenv("MAC_SECRETS_ALLOW_LOCAL_SHARE") == "1"}}, "http://"+listener.Addr().String())
+		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearClipboard: a.ClearClipboard, ClearAfter: clearAfter, LookupEnv: a.lookupEnv, Shares: shares, ShareTunnel: transport, VaultMutex: vaultMu, Receiver: oneshot.Receiver{AllowLoopback: shareTunnel == "none" || a.Getenv("MAC_SECRETS_ALLOW_LOCAL_SHARE") == "1"}}, "http://"+listener.Addr().String())
 		if err != nil {
 			return err
 		}

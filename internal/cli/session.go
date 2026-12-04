@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/brianineza/mac-secrets/internal/transfer"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
@@ -17,30 +18,9 @@ const (
 	EnvInjected = "MAC_SECRETS_INJECTED"
 )
 
-type outputPair struct{ name, val, source string }
-
 // mapSecrets applies the same naming rules to every secret-consuming command.
-func (a *App) mapSecrets(vals map[string][]byte, prefix string, lower, tf bool, valid func(string) bool, kind string) ([]outputPair, error) {
-	var pairs []outputPair
-	seen := map[string]string{}
-	for _, name := range vault.SortedNames(vals) {
-		names := []string{applyOutputName(name, prefix, lower)}
-		if tf {
-			names = append(names, "TF_VAR_"+strings.ToLower(name))
-		}
-		for _, out := range names {
-			if prev, ok := seen[out]; ok {
-				return nil, fmt.Errorf("keys %q and %q both map to %q", prev, name, out)
-			}
-			seen[out] = name
-			if !valid(out) {
-				a.note("skipping %q: not a valid %s name", out, kind)
-				continue
-			}
-			pairs = append(pairs, outputPair{out, string(vals[name]), name})
-		}
-	}
-	return pairs, nil
+func (a *App) mapSecrets(n transfer.Naming, vals map[string][]byte, valid func(string) bool, kind string) ([]transfer.Pair, error) {
+	return n.Map(vals, valid, func(out string) { a.note("skipping %q: not a valid %s name", out, kind) })
 }
 
 func environmentHas(env []string, name string) bool {
@@ -53,10 +33,10 @@ func environmentHas(env []string, name string) bool {
 	return false
 }
 
-func mergeEnvironment(inherited []string, pairs []outputPair) []string {
+func mergeEnvironment(inherited []string, pairs []transfer.Pair) []string {
 	replaced := make(map[string]bool, len(pairs))
 	for _, p := range pairs {
-		replaced[p.name] = true
+		replaced[p.Name] = true
 	}
 	var result []string
 	for _, kv := range inherited {
@@ -66,22 +46,27 @@ func mergeEnvironment(inherited []string, pairs []outputPair) []string {
 		}
 	}
 	for _, p := range pairs {
-		result = append(result, p.name+"="+p.val)
+		result = append(result, p.Name+"="+p.Value)
 	}
 	return result
 }
 
+// sessionFlags are shared by shell, inject and run.
 type sessionFlags struct {
-	keys      []string
-	prefix    string
-	lower, tf bool
+	keys []string
+	transfer.Naming
 }
 
 func (f *sessionFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringSliceVarP(&f.keys, "key", "k", nil, "only load these keys (default: all)")
-	cmd.Flags().StringVar(&f.prefix, "prefix", "", "prepend this to each name (after --lowercase)")
-	cmd.Flags().BoolVar(&f.lower, "lowercase", false, "lowercase names before applying --prefix")
-	cmd.Flags().BoolVar(&f.tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
+	registerNaming(cmd, &f.Naming)
+}
+
+// registerNaming adds the flags that rename secrets on output.
+func registerNaming(cmd *cobra.Command, n *transfer.Naming) {
+	cmd.Flags().StringVar(&n.Prefix, "prefix", "", "prepend this to each name (after --lowercase)")
+	cmd.Flags().BoolVar(&n.Lowercase, "lowercase", false, "lowercase names before applying --prefix")
+	cmd.Flags().BoolVar(&n.TF, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
 }
 
 // revealLayered decrypts the selected environments with one prompt and layers
@@ -112,48 +97,66 @@ func (a *App) revealLayered(keys []string, purpose string) (map[string][]byte, s
 	return merged, envPaths(envs), nil
 }
 
-func (a *App) sessionSecrets(f sessionFlags, purpose string) ([]outputPair, string, error) {
+func (a *App) sessionSecrets(f sessionFlags, purpose string) ([]transfer.Pair, string, error) {
 	vals, target, err := a.revealLayered(f.keys, purpose)
 	if err != nil {
 		return nil, "", err
 	}
-	pairs, err := a.mapSecrets(vals, f.prefix, f.lower, f.tf, shellIdent.MatchString, "shell variable")
+	pairs, err := a.mapSecrets(f.Naming, vals, transfer.ShellIdent, "shell variable")
 	if err != nil {
 		return nil, "", err
 	}
-	kept := make([]outputPair, 0, len(pairs))
+	kept := pairs[:0]
 	for _, p := range pairs {
-		if deniedShellName(p.name) {
-			a.note("skipping %q: refusing to override a protected shell variable", p.name)
+		if deniedShellName(p.Name) {
+			a.note("skipping %q: refusing to override a protected shell variable", p.Name)
 			continue
 		}
 		kept = append(kept, p)
 	}
-	pairs = kept
-	for _, p := range pairs {
-		if p.name == EnvSession || p.name == EnvInjected || (purpose == "inject" && (p.name == "_mac_secrets_name" || p.name == "_mac_secrets_script" || p.name == "_mac_secrets_count")) {
-			return nil, "", fmt.Errorf("secret maps to reserved session variable %q", p.name)
-		}
-	}
-	return pairs, target, nil
+	return kept, target, nil
 }
 
-// deniedShellName is the shell and inject deny-list. run and export do not use it.
+// deniedShellNames are variables a shell owns: its search paths and prompts,
+// zsh's arrays tied to them (path, fpath, ...), and the special parameters
+// (status, argv, UID, RANDOM, SECONDS, and the zsh and bash read-only ones) that
+// change shell behaviour or make an assignment fail partway through a script.
+var deniedShellNames = func() map[string]bool {
+	names := map[string]bool{}
+	for _, name := range strings.Fields(`
+		PATH HOME SHELL USER LOGNAME TMPDIR PWD OLDPWD ENV BASH_ENV ZDOTDIR TERM PROMPT_COMMAND
+		CDPATH FPATH IFS PS1 PS2 PS3 PS4 PROMPT RPROMPT
+		path fpath cdpath manpath mailpath module_path status pipestatus argv ARGC
+		UID EUID GID EGID PPID USERNAME SHLVL RANDOM SECONDS LINENO EPOCHSECONDS EPOCHREALTIME
+		HISTCMD OPTIND OPTARG REPLY reply BASH_VERSION ZSH_VERSION ZSH_NAME SHELLOPTS BASHOPTS
+		signals widgets functions parameters options aliases builtins commands
+		dis_aliases dis_builtins dis_functions dis_galiases dis_patchars dis_reswords dis_saliases
+		galiases history historywords jobdirs jobstates jobtexts keymaps nameddirs patchars
+		reswords saliases userdirs usergroups`) {
+		names[name] = true
+	}
+	return names
+}()
+
+// deniedShellName is the shell and inject deny-list. run and export do not use
+// it. The _mac_secrets_ prefix belongs to the hook's own variables, which an
+// injected value would overwrite while the script is still running.
 func deniedShellName(name string) bool {
-	switch name {
-	case "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "PWD", "OLDPWD",
-		"IFS", "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT_COMMAND", "RPROMPT",
-		"ENV", "BASH_ENV", "ZDOTDIR", "CDPATH", "FPATH", "TERM":
+	if deniedShellNames[name] {
 		return true
 	}
-	return strings.HasPrefix(name, "LD_") || strings.HasPrefix(name, "DYLD_") ||
-		strings.HasPrefix(name, "MAC_SECRETS_") || strings.HasPrefix(name, "_MAC_SECRETS_")
+	for _, prefix := range []string{"LD_", "DYLD_", "MAC_SECRETS_", "_MAC_SECRETS_", "_mac_secrets_"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
-func secretCount(pairs []outputPair) int {
+func secretCount(pairs []transfer.Pair) int {
 	seen := map[string]bool{}
 	for _, p := range pairs {
-		seen[p.source] = true
+		seen[p.Source] = true
 	}
 	return len(seen)
 }
@@ -182,7 +185,7 @@ func (a *App) shellCmd() *cobra.Command {
 				a.note("Warning: the new shell also keeps the outer session's variables.")
 			}
 			a.note("Loaded %d secrets from %s into a new shell. Type exit (or close the terminal) to unload them.", secretCount(pairs), target)
-			pairs = append(pairs, outputPair{EnvSession, target, ""})
+			pairs = append(pairs, transfer.Pair{Name: EnvSession, Value: target})
 			environ := mergeEnvironment(a.Environ(), pairs)
 			if err := a.Close(); err != nil {
 				return err
@@ -193,56 +196,71 @@ func (a *App) shellCmd() *cobra.Command {
 	return cmd
 }
 
-// shellRestoreFn puts a name back the way the first inject found it.
-// The saved value is copied with a quoted expansion, never re-parsed.
+// shellRestoreFn puts a name back the way the first inject found it: its value
+// (copied with a quoted expansion, never re-parsed), and whether it was exported.
+// Names are checked by the callers, so they are safe to put in eval. A name
+// with no saved state (such as one inherited from an outer shell) is unset.
 const shellRestoreFn = `_mac_secrets_restore() {
-  local _mac_secrets_ref _mac_secrets_had _mac_secrets_val
-  _mac_secrets_ref="_MAC_SECRETS_HAD_$1"
-  if [ -n "${ZSH_VERSION-}" ]; then
-    eval '_mac_secrets_had="${(P)_mac_secrets_ref}"'
-  else
-    eval '_mac_secrets_had="${!_mac_secrets_ref}"'
-  fi
-  if [ "${_mac_secrets_had-}" = 1 ]; then
-    _mac_secrets_ref="_MAC_SECRETS_PREV_$1"
-    if [ -n "${ZSH_VERSION-}" ]; then
-      eval '_mac_secrets_val="${(P)_mac_secrets_ref}"'
-    else
-      eval '_mac_secrets_val="${!_mac_secrets_ref}"'
-    fi
+  local _mac_secrets_had _mac_secrets_exp _mac_secrets_val
+  eval "_mac_secrets_had=\"\${_MAC_SECRETS_HAD_$1-}\" _mac_secrets_exp=\"\${_MAC_SECRETS_EXP_$1-}\" _mac_secrets_val=\"\${_MAC_SECRETS_PREV_$1-}\""
+  if [ "$_mac_secrets_had" = 1 ]; then
     export "$1=$_mac_secrets_val"
+    if [ "$_mac_secrets_exp" = 0 ]; then
+      if [ -n "${ZSH_VERSION-}" ]; then typeset -g +x "$1"; else export -n "$1"; fi
+    fi
   else
     unset "$1"
   fi
-  unset "_MAC_SECRETS_PREV_$1" "_MAC_SECRETS_HAD_$1"
+  unset "_MAC_SECRETS_PREV_$1" "_MAC_SECRETS_HAD_$1" "_MAC_SECRETS_EXP_$1"
 }
 `
 
-func writeInjectScript(b *bytes.Buffer, pairs []outputPair, target string) {
+// shellSaveFn records a name's current state, once per inject session: whether
+// it was set, its value, and whether it was exported.
+const shellSaveFn = `_mac_secrets_save() {
+  local _mac_secrets_exp=0
+  case " ${MAC_SECRETS_INJECTED-} " in *" $1 "*) return 0 ;; esac
+  if [ -n "${ZSH_VERSION-}" ]; then
+    eval 'case "${(t)'"$1"'}" in *export*) _mac_secrets_exp=1 ;; esac'
+  else
+    case "
+$(compgen -e)
+" in *"
+$1
+"*) _mac_secrets_exp=1 ;; esac
+  fi
+  eval "_MAC_SECRETS_EXP_$1=$_mac_secrets_exp"
+  if eval "[ -n \"\${$1+x}\" ]"; then
+    eval "_MAC_SECRETS_PREV_$1=\"\${$1}\" _MAC_SECRETS_HAD_$1=1"
+  else
+    eval "_MAC_SECRETS_HAD_$1=0"
+  fi
+}
+`
+
+// writeInjectScript first undoes names this shell injected earlier that are not
+// in the new set, then saves every new name, and publishes the full list in
+// MAC_SECRETS_INJECTED before the first value is exported. A script that stops
+// partway therefore leaves nothing that eject cannot restore.
+func writeInjectScript(b *bytes.Buffer, pairs []transfer.Pair, target string) {
 	names := make([]string, len(pairs))
 	for i, p := range pairs {
-		names[i] = p.name
+		names[i] = p.Name
 	}
-	b.WriteString(shellRestoreFn)
-	// Names injected before but absent from this set go back to the user's value.
+	b.WriteString(shellRestoreFn + shellSaveFn)
 	b.WriteString("for _mac_secrets_name in ${MAC_SECRETS_INJECTED-}; do\n")
 	b.WriteString("  case \"$_mac_secrets_name\" in ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;; esac\n")
 	if len(names) > 0 {
 		fmt.Fprintf(b, "  case \" %s \" in *\" $_mac_secrets_name \"*) continue ;; esac\n", strings.Join(names, " "))
 	}
-	b.WriteString("  _mac_secrets_restore \"$_mac_secrets_name\"\ndone\nunset -f _mac_secrets_restore\n")
-	for _, p := range pairs {
-		// The first inject saves the original. A later inject of the same name keeps it.
-		fmt.Fprintf(b, "case \" ${MAC_SECRETS_INJECTED-} \" in\n*\" %s \"*) ;;\n*)\n", p.name)
-		fmt.Fprintf(b, "  if [ -n \"${%s+x}\" ]; then\n", p.name)
-		fmt.Fprintf(b, "    _MAC_SECRETS_PREV_%s=\"${%s}\"\n", p.name, p.name)
-		fmt.Fprintf(b, "    _MAC_SECRETS_HAD_%s=1\n", p.name)
-		b.WriteString("  else\n")
-		fmt.Fprintf(b, "    _MAC_SECRETS_HAD_%s=0\n", p.name)
-		b.WriteString("  fi\n;;\nesac\n")
-		fmt.Fprintf(b, "export %s=%s\n", p.name, shellQuote(p.val))
+	b.WriteString("  _mac_secrets_restore \"$_mac_secrets_name\"\ndone\n")
+	for _, name := range names {
+		fmt.Fprintf(b, "_mac_secrets_save %s\n", name)
 	}
-	fmt.Fprintf(b, "export %s=%s\nexport %s=%s\n", EnvInjected, shellQuote(strings.Join(names, " ")), EnvSession, shellQuote(target))
+	fmt.Fprintf(b, "export %s=%s\nexport %s=%s\nunset -f _mac_secrets_restore _mac_secrets_save\n", EnvInjected, transfer.ShellQuote(strings.Join(names, " ")), EnvSession, transfer.ShellQuote(target))
+	for _, p := range pairs {
+		fmt.Fprintf(b, "export %s=%s\n", p.Name, transfer.ShellQuote(p.Value))
+	}
 }
 
 func (a *App) injectScriptCmd() *cobra.Command {

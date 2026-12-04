@@ -40,13 +40,16 @@ const cookieName = "mac-secrets-session"
 const bodyLimit = 1 << 20
 const importLimit = 5 << 20
 
-// Config injects platform effects. Clipboard and LaunchClipboardClear are the
-// same concealed writer and detached helper used by the CLI's cp command.
+// Config injects platform effects. Clipboard, LaunchClipboardClear and
+// ClearClipboard are the same concealed writer, detached helper and immediate
+// clear used by the CLI's cp command. ClearClipboard runs when the helper
+// cannot be started, so a copied value never stays behind.
 type Config struct {
 	DBPath               string
 	Project, Env         string
 	Clipboard            func([]byte) (int64, error)
 	LaunchClipboardClear func(int64, time.Duration) error
+	ClearClipboard       func(int64) (bool, error)
 	ClearAfter           time.Duration
 	LookupEnv            func(string) (string, bool)
 	// Shares runs one-shot share links; nil disables /api/shares. Live

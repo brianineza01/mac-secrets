@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var ErrPasswordRequired = errors.New("this share needs a password")
@@ -21,6 +23,24 @@ var ErrGone = errors.New("this share is no longer available: it was already open
 // MaxClaimBodyBytes allows a 4 MiB bundle through both JSON base64 layers:
 // secret values in the encrypted payload and ciphertext in the claim response.
 const MaxClaimBodyBytes = 8 << 20
+
+const maxRemoteDisplayBytes = 512
+
+// remoteDisplay bounds untrusted diagnostic text and removes terminal controls,
+// including C0/C1, escape sequences' introducers, and Unicode format controls.
+func remoteDisplay(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxRemoteDisplayBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 // ClaimError is a protocol or local decryption failure. Use errors.Is for its cause.
 type ClaimError struct {
@@ -158,6 +178,7 @@ func goneStatus(status int) bool {
 	}
 	return false
 }
+
 var errResponseTooLarge = errors.New("share response exceeds size limit")
 
 func readBounded(body io.Reader, limit int64) ([]byte, error) {
@@ -192,7 +213,7 @@ func (r Receiver) Inspect(ctx context.Context, link string) (Info, error) {
 		return Info{}, ErrGone
 	}
 	if resp.StatusCode != 200 {
-		return Info{}, fmt.Errorf("the share answered %s", resp.Status)
+		return Info{}, fmt.Errorf("the share answered %s", remoteDisplay(resp.Status))
 	}
 	var m metaResponse
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -255,9 +276,11 @@ func (r Receiver) Claim(ctx context.Context, link, password string) (*Claimed, e
 	var out claimResponse
 	endpoint := base + "/" + id
 	status, e, err := r.post(ctx, endpoint+"/claim", body, &out)
-	if err != nil && (status == 0 || status == 200) && !errors.Is(err, errResponseTooLarge) && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+	if err != nil && (status == 0 || status == 200) && !errors.Is(err, errResponseTooLarge) && ctx.Err() == nil {
 		// An accepted claim may have lost or truncated its response. Reuse the
 		// exact proof and client ID so the sender returns the existing lease.
+		// A client's per-request timeout may wrap DeadlineExceeded even when
+		// the caller's context is still live and the retry can recover.
 		status, e, err = r.post(ctx, endpoint+"/claim", body, &out)
 	}
 	if err != nil {
@@ -302,7 +325,7 @@ func protocolError(status int, e errorResponse) error {
 	if goneStatus(status) {
 		cause = ErrGone
 	}
-	msg := e.Error
+	msg := remoteDisplay(e.Error)
 	if msg == "" {
 		msg = fmt.Sprintf("the share answered %d", status)
 	}
@@ -310,7 +333,7 @@ func protocolError(status int, e errorResponse) error {
 	if e.AttemptsLeft != nil {
 		left = max(*e.AttemptsLeft, 0)
 	}
-	code := e.Code
+	code := remoteDisplay(e.Code)
 	if code == "" && goneStatus(status) {
 		code = "gone"
 	}

@@ -20,6 +20,17 @@ import { ClockIcon, CopyIcon, EyeIcon, FolderIcon, KeyIcon, LinkIcon, MoreIcon, 
 import { CONFIRM_DETAIL, usePrompting } from '../prompt'
 import { errorMessage, useVault } from '../vault'
 
+function latestChange(secrets: Secret[]) {
+  let activeCount = 0
+  let lastUpdated: string | undefined
+  for (const s of secrets) {
+    if (s.removed_at) continue
+    activeCount++
+    if (lastUpdated === undefined || s.updated_at > lastUpdated) lastUpdated = s.updated_at
+  }
+  return { activeCount, lastUpdated }
+}
+
 export function SecretsView() {
   const { selection, projects, currentEnv, currentProject: project, refresh, reveal, hide, clearAfter, setView } = useVault()
   const [secrets, setSecrets] = useState<Secret[]>([])
@@ -74,9 +85,8 @@ export function SecretsView() {
     const needle = filter.trim().toLowerCase()
     return needle ? secrets.filter((s) => s.name.toLowerCase().includes(needle)) : secrets
   }, [secrets, filter])
-  const active = visible.filter((s) => !s.removed_at)
-  const activeCount = secrets.filter((s) => !s.removed_at).length
-  const lastUpdated = secrets.filter((s) => !s.removed_at).map((s) => s.updated_at).sort().at(-1)
+  const active = useMemo(() => visible.filter((s) => !s.removed_at), [visible])
+  const { activeCount, lastUpdated } = useMemo(() => latestChange(secrets), [secrets])
   const allChecked = active.length > 0 && active.every((s) => checked.has(s.name))
   const someChecked = active.some((s) => checked.has(s.name))
   const selectedNames = useMemo(

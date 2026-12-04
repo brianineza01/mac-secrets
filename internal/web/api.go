@@ -10,6 +10,7 @@ import (
 
 	"github.com/brianineza/mac-secrets/internal/crypto"
 	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/transfer"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
@@ -65,12 +66,31 @@ type envInfo struct {
 	UnlockedUntil    *time.Time `json:"unlocked_until"`
 }
 
+func newEnvInfo(e store.Env, until *time.Time) envInfo {
+	return envInfo{Project: e.Project, Name: e.Name, CreatedAt: e.CreatedAt, SecretCount: e.SecretCount, UnlockTTLSeconds: e.UnlockTTLSeconds, UnlockedUntil: until}
+}
+
 func (s *Server) envMetadata(e store.Env, err error) (envInfo, error) {
 	if err != nil {
 		return envInfo{}, err
 	}
 	until, err := s.vault.UnlockedUntil(e)
-	return envInfo{Project: e.Project, Name: e.Name, CreatedAt: e.CreatedAt, SecretCount: e.SecretCount, UnlockTTLSeconds: e.UnlockTTLSeconds, UnlockedUntil: until}, err
+	return newEnvInfo(e, until), err
+}
+
+// envInfos describes many environments with one lookup of their unlock state
+// (one key derivation, a couple of queries) instead of one per environment.
+func (s *Server) envInfos(envs []store.Env) ([]envInfo, error) {
+	states, err := s.vault.UnlockStatuses(envs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]envInfo, 0, len(envs))
+	for _, e := range envs {
+		st := states[e.ID]
+		out = append(out, newEnvInfo(st.Env, st.Until))
+	}
+	return out, nil
 }
 
 type secretInfo struct {
@@ -134,19 +154,24 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := []projectInfo{}
+		byProject, err := v.Store.ListAllEnvsByProject()
+		if err != nil {
+			return nil, err
+		}
+		var all []store.Env
 		for _, p := range ps {
-			es, err := v.Store.ListEnvs(p.Name)
-			if err != nil {
-				return nil, err
-			}
-			item := projectInfo{Name: p.Name, CreatedAt: p.CreatedAt, Environments: []envInfo{}}
-			for _, e := range es {
-				metadata, err := s.envMetadata(e, nil)
-				if err != nil {
-					return nil, err
-				}
-				item.Environments = append(item.Environments, metadata)
+			all = append(all, byProject[p.ID]...)
+		}
+		infos, err := s.envInfos(all)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]projectInfo, 0, len(ps))
+		for _, p := range ps {
+			n := len(byProject[p.ID])
+			item := projectInfo{Name: p.Name, CreatedAt: p.CreatedAt, Environments: infos[:n:n]}
+			infos = infos[n:]
+			for _, e := range item.Environments {
 				item.SecretCount += e.SecretCount
 			}
 			out = append(out, item)
@@ -190,15 +215,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := []envInfo{}
-		for _, e := range es {
-			metadata, err := s.envMetadata(e, nil)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, metadata)
-		}
-		return out, nil
+		return s.envInfos(es)
 	case "POST /api/environments":
 		var req struct {
 			Project string `json:"project"`
@@ -287,7 +304,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		secrets, err := v.Store.ListSecrets(e, r.URL.Query().Get("removed") == "true")
+		secrets, err := v.List(e, r.URL.Query().Get("removed") == "true")
 		if err != nil {
 			return nil, err
 		}
@@ -403,7 +420,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err := decode(r, &req); err != nil {
 			return nil, err
 		}
-		if !validFormat(req.Format) {
+		if !transfer.ValidFormat(req.Format) {
 			return nil, bad("unknown export format")
 		}
 		delay, err := s.copyDelay(req.ClearAfter)
@@ -538,6 +555,12 @@ func (s *Server) copy(value []byte, delay time.Duration) error {
 	}
 	if delay > 0 {
 		if err := s.config.LaunchClipboardClear(count, delay); err != nil {
+			// Never leave the value on the clipboard with nothing to clear it.
+			if s.config.ClearClipboard != nil {
+				if _, cerr := s.config.ClearClipboard(count); cerr != nil {
+					return fmt.Errorf("schedule clipboard clearing: %w; clear clipboard: %v", err, cerr)
+				}
+			}
 			return fmt.Errorf("schedule clipboard clearing: %w", err)
 		}
 	}

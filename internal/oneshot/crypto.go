@@ -143,6 +143,7 @@ func NormalizePassword(p string) string {
 
 func randomToken(n int) (string, error) {
 	b := make([]byte, n)
+	defer clear(b)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
@@ -151,6 +152,13 @@ func randomToken(n int) (string, error) {
 
 // keys derives the encryption key and the claim token.
 func keys(id string, key []byte, password string) (enc, claim []byte, err error) {
+	defer func() {
+		if err != nil {
+			clear(enc)
+			clear(claim)
+			enc, claim = nil, nil
+		}
+	}()
 	ikm := make([]byte, len(key), len(key)+32)
 	copy(ikm, key)
 	defer func() { clear(ikm) }()
@@ -158,13 +166,14 @@ func keys(id string, key []byte, password string) (enc, claim []byte, err error)
 	if password != "" {
 		pw, err := pbkdf2.Key(sha256.New, password, []byte("mac-secrets:oneshot-password:v1|"+id), PasswordIterations, 32)
 		if err != nil {
+			clear(pw)
 			return nil, nil, err
 		}
 		ikm = append(ikm, pw...)
 		clear(pw)
 	}
 	if enc, err = hkdf.Key(sha256.New, ikm, []byte(salt), "enc|"+id, 32); err != nil {
-		return nil, nil, err
+		return enc, claim, err
 	}
 	claim, err = hkdf.Key(sha256.New, ikm, []byte(salt), "claim|"+id, 32)
 	return enc, claim, err
@@ -180,6 +189,7 @@ func Seal(p Payload, withPassword bool) (Sealed, error) {
 		return Sealed{}, err
 	}
 	key := make([]byte, keyBytes)
+	defer clear(key)
 	if _, err := rand.Read(key); err != nil {
 		return Sealed{}, err
 	}
@@ -233,10 +243,10 @@ func sealWith(p Payload, id string, key []byte, password string, nonce []byte) (
 	blob := gcm.Seal(append([]byte(nil), nonce...), nonce, pt, aad(id))
 	clear(pt)
 	linkAuth, err := hkdf.Key(sha256.New, key, []byte("mac-secrets/oneshot/v1/link-auth"), id, 32)
+	defer clear(linkAuth)
 	if err != nil {
 		return Sealed{}, err
 	}
-	defer clear(linkAuth)
 	return Sealed{LinkAuthHash: sha256.Sum256(linkAuth), ID: id, Key: b64.EncodeToString(key), Password: password, ClaimHash: sha256.Sum256(claim), Blob: blob}, nil
 }
 
@@ -257,7 +267,9 @@ func Claim(id, fragment, password string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, claim, err := keys(id, key, password)
+	defer clear(key)
+	enc, claim, err := keys(id, key, password)
+	defer clear(enc)
 	return claim, err
 }
 
@@ -267,11 +279,13 @@ func Open(id, fragment, password string, blob []byte) (Payload, error) {
 	if err != nil {
 		return Payload{}, err
 	}
-	enc, _, err := keys(id, key, password)
+	defer clear(key)
+	enc, claim, err := keys(id, key, password)
+	defer clear(enc)
+	defer clear(claim)
 	if err != nil {
 		return Payload{}, err
 	}
-	defer clear(enc)
 	return openWith(id, enc, blob)
 }
 
@@ -306,12 +320,14 @@ func decodeKey(fragment string) ([]byte, error) {
 	}
 	key, err := b64.DecodeString(fragment)
 	if err != nil {
+		clear(key)
 		return nil, errors.New("the link is incomplete: the part after # is missing or damaged")
 	}
 	return key, nil
 }
 
-// Keys contains independently scoped keys for a share.
+// Keys contains independently scoped keys for a share. The caller must clear
+// these buffers after use.
 type Keys struct{ Encryption, Claim, LinkAuth []byte }
 
 // DeriveKeys derives the password-dependent keys once and a password-independent link proof.
@@ -323,12 +339,19 @@ func DeriveKeys(id, fragment, password string) (Keys, error) {
 	if err != nil {
 		return Keys{}, err
 	}
+	defer clear(key)
 	enc, claim, err := keys(id, key, password)
 	if err != nil {
 		return Keys{}, err
 	}
 	auth, err := hkdf.Key(sha256.New, key, []byte("mac-secrets/oneshot/v1/link-auth"), id, 32)
-	return Keys{Encryption: enc, Claim: claim, LinkAuth: auth}, err
+	if err != nil {
+		clear(enc)
+		clear(claim)
+		clear(auth)
+		return Keys{}, err
+	}
+	return Keys{Encryption: enc, Claim: claim, LinkAuth: auth}, nil
 }
 
 // LinkAuthToken returns the canonical link proof without deriving password keys.
@@ -340,8 +363,13 @@ func LinkAuthToken(id, fragment string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	auth, err := hkdf.Key(sha256.New, key, []byte("mac-secrets/oneshot/v1/link-auth"), id, 32)
-	return b64.EncodeToString(auth), err
+	defer clear(auth)
+	if err != nil {
+		return "", err
+	}
+	return b64.EncodeToString(auth), nil
 }
 
 func validEncoded(s string, n int) bool {
@@ -349,6 +377,7 @@ func validEncoded(s string, n int) bool {
 		return false
 	}
 	v, err := b64.Strict().DecodeString(s)
+	defer clear(v)
 	return err == nil && len(v) == n && b64.EncodeToString(v) == s
 }
 

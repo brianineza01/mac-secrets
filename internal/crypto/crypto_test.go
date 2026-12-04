@@ -106,3 +106,89 @@ func TestRandom(t *testing.T) {
 		t.Error("zero length accepted")
 	}
 }
+
+func TestCipherReuseAndCompatibility(t *testing.T) {
+	key, _ := NewKey()
+	c, err := NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The Cipher must not retain the caller's key slice: wiping it afterwards
+	// may not break the Cipher.
+	keyCopy := bytes.Clone(key)
+	Zero(key)
+	if !bytes.Equal(key, make([]byte, KeySize)) {
+		t.Fatal("Zero left key bytes behind")
+	}
+
+	nonces := map[string]bool{}
+	for i := 0; i < 2000; i++ {
+		sealed, err := c.Seal([]byte("same plaintext"), []byte("aad"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce := string(sealed[1 : 1+12])
+		if nonces[nonce] {
+			t.Fatalf("nonce reused after %d seals", i)
+		}
+		nonces[nonce] = true
+		got, err := c.Open(sealed, []byte("aad"))
+		if err != nil || string(got) != "same plaintext" {
+			t.Fatalf("round trip %d: %q %v", i, got, err)
+		}
+		if i == 0 {
+			// Wire format is shared with the package-level functions.
+			if got, err := Open(keyCopy, sealed, []byte("aad")); err != nil || string(got) != "same plaintext" {
+				t.Fatalf("package Open of Cipher.Seal output: %q %v", got, err)
+			}
+			pkg, _ := Seal(keyCopy, []byte("from package"), []byte("aad"))
+			if got, err := c.Open(pkg, []byte("aad")); err != nil || string(got) != "from package" {
+				t.Fatalf("Cipher.Open of package Seal output: %q %v", got, err)
+			}
+		}
+	}
+	if _, err := c.Open([]byte{1, 2, 3}, nil); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("short ciphertext: %v", err)
+	}
+	sealed, _ := c.Seal([]byte("x"), []byte("a"))
+	if _, err := c.Open(sealed, []byte("b")); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("wrong aad: %v", err)
+	}
+	if _, err := NewCipher(make([]byte, 16)); err == nil {
+		t.Fatal("accepted a 16 byte key")
+	}
+}
+
+func TestZero(t *testing.T) {
+	b := []byte("sensitive")
+	Zero(b)
+	if !bytes.Equal(b, make([]byte, len("sensitive"))) {
+		t.Fatalf("not zeroed: %q", b)
+	}
+	Zero(nil) // must not panic
+}
+
+func BenchmarkSealPackage(b *testing.B) {
+	key, _ := NewKey()
+	pt := bytes.Repeat([]byte("v"), 64)
+	aad := []byte("mac-secrets:v1|env:1|key:TOKEN")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Seal(key, pt, aad); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSealCipher(b *testing.B) {
+	key, _ := NewKey()
+	c, _ := NewCipher(key)
+	pt := bytes.Repeat([]byte("v"), 64)
+	aad := []byte("mac-secrets:v1|env:1|key:TOKEN")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.Seal(pt, aad); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

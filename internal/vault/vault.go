@@ -73,19 +73,43 @@ func (v *Vault) masterKey(create bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := base64.StdEncoding.DecodeString(string(raw))
-	if err != nil || len(key) != crypto.KeySize {
+	// Decode straight from the Keychain bytes: converting them to a string
+	// would leave an immutable copy of the encoded key that cannot be wiped.
+	defer crypto.Zero(raw)
+	buf := make([]byte, base64.StdEncoding.DecodedLen(len(raw)))
+	n, err := base64.StdEncoding.Decode(buf, raw)
+	if err != nil || n != crypto.KeySize {
+		crypto.Zero(buf)
 		return nil, fmt.Errorf("master key %q in the Keychain is malformed", id)
 	}
+	key := buf[:n]
 	check, _, err := v.Store.GetMeta(store.MetaKeyCheck)
 	if err != nil {
+		crypto.Zero(buf)
 		return nil, err
 	}
 	sealed, _ := base64.StdEncoding.DecodeString(check)
-	if pt, err := crypto.Open(key, sealed, keyCheckAAD); err != nil || string(pt) != keyCheckPlaintext {
+	c, err := crypto.NewCipher(key)
+	if err != nil {
+		crypto.Zero(buf)
+		return nil, err
+	}
+	if pt, err := c.Open(sealed, keyCheckAAD); err != nil || string(pt) != keyCheckPlaintext {
+		crypto.Zero(buf)
 		return nil, fmt.Errorf("master key %q in the Keychain does not match this database", id)
 	}
 	return key, nil
+}
+
+// masterCipher is masterKey followed by building the Cipher, wiping the key
+// copy as soon as the Cipher exists. Use it when the key itself is not needed.
+func (v *Vault) masterCipher(create bool) (*crypto.Cipher, error) {
+	key, err := v.masterKey(create)
+	if err != nil {
+		return nil, err
+	}
+	defer crypto.Zero(key)
+	return crypto.NewCipher(key)
 }
 
 func (v *Vault) createMasterKey() ([]byte, error) {
@@ -100,9 +124,14 @@ func (v *Vault) createMasterKey() ([]byte, error) {
 	id := "master-key-" + hex.EncodeToString(idb)
 	check, err := crypto.Seal(key, []byte(keyCheckPlaintext), keyCheckAAD)
 	if err != nil {
+		crypto.Zero(key)
 		return nil, err
 	}
-	if err := v.Keys.Add(v.service(), id, "mac-secrets master key", []byte(base64.StdEncoding.EncodeToString(key))); err != nil {
+	encoded := base64.StdEncoding.AppendEncode(nil, key)
+	err = v.Keys.Add(v.service(), id, "mac-secrets master key", encoded)
+	crypto.Zero(encoded)
+	if err != nil {
+		crypto.Zero(key)
 		return nil, fmt.Errorf("store master key in Keychain: %w", err)
 	}
 	winner, installed, err := v.Store.InstallMasterKey(id, base64.StdEncoding.EncodeToString(check))
@@ -110,9 +139,11 @@ func (v *Vault) createMasterKey() ([]byte, error) {
 		v.Keys.Delete(v.service(), id) // don't leave an orphan behind
 	}
 	if err != nil {
+		crypto.Zero(key)
 		return nil, err
 	}
 	if !installed {
+		crypto.Zero(key) // ours lost the race; the winner's key is used instead
 		// Another process created this database's key first; use theirs.
 		if winner == "" {
 			return nil, errors.New("master key installation raced and no key id was recorded")
@@ -128,9 +159,11 @@ func (v *Vault) Init() (id string, created bool, err error) {
 	if err != nil {
 		return "", false, err
 	}
-	if _, err := v.masterKey(true); err != nil {
+	key, err := v.masterKey(true)
+	if err != nil {
 		return "", false, err
 	}
+	crypto.Zero(key)
 	id, err = v.KeyID()
 	return id, before == "", err
 }
@@ -245,11 +278,11 @@ func (v *Vault) seal(env store.Env, name string, value []byte, opt Options) ([]b
 	if !store.ValidName(name) {
 		return nil, "", fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", name)
 	}
-	key, err := v.masterKey(true)
+	c, err := v.masterCipher(true)
 	if err != nil {
 		return nil, "", err
 	}
-	ct, err := crypto.Seal(key, value, aad(env, name))
+	ct, err := c.Seal(value, aad(env, name))
 	if err != nil {
 		return nil, "", err
 	}
@@ -258,6 +291,20 @@ func (v *Vault) seal(env store.Env, name string, value []byte, opt Options) ([]b
 		hint = crypto.Hint(value)
 	}
 	return ct, hint, nil
+}
+
+// List returns env's secrets by name: names, hints and timestamps, never the
+// values. It reads only metadata, so the cost does not grow with the size of
+// the stored values, and it needs no master key and no authentication. With
+// includeRemoved, removed secrets are listed too (most recent first within a
+// name). The returned Secrets have a nil Ciphertext. A stale env (removed or
+// replaced since it was resolved) is rejected with store.ErrNotFound.
+func (v *Vault) List(env store.Env, includeRemoved bool) ([]store.Secret, error) {
+	e, err := v.currentEnv(env)
+	if err != nil {
+		return nil, err
+	}
+	return v.Store.ListSecretMetas(e, includeRemoved)
 }
 
 // Add stores a new secret; it fails if the name is already in use.
@@ -340,16 +387,17 @@ func (v *Vault) Rename(env store.Env, old, new string) error {
 	if err := v.Auth.Authenticate(fmt.Sprintf("rename secret %q to %q in %s", old, new, env.Path())); err != nil {
 		return err
 	}
-	key, err := v.masterKey(false)
+	c, err := v.masterCipher(false)
 	if err != nil {
 		return err
 	}
 	return v.Store.RenameSecret(env, old, new, func(ct []byte) ([]byte, error) {
-		pt, err := crypto.Open(key, ct, aad(env, old))
+		pt, err := c.Open(ct, aad(env, old))
 		if err != nil {
 			return nil, err
 		}
-		return crypto.Seal(key, pt, aad(env, new))
+		defer crypto.Zero(pt)
+		return c.Seal(pt, aad(env, new))
 	})
 }
 
@@ -439,12 +487,59 @@ func (v *Vault) RevealForced(env store.Env, names []string, purpose string) (map
 	return sets[0].Values, nil
 }
 
+// namedSecrets reads the active secrets called names from env, in the order
+// the names were given (a repeated name yields a repeated entry), with a
+// single bulk query. A missing name is ErrNotFound, or is skipped when
+// skipMissing is set because another environment may have it. Errors come in
+// name order: an invalid name or a missing one is reported at its position,
+// whichever comes first.
+func (v *Vault) namedSecrets(env store.Env, names []string, skipMissing bool) ([]store.Secret, error) {
+	valid := make([]string, 0, len(names))
+	for _, n := range names {
+		if store.ValidName(n) {
+			valid = append(valid, n)
+		}
+	}
+	got, err := v.Store.GetActiveSecretsByNames(env, valid)
+	if err != nil {
+		return nil, err
+	}
+	secrets := make([]store.Secret, 0, len(names))
+	for _, n := range names {
+		if !store.ValidName(n) {
+			return nil, fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", n)
+		}
+		s, ok := got[n]
+		if !ok {
+			if skipMissing {
+				continue // checked across every environment by the caller
+			}
+			return nil, fmt.Errorf("secret %q in %s: %w", n, env.Path(), store.ErrNotFound)
+		}
+		secrets = append(secrets, s)
+	}
+	return secrets, nil
+}
+
+// wipeRevealed zeroes decrypted values that are being discarded.
+func wipeRevealed(sets []Revealed) {
+	for _, r := range sets {
+		for _, pt := range r.Values {
+			crypto.Zero(pt)
+		}
+	}
+}
+
 func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, force bool) ([]Revealed, error) {
 	if len(envs) == 0 {
 		return nil, errors.New("no environment selected")
 	}
 	plans := make([]revealPlan, 0, len(envs))
 	seen := map[int64]bool{}
+	var found map[string]struct{} // names located so far, for the multi-environment check
+	if len(envs) > 1 {
+		found = make(map[string]struct{}, len(names))
+	}
 	for _, env := range envs {
 		env, err := v.currentEnv(env)
 		if err != nil {
@@ -459,35 +554,31 @@ func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, for
 			if secrets, err = v.Store.ListSecrets(env, false); err != nil {
 				return nil, err
 			}
+		} else if secrets, err = v.namedSecrets(env, names, len(envs) > 1); err != nil {
+			return nil, err
 		}
-		for _, n := range names {
-			if !store.ValidName(n) {
-				return nil, fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", n)
+		for _, s := range secrets {
+			if found != nil {
+				found[s.Name] = struct{}{}
 			}
-			s, err := v.Store.GetSecret(env, n)
-			if errors.Is(err, store.ErrNotFound) && len(envs) > 1 {
-				continue // checked across every environment below
-			}
-			if err != nil {
-				return nil, err
-			}
-			secrets = append(secrets, s)
 		}
 		plans = append(plans, revealPlan{env: env, secrets: secrets})
 	}
 	if len(envs) > 1 {
 		for _, n := range names {
-			found := slices.ContainsFunc(plans, func(p revealPlan) bool {
-				return slices.ContainsFunc(p.secrets, func(s store.Secret) bool { return s.Name == n })
-			})
-			if !found {
+			if _, ok := found[n]; !ok {
 				return nil, fmt.Errorf("secret %q in %s: %w", n, planPaths(plans), store.ErrNotFound)
 			}
 		}
 	}
 
+	// The master key and the unlock subkey live only for this call.
 	var key []byte
 	var access store.UnlockAuth
+	defer func() {
+		crypto.Zero(key)
+		crypto.Zero(access.Key)
+	}()
 	var err error
 	for i := range plans {
 		p := &plans[i]
@@ -525,18 +616,31 @@ func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, for
 			return nil, err
 		}
 	}
+	// One Cipher for every secret of every environment.
+	var c *crypto.Cipher
 	out := make([]Revealed, len(plans))
 	for i, p := range plans {
 		out[i] = Revealed{Env: p.env, Values: make(map[string][]byte, len(p.secrets))}
-		if len(p.secrets) > 0 && key == nil {
-			if key, err = v.masterKey(false); err != nil {
+		if len(p.secrets) > 0 && c == nil {
+			if key == nil {
+				if key, err = v.masterKey(false); err != nil {
+					wipeRevealed(out)
+					return nil, err
+				}
+			}
+			if c, err = crypto.NewCipher(key); err != nil {
+				wipeRevealed(out)
 				return nil, err
 			}
 		}
 		for _, s := range p.secrets {
-			pt, err := crypto.Open(key, s.Ciphertext, aad(p.env, s.Name))
+			pt, err := c.Open(s.Ciphertext, aad(p.env, s.Name))
 			if err != nil {
+				wipeRevealed(out)
 				return nil, fmt.Errorf("secret %q in %s: %w", s.Name, p.env.Path(), err)
+			}
+			if prev, dup := out[i].Values[s.Name]; dup {
+				crypto.Zero(prev) // a repeated name decrypts twice; keep one copy
 			}
 			out[i].Values[s.Name] = pt
 		}
@@ -551,6 +655,7 @@ func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, for
 			revealed[i] = s.Name
 		}
 		if err := v.Store.RecordReveal(p.env, access, revealed, purpose, p.auth, p.grant); err != nil {
+			wipeRevealed(out)
 			return nil, err
 		}
 	}
@@ -659,14 +764,40 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 	}
 	order := make([]string, 0, len(entries))
 	vals := make(map[string][]byte, len(entries))
+	// vals holds private copies of the plaintext; wipe them when done.
+	defer func() {
+		for _, pt := range vals {
+			crypto.Zero(pt)
+		}
+	}()
 	for _, e := range entries {
 		if !store.ValidName(e.Name) {
 			return ImportResult{}, fmt.Errorf("invalid secret name %q: use letters, digits, dots, dashes and underscores", e.Name)
 		}
 		if _, ok := vals[e.Name]; !ok {
 			order = append(order, e.Name)
+		} else {
+			crypto.Zero(vals[e.Name]) // last duplicate wins; drop the earlier copy
 		}
 		vals[e.Name] = append([]byte(nil), e.Value...)
+	}
+
+	// Skipped keys are looked up in a set, and the rest are checked against the
+	// environment in bulk, so the cost is linear in the entries, not
+	// entries x skipped keys or one query per entry.
+	skip := make(map[string]struct{}, len(opt.SkipKeys))
+	for _, k := range opt.SkipKeys {
+		skip[k] = struct{}{}
+	}
+	toCheck := make([]string, 0, len(order))
+	for _, name := range order {
+		if _, skipped := skip[name]; !skipped {
+			toCheck = append(toCheck, name)
+		}
+	}
+	existing, err := v.Store.ActiveSecretMetasByNames(env, toCheck)
+	if err != nil {
+		return ImportResult{}, err
 	}
 
 	var res ImportResult
@@ -678,13 +809,11 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 	}
 	var plan []planned
 	for _, name := range order {
-		if slices.Contains(opt.SkipKeys, name) {
+		if _, skipped := skip[name]; skipped {
 			res.Skipped = append(res.Skipped, name)
 			continue
 		}
-		_, err := v.Store.GetSecret(env, name)
-		switch {
-		case err == nil:
+		if _, exists := existing[name]; exists {
 			if opt.SkipExisting {
 				res.Skipped = append(res.Skipped, name)
 				continue
@@ -695,11 +824,9 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 			}
 			plan = append(plan, planned{name, vals[name], true})
 			res.Updated = append(res.Updated, name)
-		case errors.Is(err, store.ErrNotFound):
+		} else {
 			plan = append(plan, planned{name, vals[name], false})
 			res.Added = append(res.Added, name)
-		default:
-			return ImportResult{}, err
 		}
 	}
 	if len(conflicts) > 0 {
@@ -718,13 +845,13 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 		}
 	}
 
-	key, err := v.masterKey(true)
+	c, err := v.masterCipher(true) // one Cipher for the whole batch
 	if err != nil {
 		return ImportResult{}, err
 	}
 	items := make([]store.ImportItem, len(plan))
 	for i, p := range plan {
-		ct, err := crypto.Seal(key, p.value, aad(env, p.name))
+		ct, err := c.Seal(p.value, aad(env, p.name))
 		if err != nil {
 			return ImportResult{}, err
 		}

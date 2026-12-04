@@ -13,6 +13,7 @@ import (
 
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/transfer"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
@@ -160,8 +161,7 @@ func (s *Server) receive(r *http.Request) (any, error) {
 		out.setPayload(payload)
 		return out, nil
 	}
-	var conflicts []string
-	savedNames := make([]string, 0, len(items))
+	var conflicts, savedNames []string
 	saveCtx, stopSave := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
 	defer stopSave()
 	if bundle && req.Name != "" {
@@ -173,37 +173,18 @@ func (s *Server) receive(r *http.Request) (any, error) {
 			if err != nil {
 				return err
 			}
-			invalid := []string{}
-			for _, item := range items {
-				name := item.Name
-				if !bundle && req.Name != "" {
-					name = req.Name
-				}
-				savedNames = append(savedNames, name)
-				if !store.ValidName(name) {
-					invalid = append(invalid, name)
-				}
+			plan, err := transfer.PlanReceive(s.vault.Store, env, items, req.Name, req.Overwrite)
+			if err != nil {
+				return err
 			}
-			if len(invalid) > 0 {
-				return bad(fmt.Sprintf("invalid shared secret names: %q", invalid))
+			savedNames, conflicts = plan.Names, plan.Conflicts
+			if len(plan.Invalid) > 0 {
+				return bad(fmt.Sprintf("invalid shared secret names: %q", plan.Invalid))
 			}
-			if !req.Overwrite {
-				for _, name := range savedNames {
-					if _, err := s.vault.Store.GetSecret(env, name); err == nil {
-						conflicts = append(conflicts, name)
-					} else if !errors.Is(err, store.ErrNotFound) {
-						return err
-					}
-				}
-				if len(conflicts) > 0 {
-					return &httpError{status: http.StatusConflict, message: "secrets already exist in " + env.Path() + ": " + strings.Join(conflicts, ", ") + "; use overwrite or a different environment", Conflicts: conflicts}
-				}
+			if len(conflicts) > 0 {
+				return &httpError{status: http.StatusConflict, message: "secrets already exist in " + env.Path() + ": " + strings.Join(conflicts, ", ") + "; use overwrite or a different environment", Conflicts: conflicts}
 			}
-			entries := make([]vault.ImportEntry, len(items))
-			for i, item := range items {
-				entries[i] = vault.ImportEntry{Name: savedNames[i], Value: item.Value}
-			}
-			_, err = s.vault.Import(env, entries, vault.ImportOptions{Overwrite: req.Overwrite})
+			_, err = s.vault.Import(env, plan.Entries(items), vault.ImportOptions{Overwrite: req.Overwrite})
 			return err
 		})
 	}

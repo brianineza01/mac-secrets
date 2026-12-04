@@ -1,4 +1,5 @@
 import { OverlayHost } from '@ui-sdk/react/overlays'
+import { lazy, Suspense } from 'react'
 import { Backdrop } from './components/Backdrop'
 import { ContextBar } from './components/ContextBar'
 import { RevealDialog } from './components/RevealDialog'
@@ -6,12 +7,16 @@ import { SharesProvider } from './components/SharesProvider'
 import { Sidebar } from './components/Sidebar'
 import { LockIcon } from './icons'
 import { VaultProvider, useVault } from './vault'
-import { ActivityView } from './views/ActivityView'
-import { GeneratorView } from './views/GeneratorView'
 import { SecretsView } from './views/SecretsView'
-import { SharesView } from './views/SharesView'
-import { TransferView } from './views/TransferView'
-import { VaultView } from './views/VaultView'
+
+const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType>>, name: K) =>
+  lazy(async () => ({ default: (await load())[name] }))
+
+const ActivityView = lazyView(() => import('./views/ActivityView'), 'ActivityView')
+const GeneratorView = lazyView(() => import('./views/GeneratorView'), 'GeneratorView')
+const SharesView = lazyView(() => import('./views/SharesView'), 'SharesView')
+const TransferView = lazyView(() => import('./views/TransferView'), 'TransferView')
+const VaultView = lazyView(() => import('./views/VaultView'), 'VaultView')
 
 function Shell() {
   const { ready, fatal, view } = useVault()
@@ -32,12 +37,14 @@ function Shell() {
         <ContextBar />
         <Sidebar />
         <main className="main">
-          {view === 'secrets' && <SecretsView />}
-          {view === 'shares' && <SharesView />}
-          {view === 'transfer' && <TransferView />}
-          {view === 'activity' && <ActivityView />}
-          {view === 'generate' && <GeneratorView />}
-          {view === 'vault' && <VaultView />}
+          <Suspense fallback={null}>
+            {view === 'secrets' && <SecretsView />}
+            {view === 'shares' && <SharesView />}
+            {view === 'transfer' && <TransferView />}
+            {view === 'activity' && <ActivityView />}
+            {view === 'generate' && <GeneratorView />}
+            {view === 'vault' && <VaultView />}
+          </Suspense>
         </main>
         <RevealDialog />
       </div>

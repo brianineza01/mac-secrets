@@ -21,6 +21,13 @@ const (
 	MaxMaxAttempts     = 20
 )
 
+// deadlineReached keeps the monotonic deadline for backward wall-clock jumps,
+// while also expiring across sleep on platforms whose monotonic clock pauses.
+// Round(0) removes the monotonic reading without changing the wall time.
+func deadlineReached(now, deadline time.Time) bool {
+	return !now.Before(deadline) || !now.Round(0).Before(deadline.Round(0))
+}
+
 // Options configure one share.
 type Options struct {
 	Expires     time.Duration // alias for TTL; takes precedence when nonzero

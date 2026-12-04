@@ -4,6 +4,7 @@ import { Input } from '@ui-sdk/react/input'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Backdrop } from '../components/Backdrop'
+import { secondsUntil, useNow } from '../expiry'
 import { EyeIcon, LockIcon, RefreshIcon } from '../icons'
 import { claimToken, deriveKeys, linkAuthToken, newClientId, normalizePassword, openBlob } from './crypto'
 import type { Payload } from './crypto'
@@ -32,7 +33,7 @@ const BLOCKED = 'Could not reach the link. Try again.'
 const relativeTime = new Intl.RelativeTimeFormat(undefined, { numeric: 'always' })
 
 function formatExpiry(timestamp: string, now: number): string {
-  const seconds = Math.ceil((Date.parse(timestamp) - now) / 1000)
+  const seconds = secondsUntil(timestamp, now)
   if (seconds <= 0) return 'Expires any moment'
   if (seconds < 60) return 'Expires ' + relativeTime.format(seconds, 'second')
   if (seconds < 3600) return 'Expires ' + relativeTime.format(Math.ceil(seconds / 60), 'minute')
@@ -41,13 +42,7 @@ function formatExpiry(timestamp: string, now: number): string {
 }
 
 function Expiry({ timestamp }: { timestamp: string }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const interval = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(interval)
-  }, [])
-
-  return <time dateTime={timestamp} title={new Date(timestamp).toLocaleString()}>{formatExpiry(timestamp, now)}</time>
+  return <time dateTime={timestamp} title={new Date(timestamp).toLocaleString()}>{formatExpiry(timestamp, useNow())}</time>
 }
 
 function attemptCount(count: number): string {
