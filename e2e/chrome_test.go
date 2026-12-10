@@ -505,13 +505,13 @@ func TestKChromeScreenshots(t *testing.T) {
 		if got := h.count() - before; got != 1 {
 			t.Errorf("import prompted %d times, want 1", got)
 		}
-		if got := h.reveal("", 1, `reveal secret "API_TOKEN" from default/default`, "show", "API_TOKEN"); got != "sk-live-rotated-999999\n" {
+		if got := h.reveal("", 1, `reveal secret "API_TOKEN" from default/default`, "show", "API_TOKEN"); got != "sk-live-rotated-999999" {
 			t.Errorf("API_TOKEN = %q, want updated value", got)
 		}
-		if got := h.reveal("", 1, `reveal secret "DB_PASSWORD" from default/default`, "show", "DB_PASSWORD"); got != "hunter2hunter2\n" {
+		if got := h.reveal("", 1, `reveal secret "DB_PASSWORD" from default/default`, "show", "DB_PASSWORD"); got != "hunter2hunter2" {
 			t.Errorf("DB_PASSWORD = %q, want skipped original value", got)
 		}
-		if got := h.reveal("", 1, `reveal secret "STRIPE_WEBHOOK_SECRET" from default/default`, "show", "STRIPE_WEBHOOK_SECRET"); got != "whsec_live_123456\n" {
+		if got := h.reveal("", 1, `reveal secret "STRIPE_WEBHOOK_SECRET" from default/default`, "show", "STRIPE_WEBHOOK_SECRET"); got != "whsec_live_123456" {
 			t.Errorf("STRIPE_WEBHOOK_SECRET = %q, want added value", got)
 		}
 	})
