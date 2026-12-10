@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"modernc.org/sqlite"
@@ -38,7 +39,23 @@ const (
 	ActionShareCreate   = "share.create"
 	ActionShareClaim    = "share.claim"
 	ActionShareClose    = "share.close"
+	ActionAuthDenied    = "auth.denied"
 )
+
+// NormalizeAction expands a short action name from a filter: "unlock",
+// "lock" and "policy" are env actions, "denied" is auth.denied, and any other
+// name without a dot is a secret action ("reveal" -> "secret.reveal").
+func NormalizeAction(a string) string {
+	switch {
+	case strings.Contains(a, "."):
+		return a
+	case a == "unlock" || a == "lock" || a == "policy":
+		return "env." + a
+	case a == "denied":
+		return ActionAuthDenied
+	}
+	return "secret." + a
+}
 
 // Meta keys.
 const (
@@ -99,18 +116,26 @@ type Secret struct {
 }
 
 type Event struct {
-	ID      int64
-	At      time.Time
-	Action  string
-	Project string
-	Env     string
-	Secret  string
-	Detail  string
+	ID         int64       `json:"id"`
+	At         time.Time   `json:"at"`
+	Action     string      `json:"action"`
+	Project    string      `json:"project"`
+	Env        string      `json:"env"`
+	Secret     string      `json:"secret"`
+	Detail     string      `json:"detail"`
+	Auth       string      `json:"auth"`       // prompt, unlock, denied or ""
+	Invocation *Invocation `json:"invocation"` // nil for events recorded before migration 3
 }
 
 type Store struct {
 	db  *sql.DB
 	Now func() time.Time
+
+	auditMu      sync.Mutex
+	audit        *Audit
+	auditID      int64 // committed invocations row for audit
+	auditPending int64 // inserted by the open transaction
+	eventAuth    string
 }
 
 // Open opens (creating if needed) the database at path, applies migrations
@@ -210,9 +235,12 @@ func (s *Store) tx(fn func(*sql.Tx) error) error {
 	}
 	if err := fn(tx); err != nil {
 		tx.Rollback()
+		s.settle(false)
 		return err
 	}
-	return tx.Commit()
+	err = tx.Commit()
+	s.settle(err == nil)
+	return err
 }
 
 // bootstrap creates default/default once, so a fresh install works like ks
@@ -303,15 +331,36 @@ func (s *Store) SetMetas(kv map[string]string) error {
 
 // ---- events ----
 
+// logEvent records an event with the current audit context. x must be the
+// transaction the change is made in (see tx), so the invocation row and the
+// event commit or roll back together.
 func (s *Store) logEvent(x execer, action, project, env, secret, detail string) error {
-	_, err := x.Exec(`INSERT INTO events (at, action, project, environment, secret, detail) VALUES (?, ?, ?, ?, ?, ?)`,
-		s.now(), action, project, env, secret, detail)
+	return s.logEventAuth(x, action, project, env, secret, detail, s.currentEventAuth())
+}
+
+func (s *Store) logEventAuth(x execer, action, project, env, secret, detail, auth string) error {
+	inv, err := s.invocationID(x)
+	if err != nil {
+		return err
+	}
+	_, err = x.Exec(`INSERT INTO events (at, action, project, environment, secret, detail, invocation_id, auth) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.now(), action, project, env, secret, detail, inv, auth)
 	return err
 }
 
 // LogEvent appends an event outside of any other change (e.g. a reveal).
 func (s *Store) LogEvent(action string, env Env, secret, detail string) error {
-	return s.logEvent(s.db, action, env.Project, env.Name, secret, detail)
+	return s.tx(func(tx *sql.Tx) error {
+		return s.logEvent(tx, action, env.Project, env.Name, secret, detail)
+	})
+}
+
+// LogAuthDenied records a refused or failed owner prompt. project and env
+// may be empty when the prompt covered several environments.
+func (s *Store) LogAuthDenied(project, env, detail string) error {
+	return s.tx(func(tx *sql.Tx) error {
+		return s.logEventAuth(tx, ActionAuthDenied, project, env, "", detail, "denied")
+	})
 }
 
 // LogEvents appends one event per name in a single transaction. If any insert
@@ -336,29 +385,31 @@ type EventFilter struct {
 	Limit   int // most recent N; 0 = all
 }
 
-// ListEvents returns matching events, oldest first.
+// ListEvents returns matching events, oldest first, with their invocation.
 func (s *Store) ListEvents(f EventFilter) ([]Event, error) {
-	q := `SELECT id, at, action, project, environment, secret, detail FROM events WHERE 1=1`
+	q := `SELECT ev.id, ev.at, ev.action, ev.project, ev.environment, ev.secret, ev.detail, ev.auth,
+ ` + invocationSelect + `
+		FROM events ev LEFT JOIN invocations i ON i.id = ev.invocation_id WHERE 1=1`
 	var args []any
 	if f.Project != "" {
-		q += ` AND project = ?`
+		q += ` AND ev.project = ?`
 		args = append(args, f.Project)
 	}
 	if f.Env != "" {
-		q += ` AND environment = ?`
+		q += ` AND ev.environment = ?`
 		args = append(args, f.Env)
 	}
 	if f.Secret != "" {
-		q += ` AND secret = ?`
+		q += ` AND ev.secret = ?`
 		args = append(args, f.Secret)
 	}
 	if len(f.Actions) > 0 {
-		q += ` AND action IN (?` + strings.Repeat(",?", len(f.Actions)-1) + `)`
+		q += ` AND ev.action IN (?` + strings.Repeat(",?", len(f.Actions)-1) + `)`
 		for _, a := range f.Actions {
 			args = append(args, a)
 		}
 	}
-	q += ` ORDER BY id DESC`
+	q += ` ORDER BY ev.id DESC`
 	if f.Limit > 0 {
 		q += fmt.Sprintf(` LIMIT %d`, f.Limit)
 	}
@@ -371,10 +422,12 @@ func (s *Store) ListEvents(f EventFilter) ([]Event, error) {
 	for rows.Next() {
 		var e Event
 		var at string
-		if err := rows.Scan(&e.ID, &at, &e.Action, &e.Project, &e.Env, &e.Secret, &e.Detail); err != nil {
+		var inv invocationCols
+		if err := rows.Scan(append([]any{&e.ID, &at, &e.Action, &e.Project, &e.Env, &e.Secret, &e.Detail, &e.Auth}, inv.dest()...)...); err != nil {
 			return nil, err
 		}
 		e.At = parseTime(at)
+		e.Invocation = inv.invocation()
 		out = append(out, e)
 	}
 	// reverse to chronological order

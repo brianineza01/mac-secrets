@@ -25,7 +25,9 @@ Full reference: `man mac-secrets` (if installed) or `mac-secrets <command> --hel
    If you ever see a plaintext value, don't repeat it, and tell the user.
 2. **Never put a value on a command line.** `add KEY value` lands in shell
    history and `ps`. Pipe it in from the program that produced it, or
-   generate it with `-g`.
+   generate it with `-g`. The arguments of the program `run` starts are kept
+   in the activity log (redacted only by pattern), so pass credentials to it
+   as injected variables, never as arguments.
 3. **Always pass the target explicitly**: `-p project/env`. Don't run `use`
    (it changes the user's default for every later command) unless asked.
 4. **Say before you trigger a prompt.** Tell the user which command will
@@ -54,6 +56,8 @@ mac-secrets -p myapp/dev ls   # secret names, one per line
 mac-secrets -p myapp/dev ls -L    # table: NAME HINT CREATED UPDATED
 mac-secrets -p myapp/dev env policy   # "always", "timed (4h)" or a duration
 mac-secrets -p myapp/dev history -n 20
+mac-secrets -p myapp/dev history -v -n 20   # who ran what, from where
+mac-secrets history --all --json -n 0       # everything, for analysis
 ```
 
 Piped output (which is what you get) is plain names, one per line; add `-L`

@@ -56,6 +56,7 @@ type App struct {
 	OpenBrowser          func(string) error
 	NewTunnel            func(kind string) (oneshot.Tunnel, error)
 	KeepAwake            func() func()
+	ProcessAudit         func() store.Audit // optional; defaults to audit.Process
 
 	Auth auth.Authenticator
 	Keys keychain.Store
@@ -66,6 +67,7 @@ type App struct {
 	env     []string
 
 	vault *vault.Vault
+	audit *store.Audit // context recorded with this command's events
 }
 
 // NewApp wires the real terminal, clipboard, Keychain and LocalAuthentication.
@@ -130,6 +132,9 @@ func (a *App) Vault() (*vault.Vault, error) {
 	}
 	if a.Now != nil {
 		s.Now = a.Now
+	}
+	if a.audit != nil {
+		s.SetAudit(a.audit)
 	}
 	a.vault = &vault.Vault{Store: s, Keys: a.Keys, Auth: a.Auth, Service: a.Getenv(EnvService)}
 	return a.vault, nil

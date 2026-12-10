@@ -34,6 +34,7 @@ Listing names, hints and history never prompts.`,
 		SilenceUsage:      true,
 		SilenceErrors:     true,
 		CompletionOptions: cobra.CompletionOptions{HiddenDefaultCmd: false},
+		PersistentPreRun:  func(cmd *cobra.Command, args []string) { app.beginAudit(cmd) },
 	}
 	root.SetIn(app.Stdin)
 	root.SetOut(app.Stdout)

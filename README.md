@@ -13,6 +13,11 @@ secrets manager, with:
   `deleted_at`, and every add, update, remove and reveal is written to an
   append-only history. A reveal is fail-closed: if the audit write fails,
   no plaintext is returned.
+- **Who and what, for every event**: the macOS user, `cli` or `web`, the
+  command and flags, the program `run` started and its (redacted) arguments,
+  the working directory, the calling process chain, the terminal or SSH
+  client, and where the plaintext went. Refused prompts are logged as
+  `auth.denied`. See `history -v` and `history --json`.
 
 ## Install
 
@@ -62,6 +67,7 @@ mac-secrets rm API_KEY                     # soft delete: value wiped, metadata 
 mac-secrets rename API_KEY SERVICE_KEY     # alias: mv
 mac-secrets history                        # audit log for the current environment
 mac-secrets history API_KEY --action reveal
+mac-secrets history -v --action reveal,denied  # who, which command, from where
 mac-secrets generate -l 24 -c ascii        # print a random value, store nothing
 mac-secrets import .env                    # load a dotenv file; new keys do not prompt
 mac-secrets export -f tfvars > secrets.auto.tfvars
@@ -599,8 +605,15 @@ upgrade, and `internal/keychain` is the only package that would change.
   key check and the saved context in the clear. Soft-deleted rows keep their
   names and timestamps. Files you export or import are plaintext.
 - **The audit log is append-only, not tamper-proof.** SQLite triggers reject
-  `UPDATE` and `DELETE` on `events`, but anyone who can write the file can drop
-  the triggers.
+  `UPDATE` and `DELETE` on `events` and `invocations`, but anyone who can write
+  the file can drop the triggers.
+- **Activity context is plaintext too.** It includes working directories,
+  process paths and the command lines of programs `run` starts. Those are
+  redacted of URL passwords, credential headers and `--password=x` /
+  `DB_PASSWORD=x`-style pairs, but redaction is pattern-based: a credential
+  typed as a bare argument can still be recorded. LocalAuthentication does not
+  report whether Touch ID or the password was used, so events record that the
+  owner prompt was satisfied, not which method.
 - **Values you pass as arguments** (`add KEY value`) end up in shell history and
   are briefly visible in `ps`. Prefer the hidden prompt or stdin. Secrets
   injected by `run` are visible to that process and its children.
@@ -614,13 +627,19 @@ upgrade, and `internal/keychain` is the only package that would change.
   new row and the old row stays as a record. Removing an environment or project
   hard-deletes its secret rows, including soft-deleted ones. The audit events
   remain.
-- `events(id, at, action, project, environment, secret, detail)`. Names are
+- `events(id, at, action, project, environment, secret, detail, invocation_id, auth)`. Names are
   denormalised so history survives removal of a project or environment.
-  Actions: `project.create/remove`, `env.create/remove`,
-  `secret.add/update/remove/rename/reveal`. The detail column records whether a
+  Actions: `project.create/remove`, `env.create/remove/policy/unlock/lock`,
+  `secret.add/update/remove/rename/reveal` and `auth.denied`. `auth` is
+  `prompt`, `unlock` (a timed unlock covered it), `denied` or empty. The detail column records whether a
   reveal was a `show`, `copy`, `export`, `run`, `shell`, `inject`, `ui-show`,
   `ui-copy` or `ui-export`. The reveal audit is fail-closed: the value is
   returned only after those rows are written.
+- `invocations` is one append-only row per CLI process or web request that
+  wrote events: channel, user, uid, host, command, flags, exec path and
+  redacted argv, input, output, cwd, pid, ppid, parent processes, tty, SSH
+  client, binary and version, and for the web UI the endpoint, User-Agent and
+  a random per-login session id. It never holds secret values.
 - `unlocks` holds per-environment grant IDs, grant/expiry/revocation timestamps,
   request reasons and HMACs. `environments.unlock_ttl_seconds` is the current
   read policy (0 means always authenticate).

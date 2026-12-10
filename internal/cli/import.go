@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/brianineza/mac-secrets/internal/audit"
 	"github.com/brianineza/mac-secrets/internal/dotenv"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/tfvars"
@@ -43,6 +44,12 @@ once, before the write. --dry-run prints the plan and does not prompt.`,
 			if err != nil {
 				return err
 			}
+			a.updateAudit(func(au *store.Audit) {
+				au.Input = "stdin"
+				if filename != "" {
+					au.Input = audit.Clean(absPath(filename))
+				}
+			})
 			format, err = resolveImportFormat(format, filename)
 			if err != nil {
 				return err

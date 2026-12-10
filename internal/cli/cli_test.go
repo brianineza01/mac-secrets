@@ -40,6 +40,7 @@ type harness struct {
 	stdinReads     int
 	launchClearErr error
 	clearCalls     int
+	stdoutFile     *os.File // when set, commands write here instead of the returned stdout
 }
 
 type countReader struct {
@@ -70,9 +71,13 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err 
 	h.stdinReads = 0
 	h.passwordReads = 0
 	var out, errb bytes.Buffer
+	var w io.Writer = &out
+	if h.stdoutFile != nil {
+		w = h.stdoutFile
+	}
 	app := &App{
 		Stdin:     countReader{strings.NewReader(stdin), &h.stdinReads},
-		Stdout:    &out,
+		Stdout:    w,
 		Stderr:    &errb,
 		StdinTTY:  h.tty,
 		StdoutTTY: h.tty,

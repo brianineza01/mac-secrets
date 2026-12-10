@@ -361,6 +361,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		s.auditOutput("browser")
 		vals, err := v.Reveal(e, req.Names, "ui-show")
 		if err != nil {
 			return nil, err
@@ -393,6 +394,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		s.auditOutput(clipboardOutput(delay))
 		vals, err := v.Reveal(e, []string{req.Name}, "ui-copy")
 		if err != nil {
 			return nil, err
@@ -418,6 +420,11 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		e, err := s.target(req.selection)
 		if err != nil {
 			return nil, err
+		}
+		if req.Clipboard {
+			s.auditOutput(clipboardOutput(delay) + " as " + req.Format)
+		} else {
+			s.auditOutput("browser as " + req.Format)
 		}
 		vals, err := v.Reveal(e, req.Names, "ui-export")
 		if err != nil {
@@ -466,26 +473,18 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		actions := []string{}
 		for _, a := range strings.Split(q.Get("action"), ",") {
-			if a != "" {
-				if !strings.Contains(a, ".") {
-					if a == "unlock" || a == "lock" || a == "policy" {
-						a = "env." + a
-					} else {
-						a = "secret." + a
-					}
-				}
-				actions = append(actions, a)
+			if a = strings.TrimSpace(a); a != "" {
+				actions = append(actions, store.NormalizeAction(a))
 			}
 		}
 		events, err := v.Store.ListEvents(store.EventFilter{Project: sel.Project, Env: sel.Env, Secret: q.Get("secret"), Actions: actions, Limit: limit})
 		if err != nil {
 			return nil, err
 		}
-		out := []map[string]any{}
-		for _, e := range events {
-			out = append(out, map[string]any{"at": e.At, "action": e.Action, "project": e.Project, "env": e.Env, "secret": e.Secret, "detail": e.Detail})
+		if events == nil {
+			events = []store.Event{}
 		}
-		return out, nil
+		return events, nil
 	case "POST /api/generate":
 		var req struct {
 			Length  int    `json:"length"`
@@ -502,6 +501,13 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 	// A sensitive route cannot accidentally fall through to a GET handler.
 	return nil, &httpError{status: http.StatusMethodNotAllowed, message: "unknown endpoint or method"}
 }
+func clipboardOutput(delay time.Duration) string {
+	if delay > 0 {
+		return "clipboard (cleared after " + delay.String() + ")"
+	}
+	return "clipboard"
+}
+
 func nonnull(s []string) []string {
 	if s == nil {
 		return []string{}

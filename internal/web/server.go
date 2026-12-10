@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brianineza/mac-secrets/internal/audit"
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
@@ -59,6 +60,10 @@ type Config struct {
 	// TabTimeout is how long an open tab may go without interaction before
 	// it warns and closes itself; 0 disables it.
 	TabTimeout time.Duration
+	// Audit is the ui process's context (user, host, process chain). Each
+	// API request adds its endpoint, browser and session before it is
+	// recorded with that request's events.
+	Audit store.Audit
 }
 
 type Server struct {
@@ -66,6 +71,8 @@ type Server struct {
 	config                  Config
 	origin, host, localhost string
 	token, session, csrf    string
+	webSession              string       // random id recorded with events; not a credential
+	reqAudit                *store.Audit // the current request's context; guarded by vaultMu
 	loginUsed               bool
 	sessionMu               sync.Mutex
 	vaultMu                 *sync.Mutex
@@ -119,7 +126,40 @@ func New(v *vault.Vault, config Config, origin string) (*Server, error) {
 	if config.ShareTunnel == "" {
 		config.ShareTunnel = "cloudflared"
 	}
-	return &Server{vaultMu: config.VaultMutex, receiveSlots: make(chan struct{}, 4), vault: v, config: config, origin: origin, cookie: "mac-secrets-session-" + u.Port(), host: u.Host, localhost: net.JoinHostPort("localhost", u.Port()), token: token, session: session, csrf: csrf, lastActivity: time.Now()}, nil
+	webSession, err := randomToken()
+	if err != nil {
+		return nil, err
+	}
+	return &Server{vaultMu: config.VaultMutex, receiveSlots: make(chan struct{}, 4), vault: v, config: config, origin: origin, cookie: "mac-secrets-session-" + u.Port(), host: u.Host, localhost: net.JoinHostPort("localhost", u.Port()), token: token, session: session, csrf: csrf, webSession: webSession[:16], lastActivity: time.Now()}, nil
+}
+
+// beginAudit sets the context recorded with this request's events. Callers
+// hold vaultMu, which serializes every request that can write events.
+func (s *Server) beginAudit(r *http.Request) {
+	a := s.config.Audit
+	a.Channel = "web"
+	a.Command = "ui"
+	a.Flags = ""
+	a.Endpoint = audit.Clean(r.Method + " " + r.URL.Path)
+	a.UserAgent = audit.Clean(r.UserAgent())
+	a.WebSession = s.webSession
+	s.reqAudit = &a
+	s.vault.Store.SetAudit(s.reqAudit)
+}
+
+// auditOutput records where this request sends plaintext. Call it before
+// the reveal that logs the request's events.
+func (s *Server) auditOutput(output string) {
+	if s.reqAudit == nil {
+		return
+	}
+	s.reqAudit.Output = output
+	s.vault.Store.SetAudit(s.reqAudit)
+}
+
+func (s *Server) endAudit() {
+	s.reqAudit = nil
+	s.vault.Store.SetAudit(nil)
 }
 
 func (s *Server) LoginURL() string { return s.origin + "/login?token=" + s.token }
@@ -250,6 +290,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return // Do not open a sheet for a disconnected, queued request.
 		}
+		s.beginAudit(r)
+		defer s.endAudit()
 		result, err := s.api(w, r)
 		if err != nil {
 			apiError(w, err)

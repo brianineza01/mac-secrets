@@ -5,14 +5,16 @@ import { NumberInput, NumberInputControl, NumberInputGroup } from '@ui-sdk/react
 import { Switch, SwitchThumb } from '@ui-sdk/react/switch'
 import { toast } from '@ui-sdk/react/toast'
 import { useCallback, useEffect, useState } from 'react'
+import { agentName, eventTarget, via } from '../activity'
 import { api, formatDate, query, relativeTime, type HistoryEvent } from '../api'
+import { EventDetails } from '../components/EventDetails'
 import { Empty, PageHeader, Panel } from '../components/Page'
-import { ActivityIcon, RefreshIcon } from '../icons'
+import { ActivityIcon, MoreIcon, RefreshIcon } from '../icons'
 import { errorMessage, useVault } from '../vault'
 
 function tone(action: string) {
   if (/reveal|copy|export|show|inject|run|shell/.test(action)) return 'reveal'
-  if (/remove|delete|eject/.test(action)) return 'danger'
+  if (/remove|delete|eject|denied/.test(action)) return 'danger'
   if (/add|create|update|set|import|rename|init|use/.test(action)) return 'write'
   return ''
 }
@@ -27,6 +29,7 @@ export function ActivityView() {
   const all = allChosen || !currentEnv
   const [loading, setLoading] = useState(false)
   const [applied, setApplied] = useState({ secret: '', action: '', limit: 100 })
+  const [selected, setSelected] = useState<HistoryEvent | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -51,8 +54,8 @@ export function ActivityView() {
         title="Activity"
         description={
           all
-            ? 'Every reveal, copy, export and change across the vault. Values never appear in history.'
-            : <>Every reveal, copy, export and change in <strong>{selection.project}/{selection.env}</strong>. Values never appear in history.</>
+            ? 'Every reveal, change and refused prompt across the vault, with who did it and from where. Values never appear in history.'
+            : <>Every reveal, change and refused prompt in <strong>{selection.project}/{selection.env}</strong>, with who did it and from where. Values never appear in history.</>
         }
         actions={<Button onClick={load}><RefreshIcon />Refresh</Button>}
       />
@@ -70,7 +73,7 @@ export function ActivityView() {
           </Field>
           <Field>
             <FieldLabel>Actions</FieldLabel>
-            <Input value={action} onValueChange={setAction} spellCheck={false} placeholder="reveal, update, env.create" />
+            <Input value={action} onValueChange={setAction} spellCheck={false} placeholder="reveal, denied, env.create" />
           </Field>
           <Field className="narrow">
             <FieldLabel>Limit</FieldLabel>
@@ -91,23 +94,50 @@ export function ActivityView() {
           <div className="table-scroll">
             <table className="table">
               <thead>
-                <tr><th>When</th><th>Action</th><th>Context</th><th>Secret</th><th>Detail</th></tr>
+                <tr>
+                  <th>When</th><th>Action</th><th>Context</th><th>Secret</th><th>Who</th><th className="col-minor">Detail</th>
+                  <th className="col-actions"><span className="visually-hidden">Details</span></th>
+                </tr>
               </thead>
               <tbody>
-                {events.map((e, i) => (
-                  <tr key={`${e.at}-${e.action}-${e.secret}-${i}`}>
-                    <td title={formatDate(e.at)} className="nowrap">{relativeTime(e.at)}</td>
-                    <td><span className={`badge ${tone(e.action)}`}>{e.action.replace(/^secret\./, '')}</span></td>
-                    <td className="muted nowrap">{e.project}/{e.env}</td>
-                    <td className="mono">{e.secret || <span className="muted">—</span>}</td>
-                    <td className="muted">{e.detail || '—'}</td>
-                  </tr>
-                ))}
+                {events.map((e) => {
+                  const agent = agentName(e.invocation)
+                  return (
+                    <tr key={e.id} data-denied={e.auth === 'denied' || undefined}>
+                      <td title={formatDate(e.at)} className="nowrap">{relativeTime(e.at)}</td>
+                      <td><span className={`badge ${tone(e.action)}`}>{e.action.replace(/^secret\./, '')}</span></td>
+                      <td className="muted nowrap">{e.project}{e.env && `/${e.env}`}</td>
+                      <td className="mono">{e.secret || <span className="muted">—</span>}</td>
+                      <td className="who-cell">
+                        {e.invocation ? (
+                          <>
+                            <span className="who-user">{e.invocation.user || '—'}</span>
+                            <span className="who-via">
+                              <span className="mono">{via(e.invocation)}</span>
+                              {agent && <span className="badge warn" title="A parent process looks like a coding agent">{agent}</span>}
+                            </span>
+                          </>
+                        ) : <span className="muted">Not recorded</span>}
+                      </td>
+                      <td className="muted col-minor">{e.detail || '—'}</td>
+                      <td className="col-actions">
+                        <Button
+                          className="icon-button ghost"
+                          aria-label={`Details of ${e.action} ${eventTarget(e)} at ${formatDate(e.at)}`}
+                          onClick={() => setSelected(e)}
+                        >
+                          <MoreIcon />
+                        </Button>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
         )}
       </Panel>
+      <EventDetails event={selected} onClose={() => setSelected(null)} />
     </div>
   )
 }

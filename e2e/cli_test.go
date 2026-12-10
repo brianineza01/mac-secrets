@@ -191,7 +191,7 @@ func TestCDeny(t *testing.T) {
 
 	snapshot := func() string {
 		var b strings.Builder
-		for _, args := range [][]string{{"history", "--all", "-n", "0"}, {"ls", "--long"}, {"-e", "timed", "ls", "--long"}, {"env", "policy"}, {"-e", "timed", "env", "policy"}, {"status"}, {"-e", "timed", "status"}} {
+		for _, args := range [][]string{{"history", "--all", "-n", "0", "--action", stateActions}, {"ls", "--long"}, {"-e", "timed", "ls", "--long"}, {"env", "policy"}, {"-e", "timed", "env", "policy"}, {"status"}, {"-e", "timed", "status"}} {
 			b.WriteString(strings.Join(args, " ") + ":\n" + h.check("", 0, "", args...))
 		}
 		return b.String()
@@ -227,6 +227,7 @@ func TestCDeny(t *testing.T) {
 	for _, c := range cases {
 		h.step(c.name, func(t *testing.T) {
 			before := h.count()
+			deniedBefore := h.deniedEvents()
 			cmd := h.command(c.input, c.args...)
 			if c.shell {
 				cmd.Env = h.env("SHELL=" + wrapper)
@@ -244,6 +245,9 @@ func TestCDeny(t *testing.T) {
 			entries := h.entries()
 			if len(entries)-before != 1 || entries[before].Result != "deny" {
 				t.Errorf("%v: want exactly one denied prompt, got %+v", c.args, entries[before:])
+			}
+			if got := h.deniedEvents(); got != deniedBefore+1 {
+				t.Errorf("%v: auth.denied events %d, want %d", c.args, got, deniedBefore+1)
 			}
 			if got := clip(t); got != marker {
 				t.Errorf("%v changed the clipboard to %q", c.args, got)

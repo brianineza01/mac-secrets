@@ -76,6 +76,44 @@ CREATE TABLE unlocks (
 );
 CREATE INDEX unlocks_environment ON unlocks(environment_id);
 `,
+	// 3: who and what caused each event. One invocations row per CLI process
+	// or web request that wrote events; never holds secret values.
+	`
+CREATE TABLE invocations (
+	id          INTEGER PRIMARY KEY,
+	at          TEXT NOT NULL,
+	channel     TEXT NOT NULL DEFAULT '',
+	os_user     TEXT NOT NULL DEFAULT '',
+	uid         TEXT NOT NULL DEFAULT '',
+	host        TEXT NOT NULL DEFAULT '',
+	command     TEXT NOT NULL DEFAULT '',
+	flags       TEXT NOT NULL DEFAULT '',
+	exec_path   TEXT NOT NULL DEFAULT '',
+	exec_argv   TEXT NOT NULL DEFAULT '', -- JSON array, redacted
+	input       TEXT NOT NULL DEFAULT '',
+	output      TEXT NOT NULL DEFAULT '',
+	cwd         TEXT NOT NULL DEFAULT '',
+	pid         INTEGER NOT NULL DEFAULT 0,
+	ppid        INTEGER NOT NULL DEFAULT 0,
+	parents     TEXT NOT NULL DEFAULT '', -- JSON array of {pid, path}, nearest first
+	tty         TEXT NOT NULL DEFAULT '',
+	ssh_client  TEXT NOT NULL DEFAULT '',
+	executable  TEXT NOT NULL DEFAULT '',
+	version     TEXT NOT NULL DEFAULT '',
+	endpoint    TEXT NOT NULL DEFAULT '',
+	user_agent  TEXT NOT NULL DEFAULT '',
+	web_session TEXT NOT NULL DEFAULT ''
+);
+CREATE TRIGGER invocations_no_update BEFORE UPDATE ON invocations
+BEGIN SELECT RAISE(ABORT, 'invocations are append-only'); END;
+CREATE TRIGGER invocations_no_delete BEFORE DELETE ON invocations
+BEGIN SELECT RAISE(ABORT, 'invocations are append-only'); END;
+
+ALTER TABLE events ADD COLUMN invocation_id INTEGER REFERENCES invocations(id);
+-- How the owner check was met: prompt, unlock (a timed unlock), denied, or ''.
+ALTER TABLE events ADD COLUMN auth TEXT NOT NULL DEFAULT '';
+CREATE INDEX events_invocation ON events (invocation_id);
+`,
 }
 
 func migrate(db *sql.DB) error {

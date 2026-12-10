@@ -177,7 +177,8 @@ func (s *Store) grantUnlock(tx *sql.Tx, e Env, a UnlockAuth, seconds int, purpos
 		return time.Time{}, err
 	}
 	detail := fmt.Sprintf("until %s, requested by %s", end.Local().Format(time.RFC3339), purpose)
-	return end, s.logEvent(tx, ActionEnvUnlock, e.Project, e.Name, "", detail)
+	// A grant only ever follows a successful owner prompt.
+	return end, s.logEventAuth(tx, ActionEnvUnlock, e.Project, e.Name, "", detail, "prompt")
 }
 
 func (s *Store) GrantUnlock(e Env, a UnlockAuth, seconds int, purpose string) (time.Time, error) {
@@ -200,7 +201,7 @@ func (s *Store) RecordReveal(e Env, a UnlockAuth, names []string, purpose string
 		if err := checkedPolicy(tx, e); err != nil {
 			return err
 		}
-		detail := purpose
+		detail, how := purpose, "prompt"
 		if grantSeconds > 0 {
 			if !authenticated {
 				return errors.New("unlock requires authentication")
@@ -217,9 +218,10 @@ func (s *Store) RecordReveal(e Env, a UnlockAuth, names []string, purpose string
 				return errors.New("environment locked during read; retry")
 			}
 			detail += " (unlocked)"
+			how = "unlock"
 		}
 		for _, name := range names {
-			if err := s.logEvent(tx, ActionSecretReveal, e.Project, e.Name, name, detail); err != nil {
+			if err := s.logEventAuth(tx, ActionSecretReveal, e.Project, e.Name, name, detail, how); err != nil {
 				return err
 			}
 		}
