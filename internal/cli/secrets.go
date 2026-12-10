@@ -493,6 +493,7 @@ func (a *App) printHistoryVerbose(evs []store.Event) error {
 			}
 		}
 		line("auth", e.Auth)
+		line("from", e.Device)
 		inv := e.Invocation
 		if inv == nil {
 			line("context", "not recorded (event predates context recording)")

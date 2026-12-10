@@ -34,7 +34,11 @@ Listing names, hints and history never prompts.`,
 		SilenceUsage:      true,
 		SilenceErrors:     true,
 		CompletionOptions: cobra.CompletionOptions{HiddenDefaultCmd: false},
-		PersistentPreRun:  func(cmd *cobra.Command, args []string) { app.beginAudit(cmd) },
+		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+			app.beginAudit(cmd)
+			app.syncBefore(cmd)
+		},
+		PersistentPostRun: func(cmd *cobra.Command, args []string) { app.syncAfter(cmd) },
 	}
 	root.SetIn(app.Stdin)
 	root.SetOut(app.Stdout)
@@ -61,6 +65,11 @@ Listing names, hints and history never prompts.`,
 	}
 	for _, c := range []*cobra.Command{app.projectCmd(), app.envCmd(), app.useCmd(), app.statusCmd(), app.initCmd(), app.unlockCmd(), app.lockCmd()} {
 		c.GroupID = "context"
+		root.AddCommand(c)
+	}
+	root.AddGroup(&cobra.Group{ID: "sync", Title: "Sync between Macs:"})
+	for _, c := range []*cobra.Command{app.syncCmd(), app.keyCmd()} {
+		c.GroupID = "sync"
 		root.AddCommand(c)
 	}
 	root.AddCommand(app.uiCmd(), app.clipboardClearCmd(), app.injectScriptCmd())

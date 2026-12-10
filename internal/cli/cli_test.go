@@ -17,6 +17,7 @@ import (
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/keychain"
 	"github.com/brianineza/mac-secrets/internal/store"
+	"github.com/brianineza/mac-secrets/internal/vaultsync"
 )
 
 // harness runs commands against one database, like separate CLI invocations.
@@ -40,7 +41,30 @@ type harness struct {
 	stdinReads     int
 	launchClearErr error
 	clearCalls     int
-	stdoutFile     *os.File // when set, commands write here instead of the returned stdout
+	stdoutFile     *os.File          // when set, commands write here instead of the returned stdout
+	bucket         *vaultsync.Memory // shared storage for sync tests; a fresh one when nil
+	agent          *fakeAgent
+	deviceName     string
+}
+
+// fakeAgent records launchd calls instead of making them.
+type fakeAgent struct {
+	installed map[string]AgentSpec
+}
+
+func (f *fakeAgent) Install(s AgentSpec) error {
+	if f.installed == nil {
+		f.installed = map[string]AgentSpec{}
+	}
+	f.installed[s.Label] = s
+	return nil
+}
+
+func (f *fakeAgent) Uninstall(label string) error { delete(f.installed, label); return nil }
+
+func (f *fakeAgent) Status(label string) (bool, bool, error) {
+	_, ok := f.installed[label]
+	return ok, ok, nil
 }
 
 type countReader struct {
@@ -113,6 +137,17 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err 
 		},
 		Auth: h.auth,
 		Keys: h.keys,
+		NewBucket: func(vaultsync.Connection) (vaultsync.Bucket, error) {
+			if h.bucket == nil {
+				h.bucket = vaultsync.NewMemory()
+			}
+			return h.bucket, nil
+		},
+		Agent:      h.agent,
+		DeviceName: func() string { return h.deviceName },
+	}
+	if h.agent == nil {
+		app.Agent = nil
 	}
 	defer app.Close()
 	root := NewRootCmd(app)

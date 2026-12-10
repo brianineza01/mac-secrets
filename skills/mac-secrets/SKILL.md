@@ -205,6 +205,24 @@ mac-secrets lock --all                          # when done; no prompt
 When your task is finished, offer to run `mac-secrets lock` for any
 environment you unlocked.
 
+## Sync between Macs
+
+The vault may be synced with the user's other Macs (`mac-secrets sync status`
+says; it never prompts or touches the network). Commands sync on their own:
+reads apply the other Mac's changes first and writes upload when they finish,
+so you don't need to run anything extra.
+
+- `sync status`, `sync conflicts` and `sync now` are safe to run.
+- **Never print or handle the codes.** `sync setup`, `sync join`, `sync code`,
+  `sync rotate`, `key export` and `key import` produce or read a connection
+  code or the master key, which are credentials for the whole vault. Tell the
+  user the command and let them run it in their own terminal.
+- `sync resolve`, `sync leave` and `sync agent uninstall` change what the user
+  keeps; only on request.
+- A value can change between two of your commands because it was edited on
+  the other Mac. If `status` shows `Master key  missing`, values can't be read
+  on this Mac until the user runs `mac-secrets key import`.
+
 ## Errors
 
 | Message (stderr, exit 1) | Meaning / what to do |
@@ -218,6 +236,8 @@ environment you unlocked.
 | `p/e asks for Touch ID on every read; change it with: …` | `unlock` on an `always` environment. Each read prompts; changing the policy is the user's call. |
 | `unlock duration must be between 1m and the policy (…)` | `unlock --for` longer than the policy allows. |
 | `This command uses one environment, got 2 (…)` | Only `run`, `export`, `shell`, `inject`, `unlock`, `lock` and `status` take several `-e`; pass one. |
+| `The master key isn't on this Mac yet: …` | The vault is synced but this Mac can't read values. The user runs `key export` on the other Mac and `key import` here. |
+| `Sync log gap: …` / `… cannot be opened with this sync key …` | Sync stopped because a record is missing or was altered. Tell the user; don't try to fix it. |
 
 If `status` shows `Authentication: unavailable` (for example
 over SSH with no GUI session), reads and protected writes cannot succeed;

@@ -64,6 +64,9 @@ type Config struct {
 	// API request adds its endpoint, browser and session before it is
 	// recorded with that request's events.
 	Audit store.Audit
+	// Sync, when set, backs the sync endpoints and uploads changes made in
+	// the page.
+	Sync Syncer
 }
 
 type Server struct {
@@ -86,7 +89,9 @@ type Server struct {
 	// cookie names the session cookie. Browsers share cookies across ports, so
 	// it carries the port: logging in to a second UI must not replace this
 	// UI's session.
-	cookie string
+	cookie    string
+	pushMu    sync.Mutex
+	pushTimer *time.Timer
 }
 
 func randomToken() (string, error) {
@@ -296,6 +301,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			apiError(w, err)
 			return
+		}
+		if r.Method != http.MethodGet {
+			s.schedulePush()
 		}
 		if result != nil {
 			respond(w, 200, result)

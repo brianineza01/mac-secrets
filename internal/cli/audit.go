@@ -19,10 +19,11 @@ var auditedFlags = map[string]bool{
 	"project": true, "env": true, "db": true, "format": true, "prefix": true, "strip-prefix": true,
 	"key": true, "charset": true, "action": true, "unlock": true, "for": true, "environment": true,
 	"as": true, "tunnel": true, "share-tunnel": true,
+	"name": true, "keep": true, "account": true, "bucket": true, "endpoint": true,
 }
 
 // redactedFlags are string flags deliberately recorded without their value.
-var redactedFlags = map[string]bool{"note": true}
+var redactedFlags = map[string]bool{"note": true, "access-key-id": true}
 
 func flagValue(f *pflag.Flag) string {
 	if s, ok := f.Value.(pflag.SliceValue); ok {

@@ -39,9 +39,29 @@ func (v *Vault) service() string {
 }
 
 // aad binds a ciphertext to the environment and name it was stored under, so
-// rows can't be swapped around in the database undetected.
+// rows can't be swapped around in the database undetected. Version 2 names
+// the environment by project and name (neither can contain "/" or "|"), which
+// is the same on every Mac that syncs this vault.
 func aad(env store.Env, name string) []byte {
+	return fmt.Appendf(nil, "mac-secrets:v2|env:%s/%s|key:%s", env.Project, env.Name, name)
+}
+
+// aadV1 bound values to the local environment row id. Values sealed before
+// sync existed still open with it until UpgradeCiphertexts reseals them.
+func aadV1(env store.Env, name string) []byte {
 	return fmt.Appendf(nil, "mac-secrets:v1|env:%d|key:%s", env.ID, name)
+}
+
+// openValue opens a stored value sealed with either binding.
+func openValue(key []byte, env store.Env, name string, ct []byte) ([]byte, error) {
+	pt, err := crypto.Open(key, ct, aad(env, name))
+	if err == nil {
+		return pt, nil
+	}
+	if pt, err1 := crypto.Open(key, ct, aadV1(env, name)); err1 == nil {
+		return pt, nil
+	}
+	return nil, err
 }
 
 // ---- master key ----
@@ -68,6 +88,9 @@ func (v *Vault) masterKey(create bool) ([]byte, error) {
 	}
 	raw, err := v.Keys.Get(v.service(), id)
 	if errors.Is(err, keychain.ErrNotFound) {
+		if on, _ := v.Store.SyncEnabled(); on {
+			return nil, fmt.Errorf("the master key isn't on this Mac yet: run \"mac-secrets key export\" on the Mac you synced with, then \"mac-secrets key import\" here")
+		}
 		return nil, fmt.Errorf("master key %q is missing from the Keychain (service %q); secrets in this database cannot be decrypted", id, v.service())
 	}
 	if err != nil {
@@ -366,7 +389,7 @@ func (v *Vault) Rename(env store.Env, old, new string) error {
 		return err
 	}
 	return v.Store.RenameSecret(env, old, new, func(ct []byte) ([]byte, error) {
-		pt, err := crypto.Open(key, ct, aad(env, old))
+		pt, err := openValue(key, env, old, ct)
 		if err != nil {
 			return nil, err
 		}
@@ -566,7 +589,7 @@ func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, for
 			}
 		}
 		for _, s := range p.secrets {
-			pt, err := crypto.Open(key, s.Ciphertext, aad(p.env, s.Name))
+			pt, err := openValue(key, p.env, s.Name, s.Ciphertext)
 			if err != nil {
 				return nil, fmt.Errorf("secret %q in %s: %w", s.Name, p.env.Path(), err)
 			}

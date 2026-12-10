@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
+	"github.com/brianineza/mac-secrets/internal/vaultsync"
 )
 
 // Version is overridden at build time with -ldflags "-X ...cli.Version=...".
@@ -61,6 +63,13 @@ type App struct {
 	Auth auth.Authenticator
 	Keys keychain.Store
 
+	// Sync: storage (S3/R2 when nil), the background agent (none when nil)
+	// and this Mac's display name.
+	NewBucket  func(vaultsync.Connection) (vaultsync.Bucket, error)
+	Agent      AgentManager
+	DeviceName func() string
+	lines      *bufio.Reader // stdin read line by line
+
 	// flags
 	dbPath  string
 	project string
@@ -95,6 +104,8 @@ func NewApp() *App {
 		KeepAwake:            keepShareAwake,
 		Auth:                 auth.New(),
 		Keys:                 keychain.New(),
+		Agent:                launchd{},
+		DeviceName:           computerName,
 	}
 }
 

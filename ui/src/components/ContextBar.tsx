@@ -11,6 +11,7 @@ import { ArrowLeftIcon, CheckIcon, ChevronsIcon, FolderIcon, LayersIcon, LockIco
 import { useVault } from '../vault'
 import { LockAllRow, LockMark } from './Access'
 import { FormDialog } from './FormDialog'
+import { SyncChip } from './SyncPanel'
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
@@ -36,6 +37,7 @@ export function ContextBar() {
         )}
       </nav>
       <div className="topbar-end">
+        <SyncChip />
         <LockAllRow />
       </div>
       <CreateDialogs returnFocus={() => (selection.project ? envTrigger.current ?? projectTrigger.current : projectTrigger.current)} />

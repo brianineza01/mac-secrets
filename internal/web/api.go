@@ -104,6 +104,9 @@ func generated(charset string, length int) (string, error) {
 // vault, Auth fake, Keychain or clipboard outside that critical section.
 func (s *Server) api(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := s.vault
+	if r.URL.Path == "/api/sync" || strings.HasPrefix(r.URL.Path, "/api/sync/") {
+		return s.syncAPI(r)
+	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /api/session":
 		return map[string]any{"csrf_token": s.csrf, "clear_after": s.config.ClearAfter.String(), "share_tunnel": s.config.ShareTunnel, "tab_timeout_seconds": int64(s.config.TabTimeout.Seconds())}, nil

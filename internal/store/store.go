@@ -123,8 +123,9 @@ type Event struct {
 	Env        string      `json:"env"`
 	Secret     string      `json:"secret"`
 	Detail     string      `json:"detail"`
-	Auth       string      `json:"auth"`       // prompt, unlock, denied or ""
-	Invocation *Invocation `json:"invocation"` // nil for events recorded before migration 3
+	Auth       string      `json:"auth"`             // prompt, unlock, denied or ""
+	Invocation *Invocation `json:"invocation"`       // nil for events recorded before migration 3
+	Device     string      `json:"device,omitempty"` // the other Mac it came from, when synced
 }
 
 type Store struct {
@@ -388,8 +389,8 @@ type EventFilter struct {
 // ListEvents returns matching events, oldest first, with their invocation.
 func (s *Store) ListEvents(f EventFilter) ([]Event, error) {
 	q := `SELECT ev.id, ev.at, ev.action, ev.project, ev.environment, ev.secret, ev.detail, ev.auth,
- ` + invocationSelect + `
-		FROM events ev LEFT JOIN invocations i ON i.id = ev.invocation_id WHERE 1=1`
+		COALESCE(ev.origin, ''), COALESCE(sp.name, ''), ` + invocationSelect + `
+		FROM events ev LEFT JOIN sync_peers sp ON ev.origin IS NOT NULL AND sp.device = substr(ev.origin, 1, instr(ev.origin, ':') - 1) LEFT JOIN invocations i ON i.id = ev.invocation_id WHERE 1=1`
 	var args []any
 	if f.Project != "" {
 		q += ` AND ev.project = ?`
@@ -423,10 +424,17 @@ func (s *Store) ListEvents(f EventFilter) ([]Event, error) {
 		var e Event
 		var at string
 		var inv invocationCols
-		if err := rows.Scan(append([]any{&e.ID, &at, &e.Action, &e.Project, &e.Env, &e.Secret, &e.Detail, &e.Auth}, inv.dest()...)...); err != nil {
+		var origin, peer string
+		if err := rows.Scan(append([]any{&e.ID, &at, &e.Action, &e.Project, &e.Env, &e.Secret, &e.Detail, &e.Auth, &origin, &peer}, inv.dest()...)...); err != nil {
 			return nil, err
 		}
 		e.At = parseTime(at)
+		if origin != "" {
+			e.Device = peer
+			if e.Device == "" {
+				e.Device, _, _ = strings.Cut(origin, ":")
+			}
+		}
 		e.Invocation = inv.invocation()
 		out = append(out, e)
 	}

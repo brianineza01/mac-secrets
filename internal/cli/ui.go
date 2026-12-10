@@ -75,6 +75,9 @@ func (a *App) uiCmd() *cobra.Command {
 		if a.audit != nil {
 			config.Audit = *a.audit
 		}
+		if e, err := a.engine(); err == nil {
+			config.Sync = e
+		}
 		server, err := web.New(v, config, "http://"+listener.Addr().String())
 		if err != nil {
 			return err
