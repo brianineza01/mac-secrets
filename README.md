@@ -262,8 +262,14 @@ like `.env` files. Import expansion uses earlier input keys, then the server
 process's environment, just as the CLI does.
 
 Stop with Ctrl-C or SIGTERM. The default idle timeout is 15 minutes without
-requests; `--idle-timeout 0` disables it. Leaving a tab open does not poll or
-keep the server alive. An active operation, including an authentication
+requests; `--idle-timeout 0` disables it. An open tab checks every two seconds
+that the server is still up, but those checks don't keep the server alive. When
+the server stops or the session is gone, the tab clears the page and closes
+itself. If the browser won't let it close (after you typed a new address in that
+tab, say), it shows that the session ended. A tab left untouched (no pointer, keyboard,
+scroll or touch input) for `--tab-timeout` (default 2 minutes, `0` disables)
+warns that it is about to close, then clears its contents and closes 30 seconds
+later; any input in that time keeps it open. An active operation, including an authentication
 sheet, prevents idle shutdown until the request finishes.
 
 For an isolated manual trial, build the binary, then run:

@@ -120,6 +120,7 @@ func TestUINoOpenAndValidation(t *testing.T) {
 		{"ui", "--port", "-1"},
 		{"ui", "--port", "65536"},
 		{"ui", "--idle-timeout", "-1s"},
+		{"ui", "--tab-timeout", "-1s"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var stderr bytes.Buffer

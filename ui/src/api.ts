@@ -109,6 +109,7 @@ export type ReceiveResult = {
 export type SessionInfo = {
   csrf_token: string
   clear_after: string
+  tab_timeout_seconds?: number
   share_tunnel?: 'cloudflared' | 'none' | (string & {})
 }
 
@@ -140,6 +141,10 @@ export class ApiError extends Error {
 }
 
 let csrf = ''
+let inFlight = 0
+
+// A Touch ID sheet or a slow receive keeps a request open while the page sees no input.
+export const requestsInFlight = () => inFlight
 
 const READ_PATHS = new Set(['reveal', 'copy', 'export', 'shares'])
 type ReadListener = (body: Record<string, unknown>) => void
@@ -163,8 +168,15 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
     init.headers = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }
     init.body = JSON.stringify(body ?? {})
   }
-  const response = await fetch('/api/' + path, init)
-  const result = await response.json().catch(() => ({}))
+  inFlight++
+  let response: Response
+  let result
+  try {
+    response = await fetch('/api/' + path, init)
+    result = await response.json().catch(() => ({}))
+  } finally {
+    inFlight--
+  }
   if (!response.ok) {
     throw new ApiError(result.error || `Request failed (${response.status})`, response.status, {
       code: typeof result.code === 'string' ? result.code : undefined,
