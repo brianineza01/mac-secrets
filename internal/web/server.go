@@ -57,6 +57,9 @@ type Config struct {
 	VaultMutex *sync.Mutex
 	// Receiver opens share links pasted into the UI (/api/receive).
 	Receiver oneshot.Receiver
+	// TabTimeout is how long an open tab may go without interaction before
+	// it warns and closes itself; 0 disables it.
+	TabTimeout time.Duration
 }
 
 type Server struct {
@@ -128,7 +131,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	// Also keep HTML (including the login redirect) out of browser caches.
 	h.Set("Cache-Control", "no-store")
-	passivePoll := r.Method == http.MethodGet && r.URL.Path == "/api/shares" && r.URL.Query().Get("poll") == "1"
+	// Background checks from an open tab never count as activity, so the
+	// tab cannot keep an otherwise idle UI running.
+	heartbeat := r.URL.Path == "/api/heartbeat"
+	passivePoll := r.Method == http.MethodGet && (heartbeat || r.URL.Path == "/api/shares" && r.URL.Query().Get("poll") == "1")
 	if !passivePoll {
 		s.activityMu.Lock()
 		s.active++
@@ -171,6 +177,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(401)
 		io.WriteString(w, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>mac-secrets</title><p>Open the link printed in your terminal. If it was already used, restart mac-secrets ui for a new link.</p></html>")
+		return
+	}
+	if heartbeat {
+		// Tells an open tab its session is still served; it skips the vault
+		// lock so a pending Touch ID prompt cannot delay it.
+		if r.Method != http.MethodGet {
+			fail(w, 405, "method not allowed")
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/") {

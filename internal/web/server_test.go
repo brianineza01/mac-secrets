@@ -727,3 +727,44 @@ func TestShareListUserRequestUpdatesIdleActivity(t *testing.T) {
 		t.Fatal("user share-list request did not update activity")
 	}
 }
+
+func TestHeartbeatIsAuthenticatedAndPassive(t *testing.T) {
+	h := newHarness(t)
+	if res := h.request("GET", "/api/heartbeat", "", false, nil); res.Code != http.StatusUnauthorized {
+		t.Fatalf("heartbeat without session: %d %s", res.Code, res.Body)
+	}
+	if res := h.request("POST", "/api/heartbeat", "{}", true, nil); res.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("heartbeat POST: %d %s", res.Code, res.Body)
+	}
+	old := time.Now().Add(-time.Hour)
+	h.server.activityMu.Lock()
+	h.server.lastActivity = old
+	h.server.activityMu.Unlock()
+	// A held vault lock (a pending Touch ID prompt) must not delay it.
+	h.server.vaultMu.Lock()
+	res := h.request("GET", "/api/heartbeat", "", true, nil)
+	h.server.vaultMu.Unlock()
+	if res.Code != http.StatusOK {
+		t.Fatalf("heartbeat: %d %s", res.Code, res.Body)
+	}
+	if !h.server.lastActivity.Equal(old) {
+		t.Fatal("heartbeat changed idle activity")
+	}
+}
+
+func TestSessionReportsTabTimeout(t *testing.T) {
+	h := newHarness(t)
+	var session struct {
+		TabTimeout *int64 `json:"tab_timeout_seconds"`
+	}
+	h.get("/api/session", &session)
+	if session.TabTimeout == nil || *session.TabTimeout != 0 {
+		t.Fatalf("unset tab timeout: %v", session.TabTimeout)
+	}
+	h.server.config.TabTimeout = 2 * time.Minute
+	h.get("/api/session", &session)
+	if *session.TabTimeout != 120 {
+		t.Fatalf("tab timeout: %d", *session.TabTimeout)
+	}
+}
+

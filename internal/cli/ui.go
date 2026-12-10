@@ -24,7 +24,7 @@ func openBrowser(url string) error { return exec.Command("open", url).Run() }
 func (a *App) uiCmd() *cobra.Command {
 	var port int
 	var noOpen bool
-	var idle time.Duration
+	var idle, tabTimeout time.Duration
 	var shareTunnel string
 	cmd := &cobra.Command{Use: "ui", Short: "Open the local web UI", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		if port < 0 || port > 65535 {
@@ -32,6 +32,9 @@ func (a *App) uiCmd() *cobra.Command {
 		}
 		if idle < 0 {
 			return fmt.Errorf("idle-timeout must not be negative")
+		}
+		if tabTimeout < 0 {
+			return fmt.Errorf("tab-timeout must not be negative")
 		}
 		clearAfter := 45 * time.Second
 		if raw := a.Getenv(EnvClipTime); raw != "" {
@@ -68,7 +71,7 @@ func (a *App) uiCmd() *cobra.Command {
 		if shareTunnel == "none" {
 			transport = "none"
 		}
-		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, LookupEnv: a.lookupEnv, Shares: shares, ShareTunnel: transport, VaultMutex: vaultMu, Receiver: oneshot.Receiver{AllowLoopback: shareTunnel == "none" || a.Getenv("MAC_SECRETS_ALLOW_LOCAL_SHARE") == "1"}}, "http://"+listener.Addr().String())
+		server, err := web.New(v, web.Config{DBPath: path, Project: project, Env: env, Clipboard: a.Clipboard, LaunchClipboardClear: a.LaunchClipboardClear, ClearAfter: clearAfter, TabTimeout: tabTimeout, LookupEnv: a.lookupEnv, Shares: shares, ShareTunnel: transport, VaultMutex: vaultMu, Receiver: oneshot.Receiver{AllowLoopback: shareTunnel == "none" || a.Getenv("MAC_SECRETS_ALLOW_LOCAL_SHARE") == "1"}}, "http://"+listener.Addr().String())
 		if err != nil {
 			return err
 		}
@@ -91,6 +94,7 @@ func (a *App) uiCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the login link without opening a browser")
 	cmd.Flags().StringVar(&shareTunnel, "share-tunnel", "cloudflare", "tunnel for share links made in the UI (cloudflare or none for local links)")
 	cmd.Flags().DurationVar(&idle, "idle-timeout", 15*time.Minute, "stop after no requests for this duration (0 disables)")
+	cmd.Flags().DurationVar(&tabTimeout, "tab-timeout", 2*time.Minute, "warn, then close a browser tab left untouched for this duration (0 disables)")
 	return cmd
 }
 

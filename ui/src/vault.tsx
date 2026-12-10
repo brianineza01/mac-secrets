@@ -1,12 +1,17 @@
 import { toast } from '@ui-sdk/react/toast'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, ApiError, onRead, setCsrf, type Env, type Project, type Selection, type SessionInfo, type Status } from './api'
+import { api, ApiError, onRead, requestsInFlight, setCsrf, type Env, type Project, type Selection, type SessionInfo, type Status } from './api'
 import { ClockContext } from './clock'
 import { formatUntil, lockState, pathOf, untilOf, type LockState } from './locks'
 import { parseRoute, routeHref, sameRoute, type Route, type View } from './route'
+import { TAB_TIMEOUT_MS, WARNING_MS, watchInactivity } from './inactivity'
+import { watchSession } from './session'
 
 export type { Route, View }
 
+
+// Why the page stopped: the UI server is gone, or nobody used the tab for a while.
+export type Ended = '' | 'stopped' | 'inactive'
 
 export type Creating = { kind: 'project' } | { kind: 'env'; project: string } | null
 
@@ -20,6 +25,7 @@ export type Revealed = RevealOptions & { title: string; text: string; id: number
 type VaultState = {
   ready: boolean
   fatal: string
+  ended: Ended
   projects: Project[]
   status: Status | null
   selection: Selection
@@ -59,6 +65,8 @@ function existing(projects: Project[], wanted: Selection): Selection {
 export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false)
   const [fatal, setFatal] = useState('')
+  const [ended, setEnded] = useState<Ended>('')
+  const [tabTimeout, setTabTimeout] = useState(0)
   const [projects, setProjects] = useState<Project[]>([])
   const [status, setStatus] = useState<Status | null>(null)
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash))
@@ -148,15 +156,15 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     return true
   }, [])
 
-  const navigate = useCallback((next: Route, { replace = false } = {}) => {
+  // Browsers only let a page close a tab whose history holds one entry, so navigation replaces the
+  // address instead of adding to it; that way the tab can close itself when the session ends.
+  const navigate = useCallback((next: Route) => {
     const current = routeRef.current
     if (!sameRoute(next, current)) hide()
     routeRef.current = next
     setRoute((prev) => (sameRoute(prev, next) ? prev : next))
     const href = routeHref(next)
-    if (window.location.hash === href) return
-    if (replace) window.history.replaceState(null, '', href)
-    else window.history.pushState(null, '', href)
+    if (window.location.hash !== href) window.history.replaceState(null, '', href)
   }, [hide])
 
   // A launch with -p/-e opens there when the address names no project; the saved CLI context is never used.
@@ -166,7 +174,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     const current = routeRef.current
     const wanted = prefer ?? (current.project || launchApplied.current ? current : st.selection)
     launchApplied.current = true
-    navigate({ view: current.view, ...existing(ps, wanted) }, { replace: !prefer })
+    navigate({ view: current.view, ...existing(ps, wanted) })
   }, [loadProjects, navigate])
 
   const select = useCallback((next: Selection) => navigate({ ...routeRef.current, ...next }), [navigate])
@@ -174,18 +182,85 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const hrefFor = useCallback((next: Partial<Route>) => routeHref({ ...route, ...next }), [route])
 
   useEffect(() => {
-    const onAddress = () => {
-      const next = parseRoute(window.location.hash)
-      const valid = { view: next.view, ...existing(projectsRef.current, next) }
-      navigate(valid, { replace: true })
+    const go = (hash: string) => {
+      const next = parseRoute(hash)
+      navigate({ view: next.view, ...existing(projectsRef.current, next) })
+    }
+    const onAddress = () => go(window.location.hash)
+    // A plain click on an in-app link would add a history entry, so it navigates in place instead.
+    const onClick = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+      const link = event.target instanceof Element ? event.target.closest('a[href^="#"]') : null
+      if (!link || link.hasAttribute('target') || link.hasAttribute('download')) return
+      event.preventDefault()
+      go(link.getAttribute('href') ?? '')
     }
     window.addEventListener('hashchange', onAddress)
     window.addEventListener('popstate', onAddress)
+    document.addEventListener('click', onClick)
     return () => {
       window.removeEventListener('hashchange', onAddress)
       window.removeEventListener('popstate', onAddress)
+      document.removeEventListener('click', onClick)
     }
   }, [navigate])
+
+  // Drop everything on screen, including the vault's names, before the tab closes. window.close() is refused
+  // for a tab with more than one history entry; the ended screen covers that, with the context cleared
+  // from the address.
+  const end = useCallback((reason: Exclude<Ended, ''>) => {
+    hide()
+    toast.dismiss()
+    setProjects([])
+    setStatus(null)
+    setEnded((current) => current || reason)
+    window.history.replaceState(null, '', '/')
+  }, [hide])
+
+  // Closing waits for the cleared screen to render, so nothing from the vault is on the page as it goes.
+  useEffect(() => {
+    if (ended) window.close()
+  }, [ended])
+
+  useEffect(() => {
+    if (ended) return
+    const watch = watchSession({ onEnded: () => end('stopped') })
+    const wake = () => {
+      if (!document.hidden) watch.now()
+    }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('focus', wake)
+    return () => {
+      watch.stop()
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('focus', wake)
+    }
+  }, [ended, end])
+
+  useEffect(() => {
+    if (ended || !tabTimeout) return
+    const id = 'inactivity'
+    const watch = watchInactivity({
+      timeoutMs: tabTimeout,
+      warningMs: WARNING_MS,
+      busy: () => requestsInFlight() > 0,
+      onWarn: (closesAt) => {
+        const seconds = Math.max(1, Math.round((closesAt - Date.now()) / 1000))
+        toast.warning("It looks like you're no longer using this page.", {
+          id,
+          duration: Infinity,
+          priority: 'assertive',
+          description: `This page will automatically close in ${seconds} seconds. Move the pointer or press a key to keep it open.`,
+        })
+      },
+      onResume: () => toast.dismiss(id),
+      onExpire: () => end('inactive'),
+    })
+    return () => {
+      watch.stop()
+      toast.dismiss(id)
+    }
+  }, [ended, tabTimeout, end])
 
   useEffect(() => {
     let live = true
@@ -195,6 +270,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
         setCsrf(session.csrf_token)
         setClearAfter(session.clear_after)
         setShareTunnel(session.share_tunnel || 'cloudflared')
+        setTabTimeout((session.tab_timeout_seconds ?? TAB_TIMEOUT_MS / 1000) * 1000)
         await refresh()
       } catch (error) {
         if (live) setFatal(error instanceof Error ? error.message : String(error))
@@ -254,10 +330,10 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo(
     () => ({
-      ready, fatal, projects, status, selection, view, clearAfter, shareTunnel, revealed, currentEnv, currentProject, creating,
+      ready, fatal, ended, projects, status, selection, view, clearAfter, shareTunnel, revealed, currentEnv, currentProject, creating,
       setClearAfter, select, setView, hrefFor, setCreating, refresh, syncLocks, reveal, hide,
     }),
-    [ready, fatal, projects, status, selection, view, clearAfter, shareTunnel, revealed, currentEnv, currentProject, creating, select, setView, hrefFor, refresh, syncLocks, reveal, hide],
+    [ready, fatal, ended, projects, status, selection, view, clearAfter, shareTunnel, revealed, currentEnv, currentProject, creating, select, setView, hrefFor, refresh, syncLocks, reveal, hide],
   )
   return (
     <VaultContext value={value}>
