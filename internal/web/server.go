@@ -36,7 +36,6 @@ import (
 var assets embed.FS
 
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-const cookieName = "mac-secrets-session"
 const bodyLimit = 1 << 20
 const importLimit = 5 << 20
 
@@ -77,6 +76,10 @@ type Server struct {
 	activityMu              sync.Mutex
 	active                  int
 	lastActivity            time.Time
+	// cookie names the session cookie. Browsers share cookies across ports, so
+	// it carries the port: logging in to a second UI must not replace this
+	// UI's session.
+	cookie string
 }
 
 func randomToken() (string, error) {
@@ -116,7 +119,7 @@ func New(v *vault.Vault, config Config, origin string) (*Server, error) {
 	if config.ShareTunnel == "" {
 		config.ShareTunnel = "cloudflared"
 	}
-	return &Server{vaultMu: config.VaultMutex, receiveSlots: make(chan struct{}, 4), vault: v, config: config, origin: origin, host: u.Host, localhost: net.JoinHostPort("localhost", u.Port()), token: token, session: session, csrf: csrf, lastActivity: time.Now()}, nil
+	return &Server{vaultMu: config.VaultMutex, receiveSlots: make(chan struct{}, 4), vault: v, config: config, origin: origin, cookie: "mac-secrets-session-" + u.Port(), host: u.Host, localhost: net.JoinHostPort("localhost", u.Port()), token: token, session: session, csrf: csrf, lastActivity: time.Now()}, nil
 }
 
 func (s *Server) LoginURL() string { return s.origin + "/login?token=" + s.token }
@@ -161,11 +164,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 401, "invalid or already used login link; restart mac-secrets ui for a new link")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: s.cookie, Value: s.session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	cookie, err := r.Cookie(cookieName)
+	cookie, err := r.Cookie(s.cookie)
 	s.sessionMu.Lock()
 	valid := err == nil && s.loginUsed && equal(cookie.Value, s.session)
 	s.sessionMu.Unlock()

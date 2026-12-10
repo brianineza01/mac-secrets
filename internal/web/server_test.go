@@ -117,7 +117,7 @@ func TestLoginAndSession(t *testing.T) {
 	if err != nil || len(raw) != 32 {
 		t.Fatalf("token entropy: %d %v", len(raw), err)
 	}
-	if h.cookie.Name != cookieName || !h.cookie.HttpOnly || h.cookie.SameSite != http.SameSiteStrictMode || h.cookie.Path != "/" || h.cookie.Secure {
+	if h.cookie.Name != "mac-secrets-session-8123" || !h.cookie.HttpOnly || h.cookie.SameSite != http.SameSiteStrictMode || h.cookie.Path != "/" || h.cookie.Secure {
 		t.Fatalf("cookie flags: %+v", h.cookie)
 	}
 	for _, path := range []string{h.server.LoginURL(), "/login?token=wrong", "/login"} {
@@ -145,7 +145,7 @@ func TestLoginAndSession(t *testing.T) {
 	// Even knowing the generated cookie before login is insufficient.
 	s2, _ := New(h.v, h.server.config, h.server.origin)
 	h.server = s2
-	h.cookie = &http.Cookie{Name: cookieName, Value: s2.session}
+	h.cookie = &http.Cookie{Name: s2.cookie, Value: s2.session}
 	if got := h.request("GET", "/api/session", "", true, nil); got.Code != 401 {
 		t.Fatal("pre-login cookie accepted")
 	}
@@ -162,11 +162,11 @@ func TestSecurityBoundary(t *testing.T) {
 			t.Fatal("missing login instructions")
 		}
 	}
-	h.cookie = &http.Cookie{Name: cookieName, Value: "wrong"}
+	h.cookie = &http.Cookie{Name: h.server.cookie, Value: "wrong"}
 	if res := h.request("GET", "/api/status", "", true, nil); res.Code != 401 {
 		t.Fatal("wrong cookie accepted")
 	}
-	h.cookie = &http.Cookie{Name: cookieName, Value: h.server.session}
+	h.cookie = &http.Cookie{Name: h.server.cookie, Value: h.server.session}
 	for _, host := range []string{"evil.test:8123", "127.0.0.1:8124", "127.0.0.1", "localhost", "LOCALHOST:8123", "127.0.0.1:08123", "localhost:8123.evil"} {
 		if res := h.request("GET", "/api/status", "", true, map[string]string{"Host": host}); res.Code != 421 {
 			t.Errorf("host %q: %d", host, res.Code)
@@ -768,3 +768,39 @@ func TestSessionReportsTabTimeout(t *testing.T) {
 	}
 }
 
+// Browsers send every 127.0.0.1 cookie to every port, so two UIs running at
+// once must keep separate sessions.
+func TestSessionCookiesOfTwoUIsDoNotCollide(t *testing.T) {
+	a := newHarness(t)
+	b, err := New(a.v, a.server.config, "http://127.0.0.1:8124")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", b.LoginURL(), nil)
+	r.Host = b.host
+	res := httptest.NewRecorder()
+	b.ServeHTTP(res, r)
+	bCookie := res.Result().Cookies()[0]
+	if bCookie.Name == a.cookie.Name {
+		t.Fatalf("both UIs use cookie %q", bCookie.Name)
+	}
+	for _, s := range []*Server{a.server, b} {
+		r := httptest.NewRequest("GET", "/api/heartbeat", nil)
+		r.Host = s.host
+		r.AddCookie(a.cookie)
+		r.AddCookie(bCookie)
+		res := httptest.NewRecorder()
+		s.ServeHTTP(res, r)
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s with both cookies: %d", s.origin, res.Code)
+		}
+	}
+	r = httptest.NewRequest("GET", "/api/heartbeat", nil)
+	r.Host = b.host
+	r.AddCookie(&http.Cookie{Name: b.cookie, Value: a.server.session})
+	res = httptest.NewRecorder()
+	b.ServeHTTP(res, r)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("another UI's session accepted: %d", res.Code)
+	}
+}
