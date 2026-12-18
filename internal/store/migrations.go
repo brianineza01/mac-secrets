@@ -117,6 +117,48 @@ CREATE INDEX events_invocation ON events (invocation_id);
 `,
 	// 4: sync between Macs (see sync.go)
 	syncMigration,
+	// 5: AWS IAM Identity Center (SSO) bindings and strictly device-local token/STS caches
+	`
+-- Non-secret per-environment AWS SSO binding metadata (device-local for now;
+-- no sync triggers are attached so rotating tokens and bindings stay cleanly
+-- isolated from R2 sync records).
+CREATE TABLE aws_sso_bindings (
+	environment_id INTEGER PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
+	session_name   TEXT NOT NULL,
+	start_url      TEXT NOT NULL DEFAULT '',
+	sso_region     TEXT NOT NULL DEFAULT '',
+	account_id     TEXT NOT NULL,
+	role_name      TEXT NOT NULL,
+	region         TEXT NOT NULL,
+	created_at     TEXT NOT NULL,
+	updated_at     TEXT NOT NULL
+);
+CREATE INDEX aws_sso_bindings_session ON aws_sso_bindings(session_name);
+
+-- Strictly device-local: NEVER sync across Macs (holds encrypted OIDC client
+-- credentials and rotating OAuth refresh tokens).
+CREATE TABLE local_aws_sso_sessions (
+	session_name             TEXT PRIMARY KEY,
+	start_url                TEXT NOT NULL,
+	sso_region               TEXT NOT NULL,
+	client_secret_expires_at TEXT NOT NULL,
+	access_expires_at        TEXT NOT NULL,
+	ciphertext               BLOB NOT NULL,
+	updated_at               TEXT NOT NULL
+);
+
+-- Strictly device-local: NEVER sync across Macs (holds encrypted short-lived
+-- STS credentials per session/account/role).
+CREATE TABLE local_aws_sso_sts_cache (
+	session_name TEXT NOT NULL,
+	account_id   TEXT NOT NULL,
+	role_name    TEXT NOT NULL,
+	expires_at   TEXT NOT NULL,
+	ciphertext   BLOB NOT NULL,
+	updated_at   TEXT NOT NULL,
+	PRIMARY KEY (session_name, account_id, role_name)
+);
+`,
 }
 
 // syncMigration adds the sync bookkeeping. Projects, environments and

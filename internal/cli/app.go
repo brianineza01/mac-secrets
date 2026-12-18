@@ -3,6 +3,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/awssso"
 	"github.com/brianineza/mac-secrets/internal/clipboard"
 	"github.com/brianineza/mac-secrets/internal/keychain"
 	"github.com/brianineza/mac-secrets/internal/oneshot"
@@ -69,6 +71,9 @@ type App struct {
 	Agent      AgentManager
 	DeviceName func() string
 	lines      *bufio.Reader // stdin read line by line
+
+	AWSSSOClients awssso.ClientFactory
+	AWSSSOSleep   func(ctx context.Context, d time.Duration) error
 
 	// flags
 	dbPath  string
@@ -147,7 +152,14 @@ func (a *App) Vault() (*vault.Vault, error) {
 	if a.audit != nil {
 		s.SetAudit(a.audit)
 	}
-	a.vault = &vault.Vault{Store: s, Keys: a.Keys, Auth: a.Auth, Service: a.Getenv(EnvService)}
+	a.vault = &vault.Vault{
+		Store:         s,
+		Keys:          a.Keys,
+		Auth:          a.Auth,
+		Service:       a.Getenv(EnvService),
+		AWSSSOClients: a.AWSSSOClients,
+		AWSSSOSleep:   a.AWSSSOSleep,
+	}
 	return a.vault, nil
 }
 

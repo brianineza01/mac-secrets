@@ -3,6 +3,7 @@
 package vault
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -10,8 +11,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/awssso"
 	"github.com/brianineza/mac-secrets/internal/crypto"
 	"github.com/brianineza/mac-secrets/internal/keychain"
 	"github.com/brianineza/mac-secrets/internal/store"
@@ -25,10 +28,12 @@ const keyCheckPlaintext = "mac-secrets key check"
 var keyCheckAAD = []byte("mac-secrets:key-check")
 
 type Vault struct {
-	Store   *store.Store
-	Keys    keychain.Store
-	Auth    auth.Authenticator
-	Service string // Keychain service; DefaultService when empty
+	Store         *store.Store
+	Keys          keychain.Store
+	Auth          auth.Authenticator
+	Service       string // Keychain service; DefaultService when empty
+	AWSSSOClients awssso.ClientFactory
+	AWSSSOSleep   func(ctx context.Context, d time.Duration) error
 }
 
 func (v *Vault) service() string {

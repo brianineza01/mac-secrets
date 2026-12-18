@@ -410,5 +410,8 @@ func (a *App) printActive(tw io.Writer, v *vault.Vault, env store.Env) error {
 		unlocked = until.Local().Format(time.RFC3339)
 	}
 	fmt.Fprintf(tw, "Unlocked until:\t%s\n", unlocked)
+	if b, err := v.Store.GetAWSSSOBinding(env); err == nil {
+		fmt.Fprintf(tw, "AWS SSO:\t%s (account %s, role %s, region %s)\n", b.SessionName, b.AccountID, b.RoleName, b.Region)
+	}
 	return nil
 }

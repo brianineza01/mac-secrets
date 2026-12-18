@@ -40,6 +40,10 @@ const (
 	ActionShareClaim    = "share.claim"
 	ActionShareClose    = "share.close"
 	ActionAuthDenied    = "auth.denied"
+	ActionAWSSSOLogin   = "aws_sso.login"
+	ActionAWSSSOBind    = "aws_sso.bind"
+	ActionAWSSSOUnbind  = "aws_sso.unbind"
+	ActionAWSSSOAccess  = "aws_sso.access"
 )
 
 // NormalizeAction expands a short action name from a filter: "unlock",
@@ -129,8 +133,9 @@ type Event struct {
 }
 
 type Store struct {
-	db  *sql.DB
-	Now func() time.Time
+	db   *sql.DB
+	path string
+	Now  func() time.Time
 
 	auditMu      sync.Mutex
 	audit        *Audit
@@ -203,7 +208,7 @@ func openDB(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, Now: time.Now}
+	s := &Store{db: db, path: path, Now: time.Now}
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open %s: %w", path, err)
@@ -226,6 +231,9 @@ func isSQLiteBusy(err error) bool {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// Path returns the absolute path of the SQLite database file.
+func (s *Store) Path() string { return s.path }
 
 func (s *Store) now() string { return formatTime(s.Now()) }
 

@@ -109,6 +109,36 @@ mac-secrets -p myapp/dev show NPM_TOKEN | docker login -u me --password-stdin
 `shell`, `inject` and `eject` are for the user's interactive terminal; don't
 use them from an agent.
 
+## AWS SSO (zero `~/.aws` files on disk)
+
+Environments can be bound to an AWS IAM Identity Center (SSO) session, account
+and role. When bound, `mac-secrets -p <proj> -e <env> run -- <cmd>` enforces
+the environment's unlock policy, automatically vends or refreshes short-lived
+STS credentials under a per-session local lock, and injects
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`AWS_REGION`, and `AWS_SDK_LOAD_CONFIG=0` directly into `<cmd>` with no
+`~/.aws/config`, `~/.aws/credentials`, or `~/.aws/sso/cache` files.
+
+```sh
+# Check binding, local session and STS cache state (never prompts)
+mac-secrets -p myapp/prod aws-sso status
+mac-secrets aws-sso status --all
+
+# Run AWS commands using the bound role
+mac-secrets -p myapp/prod run -- aws sts get-caller-identity
+
+# Setup / re-authentication (user runs in browser)
+mac-secrets aws-sso login <session> --start-url <url> --region <sso-region>
+mac-secrets -p myapp/prod aws-sso bind --session <session> --account <12-digit-id> --role <role> --region <region>
+mac-secrets -p myapp/prod aws-sso unbind
+```
+
+If `run` exits with `AWS SSO session "<session>" expired. Run: mac-secrets aws-sso login <session>`,
+ask the user to re-authenticate in their browser rather than retrying in a loop.
+
+- **Existing static `AWS_*` keys:** When an environment is bound to AWS SSO, `run` strips shadowed static and ambient `AWS_*` credential/profile/region vars (before `--tf`/`--prefix` expansion) so stale static keys never leak alongside fresh STS credentials. `aws-sso bind` prints any shadowed keys and the `rm` command to clean them up. When layering `-e`, a later environment with explicit static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` overrides an earlier AWS SSO binding.
+- **Multi-Mac sync:** AWS SSO sessions, STS caches, and bindings stay strictly per Mac (never uploaded to R2 so rotating OAuth refresh tokens never collide); log in and bind on each Mac separately.
+
 ## Receive and share
 
 Use `receive <link>` when the user gives you a share link. Pipe the value

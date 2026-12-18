@@ -20,6 +20,7 @@ var auditedFlags = map[string]bool{
 	"key": true, "charset": true, "action": true, "unlock": true, "for": true, "environment": true,
 	"as": true, "tunnel": true, "share-tunnel": true,
 	"name": true, "keep": true, "account": true, "bucket": true, "endpoint": true,
+	"start-url": true, "region": true, "session": true, "role": true, "sso-region": true,
 }
 
 // redactedFlags are string flags deliberately recorded without their value.
