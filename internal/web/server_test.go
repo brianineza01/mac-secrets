@@ -299,7 +299,10 @@ func TestBodyLimitsAndJSON(t *testing.T) {
 
 // snapshot includes ciphertext, metadata, contexts and audit history, so a
 // canceled auth cannot quietly modify any of them.
-func (h *harness) snapshot() string {
+func (h *harness) snapshot() string { return h.snapshotExcept("") }
+
+// snapshotExcept is snapshot without events of one action.
+func (h *harness) snapshotExcept(action string) string {
 	h.t.Helper()
 	projects, err := h.v.Store.ListProjects()
 	if err != nil {
@@ -317,9 +320,15 @@ func (h *harness) snapshot() string {
 		}
 		values[e.Path()] = secrets
 	}
-	events, err := h.v.Store.ListEvents(store.EventFilter{})
+	all, err := h.v.Store.ListEvents(store.EventFilter{})
 	if err != nil {
 		h.t.Fatal(err)
+	}
+	events := []store.Event{}
+	for _, e := range all {
+		if e.Action != action {
+			events = append(events, e)
+		}
 	}
 	cur, err := h.v.Current()
 	if err != nil {
@@ -351,7 +360,7 @@ func TestSensitiveEndpointsPromptOnceAndRefusalChangesNothing(t *testing.T) {
 			h := newHarness(t)
 			h.add("A", "sentinel-secret-12345")
 			h.add("B", "second-secret-value")
-			before := h.snapshot()
+			before := h.snapshotExcept(store.ActionAuthDenied)
 			h.auth.Err = auth.ErrCanceled
 			rejected := h.request(test.method, test.path, test.body, true, nil)
 			if rejected.Code != 403 || strings.TrimSpace(rejected.Body.String()) != `{"error":"authentication canceled"}` {
@@ -360,8 +369,17 @@ func TestSensitiveEndpointsPromptOnceAndRefusalChangesNothing(t *testing.T) {
 			if len(h.auth.Reasons) != 1 {
 				t.Fatalf("refused prompts: %v", h.auth.Reasons)
 			}
-			if h.snapshot() != before {
+			if h.snapshotExcept(store.ActionAuthDenied) != before {
 				t.Fatal("refused authentication changed vault or audit")
+			}
+			// The refusal itself is recorded, with the request that caused it.
+			denied, err := h.v.Store.ListEvents(store.EventFilter{Actions: []string{store.ActionAuthDenied}})
+			if err != nil || len(denied) != 1 {
+				t.Fatalf("denied events %+v %v", denied, err)
+			}
+			if inv := denied[0].Invocation; denied[0].Auth != "denied" || inv == nil || inv.Channel != "web" ||
+				inv.Endpoint != test.method+" "+test.path || inv.WebSession == "" {
+				t.Fatalf("denied event %+v invocation %+v", denied[0], inv)
 			}
 			if h.clipboard != nil || h.clears != 0 {
 				t.Fatal("refused authentication wrote clipboard")

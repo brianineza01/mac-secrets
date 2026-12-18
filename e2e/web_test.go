@@ -457,7 +457,7 @@ func TestJWebUI(t *testing.T) {
 	h.step("deny_mode_changes_nothing", func(t *testing.T) {
 		snapshot := func() string {
 			var b strings.Builder
-			for _, args := range [][]string{{"history", "--all", "-n", "0"}, {"ls", "--long"}, {"-e", "timed", "ls", "--long"}, {"env", "policy"}, {"-e", "timed", "env", "policy"}, {"-e", "timed", "status"}} {
+			for _, args := range [][]string{{"history", "--all", "-n", "0", "--action", stateActions}, {"ls", "--long"}, {"-e", "timed", "ls", "--long"}, {"env", "policy"}, {"-e", "timed", "env", "policy"}, {"-e", "timed", "status"}} {
 				b.WriteString(h.check("", 0, "", args...))
 			}
 			return b.String()

@@ -448,8 +448,14 @@ func TestMutationAuthentication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(events, nextEvents) {
+			// The only new event is the refused prompt itself.
+			if !reflect.DeepEqual(before, after) || len(nextEvents) != len(events)+1 || !reflect.DeepEqual(events, nextEvents[:len(events)]) {
 				t.Fatal("canceled operation changed data or events")
+			}
+			denied := nextEvents[len(events)]
+			if denied.Action != store.ActionAuthDenied || denied.Auth != "denied" || denied.Project != e.Project ||
+				denied.Detail != a.Reasons[0]+": "+auth.ErrCanceled.Error() {
+				t.Fatalf("denied event %+v", denied)
 			}
 			a.Err = nil
 			a.Reasons = nil

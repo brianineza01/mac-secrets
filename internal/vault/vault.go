@@ -39,9 +39,29 @@ func (v *Vault) service() string {
 }
 
 // aad binds a ciphertext to the environment and name it was stored under, so
-// rows can't be swapped around in the database undetected.
+// rows can't be swapped around in the database undetected. Version 2 names
+// the environment by project and name (neither can contain "/" or "|"), which
+// is the same on every Mac that syncs this vault.
 func aad(env store.Env, name string) []byte {
+	return fmt.Appendf(nil, "mac-secrets:v2|env:%s/%s|key:%s", env.Project, env.Name, name)
+}
+
+// aadV1 bound values to the local environment row id. Values sealed before
+// sync existed still open with it until UpgradeCiphertexts reseals them.
+func aadV1(env store.Env, name string) []byte {
 	return fmt.Appendf(nil, "mac-secrets:v1|env:%d|key:%s", env.ID, name)
+}
+
+// openValue opens a stored value sealed with either binding.
+func openValue(key []byte, env store.Env, name string, ct []byte) ([]byte, error) {
+	pt, err := crypto.Open(key, ct, aad(env, name))
+	if err == nil {
+		return pt, nil
+	}
+	if pt, err1 := crypto.Open(key, ct, aadV1(env, name)); err1 == nil {
+		return pt, nil
+	}
+	return nil, err
 }
 
 // ---- master key ----
@@ -68,6 +88,9 @@ func (v *Vault) masterKey(create bool) ([]byte, error) {
 	}
 	raw, err := v.Keys.Get(v.service(), id)
 	if errors.Is(err, keychain.ErrNotFound) {
+		if on, _ := v.Store.SyncEnabled(); on {
+			return nil, fmt.Errorf("the master key isn't on this Mac yet: run \"mac-secrets key export\" on the Mac you synced with, then \"mac-secrets key import\" here")
+		}
 		return nil, fmt.Errorf("master key %q is missing from the Keychain (service %q); secrets in this database cannot be decrypted", id, v.service())
 	}
 	if err != nil {
@@ -133,6 +156,21 @@ func (v *Vault) Init() (id string, created bool, err error) {
 	}
 	id, err = v.KeyID()
 	return id, before == "", err
+}
+
+// authenticate shows the owner prompt. A refusal is recorded as auth.denied
+// against project and env (either may be empty when the prompt covers
+// several). After success the events written until release is called are
+// marked as authenticated by the prompt.
+func (v *Vault) authenticate(project, env, reason string) (release func(), err error) {
+	if err := v.Auth.Authenticate(reason); err != nil {
+		if lerr := v.Store.LogAuthDenied(project, env, reason+": "+err.Error()); lerr != nil {
+			return nil, errors.Join(err, fmt.Errorf("record the refused prompt: %w", lerr))
+		}
+		return nil, err
+	}
+	v.Store.SetEventAuth("prompt")
+	return func() { v.Store.SetEventAuth("") }, nil
 }
 
 // ---- context ----
@@ -279,9 +317,11 @@ func (v *Vault) Update(env store.Env, name string, value []byte, opt Options) er
 	if _, err := v.Store.GetSecret(env, name); err != nil {
 		return err
 	}
-	if err := v.Auth.Authenticate(fmt.Sprintf("update secret %q in %s", name, env.Path())); err != nil {
+	release, err := v.authenticate(env.Project, env.Name, fmt.Sprintf("update secret %q in %s", name, env.Path()))
+	if err != nil {
 		return err
 	}
+	defer release()
 	ct, hint, err := v.seal(env, name, value, opt)
 	if err != nil {
 		return err
@@ -318,9 +358,11 @@ func (v *Vault) Remove(env store.Env, names ...string) error {
 	if len(names) == 1 {
 		reason = fmt.Sprintf("remove secret %q from %s", names[0], env.Path())
 	}
-	if err := v.Auth.Authenticate(reason); err != nil {
+	release, err := v.authenticate(env.Project, env.Name, reason)
+	if err != nil {
 		return err
 	}
+	defer release()
 	return v.Store.RemoveSecrets(env, names...)
 }
 
@@ -337,15 +379,17 @@ func (v *Vault) Rename(env store.Env, old, new string) error {
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	if err := v.Auth.Authenticate(fmt.Sprintf("rename secret %q to %q in %s", old, new, env.Path())); err != nil {
+	release, err := v.authenticate(env.Project, env.Name, fmt.Sprintf("rename secret %q to %q in %s", old, new, env.Path()))
+	if err != nil {
 		return err
 	}
+	defer release()
 	key, err := v.masterKey(false)
 	if err != nil {
 		return err
 	}
 	return v.Store.RenameSecret(env, old, new, func(ct []byte) ([]byte, error) {
-		pt, err := crypto.Open(key, ct, aad(env, old))
+		pt, err := openValue(key, env, old, ct)
 		if err != nil {
 			return nil, err
 		}
@@ -360,9 +404,11 @@ func (v *Vault) RemoveEnv(project, name string) error {
 		return err
 	}
 	if e.SecretCount > 0 {
-		if err := v.Auth.Authenticate(fmt.Sprintf("remove environment %s and its %d secrets", e.Path(), e.SecretCount)); err != nil {
+		release, err := v.authenticate(e.Project, e.Name, fmt.Sprintf("remove environment %s and its %d secrets", e.Path(), e.SecretCount))
+		if err != nil {
 			return err
 		}
+		defer release()
 	}
 	if err := v.Store.DeleteEnvChecked(e); err != nil {
 		return err
@@ -384,9 +430,11 @@ func (v *Vault) RemoveProject(name string) error {
 		n += e.SecretCount
 	}
 	if n > 0 {
-		if err := v.Auth.Authenticate(fmt.Sprintf("remove project %s and its %d secrets", name, n)); err != nil {
+		release, err := v.authenticate(name, "", fmt.Sprintf("remove project %s and its %d secrets", name, n))
+		if err != nil {
 			return err
 		}
+		defer release()
 	}
 	if err := v.Store.DeleteProjectChecked(p, n); err != nil {
 		return err
@@ -521,9 +569,16 @@ func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, for
 		reason = "share all secrets from " + planPaths(plans)
 	}
 	if reason != "" {
-		if err := v.Auth.Authenticate(reason); err != nil {
+		var project, name string
+		if active := activePlans(plans); len(active) == 1 {
+			project, name = active[0].env.Project, active[0].env.Name
+		}
+		// RecordReveal marks each reveal itself; no release needed.
+		release, err := v.authenticate(project, name, reason)
+		if err != nil {
 			return nil, err
 		}
+		release()
 	}
 	out := make([]Revealed, len(plans))
 	for i, p := range plans {
@@ -534,7 +589,7 @@ func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, for
 			}
 		}
 		for _, s := range p.secrets {
-			pt, err := crypto.Open(key, s.Ciphertext, aad(p.env, s.Name))
+			pt, err := openValue(key, p.env, s.Name, s.Ciphertext)
 			if err != nil {
 				return nil, fmt.Errorf("secret %q in %s: %w", s.Name, p.env.Path(), err)
 			}
@@ -555,6 +610,17 @@ func (v *Vault) revealMany(envs []store.Env, names []string, purpose string, for
 		}
 	}
 	return out, nil
+}
+
+// activePlans are the plans that reveal at least one secret.
+func activePlans(plans []revealPlan) []revealPlan {
+	var out []revealPlan
+	for _, p := range plans {
+		if len(p.secrets) > 0 {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func planPaths(plans []revealPlan) string {
@@ -713,9 +779,11 @@ func (v *Vault) Import(env store.Env, entries []ImportEntry, opt ImportOptions) 
 		if n == 1 {
 			noun = "secret"
 		}
-		if err := v.Auth.Authenticate(fmt.Sprintf("overwrite %d %s in %s", n, noun, env.Path())); err != nil {
+		release, err := v.authenticate(env.Project, env.Name, fmt.Sprintf("overwrite %d %s in %s", n, noun, env.Path()))
+		if err != nil {
 			return ImportResult{}, err
 		}
+		defer release()
 	}
 
 	key, err := v.masterKey(true)

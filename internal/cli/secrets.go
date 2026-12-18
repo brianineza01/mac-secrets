@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"text/tabwriter"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/brianineza/mac-secrets/internal/audit"
 	"github.com/brianineza/mac-secrets/internal/crypto"
 	"github.com/brianineza/mac-secrets/internal/dotenv"
 	"github.com/brianineza/mac-secrets/internal/store"
@@ -172,6 +174,7 @@ func (a *App) showCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: a.completeFirstSecret,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			a.updateAudit(func(au *store.Audit) { au.Output = a.stdoutTarget() })
 			val, err := a.reveal(args[0], "show")
 			if err != nil {
 				return err
@@ -203,6 +206,12 @@ func (a *App) cpCmd() *cobra.Command {
 			if duration < 0 {
 				return fmt.Errorf("clear-after must not be negative")
 			}
+			a.updateAudit(func(au *store.Audit) {
+				au.Output = "clipboard"
+				if duration > 0 {
+					au.Output += " (cleared after " + duration.String() + ")"
+				}
+			})
 			val, err := a.reveal(args[0], "copy")
 			if err != nil {
 				return err
@@ -339,7 +348,7 @@ names, one per line, like ks. Use --long or --short to force either form.`,
 }
 
 func (a *App) historyCmd() *cobra.Command {
-	var all bool
+	var all, verbose, asJSON bool
 	var limit int
 	var actions []string
 	cmd := &cobra.Command{
@@ -347,6 +356,12 @@ func (a *App) historyCmd() *cobra.Command {
 		Short: "Show the audit log of adds, updates, removals and reveals (no prompt)",
 		Long: `Show the append-only audit log for the selected environment, optionally
 narrowed to one key. With --all, show events for every project.
+
+Each event records who acted (macOS user), through what (cli or web, the
+command, and for run the program and its redacted arguments), the working
+directory, the calling processes, the terminal or SSH client, and where the
+plaintext went. --verbose prints that context; --json prints everything.
+Refused Touch ID / password prompts are recorded as auth.denied.
 
 Events are kept after secrets, environments or projects are removed.`,
 		Args:              cobra.MaximumNArgs(1),
@@ -377,47 +392,155 @@ Events are kept after secrets, environments or projects are removed.`,
 				f.Secret = args[0]
 			}
 			for _, act := range actions {
-				if !strings.Contains(act, ".") {
-					if act == "unlock" || act == "lock" || act == "policy" {
-						act = "env." + act
-					} else {
-						act = "secret." + act
-					}
-				}
-				f.Actions = append(f.Actions, act)
+				f.Actions = append(f.Actions, store.NormalizeAction(act))
 			}
 			f.Limit = limit
 			evs, err := v.Store.ListEvents(f)
 			if err != nil {
 				return err
 			}
+			if asJSON {
+				if evs == nil {
+					evs = []store.Event{}
+				}
+				enc := json.NewEncoder(a.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(evs)
+			}
 			if len(evs) == 0 {
 				a.note("No history")
 				return nil
 			}
+			if verbose {
+				return a.printHistoryVerbose(evs)
+			}
 			tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "TIME\tACTION\tTARGET\tDETAIL")
+			fmt.Fprintln(tw, "TIME\tACTION\tTARGET\tWHO\tVIA\tDETAIL")
 			for _, e := range evs {
-				target := e.Project
-				if e.Env != "" {
-					target += "/" + e.Env
-				}
-				if e.Secret != "" {
-					target += "/" + e.Secret
-				}
-				detail := e.Detail
-				if detail == "" {
-					detail = "-"
-				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", fmtTime(e.At), e.Action, target, detail)
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", fmtTime(e.At), e.Action, eventTarget(e), dash(eventWho(e.Invocation)), dash(eventVia(e.Invocation)), dash(e.Detail))
 			}
 			return tw.Flush()
 		},
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "show events for all projects and environments")
 	cmd.Flags().IntVarP(&limit, "limit", "n", 50, "show the N most recent events (0 = all)")
-	cmd.Flags().StringSliceVar(&actions, "action", nil, "only these actions (add, update, remove, rename, reveal, unlock, lock, policy, or full names like env.create)")
+	cmd.Flags().StringSliceVar(&actions, "action", nil, "only these actions (add, update, remove, rename, reveal, unlock, lock, policy, denied, or full names like env.create)")
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "also print who ran what, from where, and where the plaintext went")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print events and their full context as JSON")
+	cmd.MarkFlagsMutuallyExclusive("verbose", "json")
 	return cmd
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func eventTarget(e store.Event) string {
+	target := e.Project
+	if e.Env != "" {
+		target += "/" + e.Env
+	}
+	if e.Secret != "" {
+		target += "/" + e.Secret
+	}
+	return dash(target)
+}
+
+// eventWho is the macOS account that acted.
+func eventWho(inv *store.Invocation) string {
+	if inv == nil {
+		return ""
+	}
+	return inv.User
+}
+
+// eventVia is "cli run terraform" or "web POST /api/reveal".
+func eventVia(inv *store.Invocation) string {
+	if inv == nil {
+		return ""
+	}
+	via := inv.Channel
+	if inv.Channel == "web" {
+		return strings.TrimSpace(via + " " + inv.Endpoint)
+	}
+	via = strings.TrimSpace(via + " " + inv.Command)
+	if inv.ExecPath != "" {
+		via += " " + filepath.Base(inv.ExecPath)
+	}
+	return via
+}
+
+// printHistoryVerbose prints each event with its invocation's context,
+// abbreviated when the previous event came from the same invocation.
+func (a *App) printHistoryVerbose(evs []store.Event) error {
+	var b strings.Builder
+	var last int64 = -1
+	for i, e := range evs {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		fmt.Fprintf(&b, "%s  %s  %s", fmtTime(e.At), e.Action, eventTarget(e))
+		if e.Detail != "" {
+			fmt.Fprintf(&b, "  (%s)", e.Detail)
+		}
+		b.WriteString("\n")
+		line := func(label, value string) {
+			if value != "" {
+				fmt.Fprintf(&b, "  %-9s %s\n", label, value)
+			}
+		}
+		line("auth", e.Auth)
+		line("from", e.Device)
+		inv := e.Invocation
+		if inv == nil {
+			line("context", "not recorded (event predates context recording)")
+			continue
+		}
+		if inv.ID == last {
+			line("context", "same invocation as above")
+			continue
+		}
+		last = inv.ID
+		who := inv.User
+		if inv.UID != "" {
+			who += " (uid " + inv.UID + ")"
+		}
+		if inv.Host != "" {
+			who += " on " + inv.Host
+		}
+		line("who", strings.TrimSpace(who))
+		via := strings.TrimSpace(inv.Channel + " " + inv.Command)
+		if inv.Flags != "" {
+			via += " " + inv.Flags
+		}
+		line("via", via)
+		if inv.ExecPath != "" {
+			line("exec", strings.TrimSpace(inv.ExecPath+"  argv: "+strings.Join(inv.ExecArgv, " ")))
+		}
+		line("endpoint", inv.Endpoint)
+		line("browser", inv.UserAgent)
+		line("session", inv.WebSession)
+		line("input", inv.Input)
+		line("output", inv.Output)
+		line("cwd", inv.Cwd)
+		if inv.PID != 0 {
+			chain := []string{fmt.Sprintf("%d", inv.PID)}
+			for _, p := range inv.Parents {
+				chain = append(chain, fmt.Sprintf("%d %s", p.PID, p.Path))
+			}
+			line("process", strings.Join(chain, " <- "))
+		}
+		line("tty", inv.TTY)
+		line("ssh", inv.SSHClient)
+		if inv.Executable != "" || inv.Version != "" {
+			line("binary", strings.TrimSpace(inv.Executable+" "+inv.Version))
+		}
+	}
+	_, err := io.WriteString(a.Stdout, b.String())
+	return err
 }
 
 var shellIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -480,6 +603,7 @@ func (a *App) exportCmd() *cobra.Command {
 			if tf && (format == "tfvars" || format == "tfvars-json") {
 				return errors.New("--tf is for environment variables; use -f tfvars for Terraform variable files")
 			}
+			a.updateAudit(func(au *store.Audit) { au.Output = a.stdoutTarget() })
 			vals, _, err := a.revealLayered(args, "export")
 			if err != nil {
 				return err
@@ -550,6 +674,11 @@ func (a *App) runCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			a.updateAudit(func(au *store.Audit) {
+				au.ExecPath = audit.Clean(absPath(path))
+				au.ExecArgv = audit.Redact(args)
+				au.Output = "environment of the command"
+			})
 			vals, _, err := a.revealLayered(keys, "run")
 			if err != nil {
 				return err

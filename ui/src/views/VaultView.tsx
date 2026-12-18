@@ -7,6 +7,7 @@ import { lockNow, removeEnvironment, removeProject } from '../actions'
 import { api, formatDate } from '../api'
 import { AccessCell, PolicyDialog } from '../components/Access'
 import { PageHeader, Panel, Stat } from '../components/Page'
+import { SyncPanel } from '../components/SyncPanel'
 import { FingerprintIcon, FolderIcon, KeyIcon, LockIcon, PlusIcon, TerminalIcon, TrashIcon } from '../icons'
 import { pathOf } from '../locks'
 import { errorMessage, useVault } from '../vault'
@@ -37,7 +38,7 @@ export function VaultView() {
           icon={<LockIcon />}
           label="Master key"
           value={status?.master_key_present ? 'In Keychain' : 'Not created'}
-          hint={status?.master_key_present ? 'AES-256-GCM, never leaves this Mac' : 'Created on first add, or initialize now'}
+          hint={status?.master_key_present ? 'AES-256-GCM, never uploaded' : 'Created on first add, or initialize now'}
         />
         <Stat
           icon={<FingerprintIcon />}
@@ -74,6 +75,8 @@ export function VaultView() {
           </div>
         </Panel>
       </div>
+
+      <SyncPanel />
 
       <Panel
         title="Projects & environments"

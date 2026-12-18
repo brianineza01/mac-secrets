@@ -13,6 +13,11 @@ secrets manager, with:
   `deleted_at`, and every add, update, remove and reveal is written to an
   append-only history. A reveal is fail-closed: if the audit write fails,
   no plaintext is returned.
+- **Who and what, for every event**: the macOS user, `cli` or `web`, the
+  command and flags, the program `run` started and its (redacted) arguments,
+  the working directory, the calling process chain, the terminal or SSH
+  client, and where the plaintext went. Refused prompts are logged as
+  `auth.denied`. See `history -v` and `history --json`.
 
 ## Install
 
@@ -62,6 +67,7 @@ mac-secrets rm API_KEY                     # soft delete: value wiped, metadata 
 mac-secrets rename API_KEY SERVICE_KEY     # alias: mv
 mac-secrets history                        # audit log for the current environment
 mac-secrets history API_KEY --action reveal
+mac-secrets history -v --action reveal,denied  # who, which command, from where
 mac-secrets generate -l 24 -c ascii        # print a random value, store nothing
 mac-secrets import .env                    # load a dotenv file; new keys do not prompt
 mac-secrets export -f tfvars > secrets.auto.tfvars
@@ -189,6 +195,86 @@ The web UI does both too: **Share** on a secret (expiry, password, wrong
 passwords allowed, note), and **Receive a link** in the Shares view, which
 fetches and decrypts on your Mac like `receive` and saves into the current
 environment.
+
+### Syncing between Macs
+
+`sync` keeps one vault in step across Macs through a Cloudflare R2 bucket (or
+any S3-compatible storage). There are no accounts: one Mac sets it up and
+prints a connection code, and the other joins with it.
+
+```sh
+# First Mac. Create an R2 bucket and an API token with Object Read & Write on it.
+mac-secrets sync setup --account <cloudflare account id> --bucket mac-secrets-sync \
+    --access-key-id <token access key id>      # asks for the secret access key
+mac-secrets key export                          # Touch ID; prints the master key
+
+# Second Mac: paste the connection code, then the master key.
+mac-secrets sync join
+mac-secrets sync status
+```
+
+Keep both codes in a shared group in Passwords. **The connection code** holds
+the bucket, the storage token and a random sync key, which opens every name,
+hint, history entry and policy in the bucket. **The master key** opens values;
+sync never uploads it. Joining without it (press Enter at the prompt) syncs
+everything else, and values become readable after `mac-secrets key import`.
+Secrets the joining Mac already had are re-encrypted with the shared master
+key and uploaded, so the key is required then.
+
+Each Mac writes only to its own folder in the bucket: encrypted, numbered
+records, each holding the latest state of what changed and chained to the
+previous one by hash, so a missing, reordered or edited record stops sync
+instead of being applied. Records are padded to 4 KiB, and object names are
+random. A command uploads what it changed when it finishes. Read commands
+first apply the other Mac's changes, waiting at most 2 seconds, and a launchd
+agent (`sync agent install`, done by setup and join) syncs every minute.
+Commands work offline; uploads wait. Unlocks, the saved context and the
+clipboard delay stay per Mac. Unlock policies sync, and a policy synced from
+the other Mac revokes this Mac's unlocks for that environment, as a local
+change does.
+
+When both Macs change the same secret before syncing, the later change (by a
+clock that can't run backwards past what it has seen) wins on both, and the
+other value is kept encrypted for 30 days. A removed environment or project
+wins over secrets added to it at the same time, and those are kept the same
+way. `sync conflicts` lists kept values with their hints;
+`sync resolve <id> --keep other` restores one (Touch ID), and
+`--keep current` dismisses it.
+
+```sh
+mac-secrets sync now                    # upload and download immediately
+mac-secrets sync conflicts
+mac-secrets sync resolve 3 --keep other
+mac-secrets history -v                  # synced events show which Mac they came from
+mac-secrets sync code                   # print the connection code again (Touch ID)
+mac-secrets sync rotate --new-credentials   # after losing a Mac, with a new R2 token
+mac-secrets sync leave                  # stop syncing here; the local vault stays
+```
+
+Trade-offs:
+
+- **The storage provider sees sizes and timing.** It sees how many objects
+  each Mac writes, their size rounded up to 4 KiB, when, and from which IP
+  address. It does not see names, hints, values, history or policies.
+- **One token and one sync key for both Macs.** Neither can be revoked for one
+  Mac alone. After losing a Mac, replace the R2 token, run
+  `sync rotate --new-credentials`, join again with the new code on the other
+  Mac, and change any values the lost Mac could read. Rotation does not change
+  the master key.
+- **Synced changes apply without Touch ID.** An update or removal made on the
+  other Mac applies here without a prompt. The value it replaced is kept as a
+  conflict only when the two edits were concurrent; a change made on top of
+  this Mac's value simply replaces it, as a local update would.
+- **Up to a minute behind.** There is no push notification; the agent polls.
+  An idle check costs one listing and one conditional read per other Mac,
+  well inside R2's free tier.
+- **Rebuilt binaries.** The agent can't answer Keychain dialogs, so it
+  disables them. After you rebuild mac-secrets it logs an error until you run
+  any command in a terminal and allow Keychain access.
+- **No compaction yet.** Records are never merged, so a Mac joining later
+  downloads every record ever written. That is fine for years of normal use
+  but grows without bound.
+- **Hints stay plaintext locally**, as before; only the bucket copy is encrypted.
 
 ### Web UI
 
@@ -599,8 +685,15 @@ upgrade, and `internal/keychain` is the only package that would change.
   key check and the saved context in the clear. Soft-deleted rows keep their
   names and timestamps. Files you export or import are plaintext.
 - **The audit log is append-only, not tamper-proof.** SQLite triggers reject
-  `UPDATE` and `DELETE` on `events`, but anyone who can write the file can drop
-  the triggers.
+  `UPDATE` and `DELETE` on `events` and `invocations`, but anyone who can write
+  the file can drop the triggers.
+- **Activity context is plaintext too.** It includes working directories,
+  process paths and the command lines of programs `run` starts. Those are
+  redacted of URL passwords, credential headers and `--password=x` /
+  `DB_PASSWORD=x`-style pairs, but redaction is pattern-based: a credential
+  typed as a bare argument can still be recorded. LocalAuthentication does not
+  report whether Touch ID or the password was used, so events record that the
+  owner prompt was satisfied, not which method.
 - **Values you pass as arguments** (`add KEY value`) end up in shell history and
   are briefly visible in `ps`. Prefer the hidden prompt or stdin. Secrets
   injected by `run` are visible to that process and its children.
@@ -614,18 +707,30 @@ upgrade, and `internal/keychain` is the only package that would change.
   new row and the old row stays as a record. Removing an environment or project
   hard-deletes its secret rows, including soft-deleted ones. The audit events
   remain.
-- `events(id, at, action, project, environment, secret, detail)`. Names are
+- `events(id, at, action, project, environment, secret, detail, invocation_id, auth)`. Names are
   denormalised so history survives removal of a project or environment.
-  Actions: `project.create/remove`, `env.create/remove`,
-  `secret.add/update/remove/rename/reveal`. The detail column records whether a
+  Actions: `project.create/remove`, `env.create/remove/policy/unlock/lock`,
+  `secret.add/update/remove/rename/reveal` and `auth.denied`. `auth` is
+  `prompt`, `unlock` (a timed unlock covered it), `denied` or empty. The detail column records whether a
   reveal was a `show`, `copy`, `export`, `run`, `shell`, `inject`, `ui-show`,
   `ui-copy` or `ui-export`. The reveal audit is fail-closed: the value is
   returned only after those rows are written.
+- `invocations` is one append-only row per CLI process or web request that
+  wrote events: channel, user, uid, host, command, flags, exec path and
+  redacted argv, input, output, cwd, pid, ppid, parent processes, tty, SSH
+  client, binary and version, and for the web UI the endpoint, User-Agent and
+  a random per-login session id. It never holds secret values.
 - `unlocks` holds per-environment grant IDs, grant/expiry/revocation timestamps,
   request reasons and HMACs. `environments.unlock_ttl_seconds` is the current
   read policy (0 means always authenticate).
-- `meta(key, value)` holds the master key id, the key check value and the
-  saved context.
+- `meta(key, value)` holds the master key id, the key check value, the
+  saved context, this database's random sync device id and, with sync on, the
+  bucket settings (the sync key and storage secret are in the Keychain).
+- Sync adds `sync_state` (the version of each synced project, environment and
+  secret, kept up to date by triggers), `sync_outbox_events`, `sync_outgoing`
+  (sealed records not yet uploaded), `sync_peers` (how far each other Mac's log
+  has been applied) and `sync_conflicts`. `events.origin` marks events received
+  from another Mac.
 
 Migrations are numbered and tracked with `PRAGMA user_version`.
 

@@ -9,6 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/brianineza/mac-secrets/internal/audit"
+	"github.com/brianineza/mac-secrets/internal/store"
 	"github.com/brianineza/mac-secrets/internal/vault"
 )
 
@@ -174,6 +176,11 @@ func (a *App) shellCmd() *cobra.Command {
 					return err
 				}
 			}
+			a.updateAudit(func(au *store.Audit) {
+				au.ExecPath = audit.Clean(path)
+				au.ExecArgv = []string{audit.Clean(filepath.Base(shell)), "-i"}
+				au.Output = "environment of a new shell"
+			})
 			pairs, target, err := a.sessionSecrets(f, "shell")
 			if err != nil {
 				return err
@@ -249,6 +256,10 @@ func (a *App) injectScriptCmd() *cobra.Command {
 	var f sessionFlags
 	cmd := &cobra.Command{Use: "__inject-script", Hidden: true, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			a.updateAudit(func(au *store.Audit) {
+				au.Command = "inject"
+				au.Output = "the calling shell (via the mac-secrets hook)"
+			})
 			pairs, target, err := a.sessionSecrets(f, "inject")
 			if err != nil {
 				return err

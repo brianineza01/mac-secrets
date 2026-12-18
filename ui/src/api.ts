@@ -33,13 +33,43 @@ export type Status = {
   secret_count: number
 }
 
+export type ProcessInfo = { pid: number; path: string }
+
+export type Invocation = {
+  id: number
+  channel: string
+  user: string
+  uid: string
+  host: string
+  command: string
+  flags?: string
+  exec_path?: string
+  exec_argv?: string[]
+  input?: string
+  output?: string
+  cwd?: string
+  pid?: number
+  ppid?: number
+  parents?: ProcessInfo[]
+  tty?: string
+  ssh_client?: string
+  executable?: string
+  version?: string
+  endpoint?: string
+  user_agent?: string
+  web_session?: string
+}
+
 export type HistoryEvent = {
+  id: number
   at: string
   action: string
   project: string
   env: string
   secret: string
   detail: string
+  auth: '' | 'prompt' | 'unlock' | 'denied'
+  invocation: Invocation | null
 }
 
 export type ShareStatus = Selection & {

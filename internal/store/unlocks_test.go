@@ -52,7 +52,7 @@ func TestMigration2PreservesV1Data(t *testing.T) {
 		t.Fatalf("history %+v %v", events, err)
 	}
 	var version, grants int
-	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != len(migrations) {
 		t.Fatalf("version %d %v", version, err)
 	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM unlocks`).Scan(&grants); err != nil || grants != 0 {

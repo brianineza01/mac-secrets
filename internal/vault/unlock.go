@@ -68,9 +68,11 @@ func (v *Vault) SetUnlockPolicy(env store.Env, raw string) (store.Env, error) {
 	if err != nil {
 		return e, err
 	}
-	if err := v.Auth.Authenticate(fmt.Sprintf("change unlock policy of %s to %s", e.Path(), store.FormatUnlockPolicy(seconds))); err != nil {
+	release, err := v.authenticate(e.Project, e.Name, fmt.Sprintf("change unlock policy of %s to %s", e.Path(), store.FormatUnlockPolicy(seconds)))
+	if err != nil {
 		return e, err
 	}
+	defer release()
 	if err := v.Store.SetUnlockPolicy(e, seconds); err != nil {
 		return e, err
 	}
@@ -137,9 +139,15 @@ func (v *Vault) UnlockMany(envs []store.Env, raw string) ([]Unlocked, error) {
 		}
 		reason = "unlock " + strings.Join(parts, ", ") + " (reads only)"
 	}
-	if err := v.Auth.Authenticate(reason); err != nil {
+	var project, name string
+	if len(grants) == 1 {
+		project, name = grants[0].env.Project, grants[0].env.Name
+	}
+	release, err := v.authenticate(project, name, reason)
+	if err != nil {
 		return nil, err
 	}
+	defer release()
 	a, err := v.unlockAuth(true)
 	if err != nil {
 		return nil, err

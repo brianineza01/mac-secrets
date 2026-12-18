@@ -520,6 +520,21 @@ func (h *harness) failExact(want string, n int, input string, args ...string) {
 	}
 }
 
+// stateActions are every event action except auth.denied, so a snapshot of
+// history shows whether a refused prompt changed anything else.
+const stateActions = "project.create,project.remove,env.create,env.remove,env.policy,env.unlock,env.lock," +
+	"secret.add,secret.update,secret.remove,secret.rename,secret.reveal"
+
+// deniedEvents counts auth.denied events (refused prompts are recorded).
+func (h *harness) deniedEvents() int {
+	h.t.Helper()
+	r := h.run("", "history", "--all", "-n", "0", "--action", "denied")
+	if r.err != nil {
+		h.t.Fatalf("history: %v %s", r.err, r.stderr)
+	}
+	return strings.Count(r.out, "auth.denied")
+}
+
 // auditReveals compares the audit log's secret.reveal count with the reveals made.
 func (h *harness) auditReveals() {
 	h.t.Helper()
