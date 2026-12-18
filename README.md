@@ -228,8 +228,9 @@ instead of being applied. Records are padded to 4 KiB, and object names are
 random. A command uploads what it changed when it finishes. Read commands
 first apply the other Mac's changes, waiting at most 2 seconds, and a launchd
 agent (`sync agent install`, done by setup and join) syncs every minute.
-Commands work offline; uploads wait. Unlocks, the saved context and the
-clipboard delay stay per Mac. Unlock policies sync, and a policy synced from
+Commands work offline; uploads wait. Unlocks, the saved context, AWS SSO
+sessions/bindings/STS caches and the clipboard delay stay per Mac. Unlock
+policies sync, and a policy synced from
 the other Mac revokes this Mac's unlocks for that environment, as a local
 change does.
 
@@ -268,6 +269,67 @@ Trade-offs:
 - **Up to a minute behind.** There is no push notification; the agent polls.
   An idle check costs one listing and one conditional read per other Mac,
   well inside R2's free tier.
+
+### AWS IAM Identity Center (SSO) auto-refresh
+
+Bind any `mac-secrets` environment to an AWS IAM Identity Center session, account
+and role so `mac-secrets run` automatically vends and refreshes short-lived STS
+credentials — with **zero** `~/.aws/config`, `~/.aws/credentials`, or
+`~/.aws/sso/cache` files on disk.
+
+#### 1. Log in once per Mac
+
+```sh
+mac-secrets aws-sso login work \
+  --start-url https://identitycenter.amazonaws.com/ssoins-... \
+  --region us-east-1
+```
+
+This runs the official AWS OIDC device authorization flow (`sso:account:access`
+with refresh tokens), opens your browser once for MFA/approval, and stores the
+encrypted OIDC client and rotating OAuth refresh token in a strictly device-local
+SQLite table (never synced to R2, so two Macs never collide on rotating tokens).
+
+#### 2. Bind an environment to an account & role
+
+```sh
+mac-secrets -p hc-infra -e dev-readonly aws-sso bind \
+  --session work \
+  --account 860574615520 \
+  --role DevEcrAppAccess \
+  --region eu-north-1
+```
+
+If that environment already has old static `AWS_*` keys stored in it, `bind`
+prints their names and the exact `rm` command to clean them up. Even before you
+remove them, `mac-secrets run` strips stale stored and ambient AWS vars
+(`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`AWS_SECURITY_TOKEN`, `AWS_CREDENTIAL_EXPIRATION`, `AWS_DEFAULT_REGION`,
+`AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`) before `--tf` /
+`--prefix` expansion and injects only the fresh STS credentials plus
+`AWS_REGION` and `AWS_SDK_LOAD_CONFIG=0`.
+
+#### 3. Set unlock policies by risk tier & run
+
+```sh
+# Read-only / agent-friendly env: unlock once per workday, silent parallel runs
+mac-secrets -p hc-infra/dev-readonly env policy --unlock 8h
+
+# Prod / write env: keep default Touch ID on every run
+mac-secrets -p hc-infra/prod-admin env policy --unlock always
+
+# Run Terraform, AWS CLI, or scripts normally (parallel runs share one locked refresh)
+mac-secrets -p hc-infra/dev-readonly run -- terraform plan
+mac-secrets -p hc-infra/dev-readonly run -- aws sts get-caller-identity
+
+# Inspect sessions, bindings, and STS cache expiry (never prompts)
+mac-secrets aws-sso status --all
+mac-secrets -p hc-infra/dev-readonly aws-sso unbind
+```
+
+When an OAuth refresh token eventually expires (e.g. after your org's max session
+lifetime), `run` fails cleanly with `mac-secrets aws-sso login <session>`. On a
+second synced Mac, run `aws-sso login` and `aws-sso bind` locally on that Mac.
 - **Rebuilt binaries.** The agent can't answer Keychain dialogs, so it
   disables them. After you rebuild mac-secrets it logs an error until you run
   any command in a terminal and allow Keychain access.

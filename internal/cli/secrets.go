@@ -679,17 +679,59 @@ func (a *App) runCmd() *cobra.Command {
 				au.ExecArgv = audit.Redact(args)
 				au.Output = "environment of the command"
 			})
-			vals, _, err := a.revealLayered(keys, "run")
+			v, envs, err := a.targets()
 			if err != nil {
 				return err
 			}
-			pairs, err := a.mapSecrets(vals, prefix, lower, tf, func(name string) bool {
+			sets, err := v.RevealForRun(cmd.Context(), envs, keys)
+			if err != nil {
+				return err
+			}
+			merged := map[string][]byte{}
+			var winningAWS *vault.RunAWSCreds
+			var winningAWSEnv string
+			for _, set := range sets {
+				var overridden []string
+				for _, name := range vault.SortedNames(set.Values) {
+					if _, ok := merged[name]; ok {
+						overridden = append(overridden, name)
+					}
+					merged[name] = set.Values[name]
+				}
+				if len(overridden) > 0 {
+					a.note("%s overrides %s", set.Env.Path(), strings.Join(overridden, ", "))
+				}
+				if set.AWS != nil {
+					if shadowed := stripShadowedAWSKeys(merged); len(shadowed) > 0 {
+						a.note("%s aws-sso overrides stored secret(s): %s", set.Env.Path(), strings.Join(shadowed, ", "))
+					}
+					winningAWS = set.AWS
+					winningAWSEnv = set.Env.Path()
+				} else if winningAWS != nil && hasExplicitStaticAWSCreds(set.Values) {
+					a.note("%s static AWS credentials override aws-sso from %s", set.Env.Path(), winningAWSEnv)
+					winningAWS = nil
+					winningAWSEnv = ""
+				}
+			}
+			pairs, err := a.mapSecrets(merged, prefix, lower, tf, func(name string) bool {
 				return (prefix == "" && !lower) || shellIdent.MatchString(name)
 			}, "environment variable")
 			if err != nil {
 				return err
 			}
-			environ := mergeEnvironment(a.Environ(), pairs)
+			inherited := a.Environ()
+			if winningAWS != nil {
+				inherited = stripEnvironmentVars(inherited, awsSSOShadowedKeys)
+				awsPairs := []outputPair{
+					{name: "AWS_ACCESS_KEY_ID", val: winningAWS.Creds.AccessKeyID},
+					{name: "AWS_SECRET_ACCESS_KEY", val: winningAWS.Creds.SecretAccessKey},
+					{name: "AWS_SESSION_TOKEN", val: winningAWS.Creds.SessionToken},
+					{name: "AWS_REGION", val: winningAWS.Binding.Region},
+					{name: "AWS_SDK_LOAD_CONFIG", val: "0"},
+				}
+				pairs = mergeOutputPairs(pairs, awsPairs)
+			}
+			environ := mergeEnvironment(inherited, pairs)
 			a.Close()
 			return a.Exec(path, args, environ)
 		},
