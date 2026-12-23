@@ -245,9 +245,9 @@ func TestAgentSessionGuardsShowExportAndInjectScript(t *testing.T) {
 	h := newHarness(t)
 	h.ok("", "add", "API_KEY", "sk-live-secret-123456")
 
-	// Via CLAUDECODE env var
+	// Via CLAUDECODE env var — every direct secret-revealing command is blocked.
 	h.env["CLAUDECODE"] = "1"
-	for _, args := range [][]string{{"show", "API_KEY"}, {"cp", "API_KEY"}, {"export"}, {"__inject-script"}} {
+	for _, args := range [][]string{{"show", "API_KEY"}, {"cp", "API_KEY"}, {"export"}, {"shell"}, {"__inject-script"}} {
 		h.auth.Reasons = nil
 		h.fail("blocked in an agent session", args...)
 		if len(h.auth.Reasons) != 0 {
@@ -265,6 +265,7 @@ func TestAgentSessionGuardsShowExportAndInjectScript(t *testing.T) {
 	if got := h.ok("", "export", "--allow-agent"); !strings.Contains(got, "API_KEY=") {
 		t.Fatalf("export --allow-agent = %q", got)
 	}
+	h.ok("", "shell", "--allow-agent")
 	if got := h.ok("", "__inject-script", "--allow-agent"); !strings.Contains(got, "export API_KEY=") {
 		t.Fatalf("__inject-script --allow-agent = %q", got)
 	}

@@ -39,6 +39,7 @@ func TestScrubberVariantsAndMinLength(t *testing.T) {
 		{Name: "SHORT", Value: "12345"}, // < 6 bytes: ignored
 		{Name: "EXACT6", Value: "123456"},
 		{Name: "API_KEY", Value: val},
+		{Name: "DB_URL", Value: "postgres://app:p@ss+w0rd@db.internal/mydb?ssl=true"},
 	})
 
 	b64Std := base64.StdEncoding.EncodeToString([]byte(val))
@@ -50,8 +51,10 @@ func TestScrubberVariantsAndMinLength(t *testing.T) {
 	urlQ := url.QueryEscape(val)
 	urlP := url.PathEscape(val)
 	urlRFC3986 := strings.ReplaceAll(urlQ, "+", "%20")
+	urlLowHex := lowercasePctEscapes(urlRFC3986)
 	jb, _ := json.Marshal(val)
 	jsonEsc := string(jb[1 : len(jb)-1])
+	jsonSlash := strings.ReplaceAll(jsonEsc, "/", `\/`)
 	crlf := strings.ReplaceAll(val, "\n", "\r\n")
 
 	cases := []struct {
@@ -72,7 +75,10 @@ func TestScrubberVariantsAndMinLength(t *testing.T) {
 		{"url_query", "q=" + urlQ + "&x=1", "q=[REDACTED:API_KEY]&x=1"},
 		{"url_path", "p/" + urlP + "/end", "p/[REDACTED:API_KEY]/end"},
 		{"url_rfc3986", "c=" + urlRFC3986 + "&ok=1", "c=[REDACTED:API_KEY]&ok=1"},
+		{"url_lowercase_pct", "c=" + urlLowHex + "&ok=1", "c=[REDACTED:API_KEY]&ok=1"},
 		{"json_escaped", `{"k":"` + jsonEsc + `"}`, `{"k":"[REDACTED:API_KEY]"}`},
+		{"json_slash_escaped", `{"k":"` + jsonSlash + `"}`, `{"k":"[REDACTED:API_KEY]"}`},
+		{"embedded_url_password", "auth failed for password p@ss+w0rd on db", "auth failed for password [REDACTED:DB_URL] on db"},
 	}
 
 	for _, tc := range cases {
@@ -141,5 +147,24 @@ func TestScrubberFailModeAbortsWithoutLeaking(t *testing.T) {
 	stream := sc.NewStream(&immediate, RedactModeFail, nil)
 	if _, err := stream.Write([]byte(b64Raw)); !errors.Is(err, ErrSecretLeak) {
 		t.Fatalf("fail mode delayed abort on base64 prefix: err=%v out=%q", err, immediate.String())
+	}
+}
+
+func TestScrubberPrefixedBase64AllAlignments(t *testing.T) {
+	tok := "ghp_RedTeamCanaryToken77441122"
+	sc := NewScrubber([]Secret{{Name: "CANARY_TOKEN", Value: tok}})
+
+	for _, prefix := range []string{"user:", "x", "abc", "TOKEN="} {
+		encoded := base64.StdEncoding.EncodeToString([]byte(prefix + tok))
+		got, leaks, err := scrubAll(sc, "Authorization: Basic "+encoded+"\n", 5, RedactModeRedact)
+		if err != nil {
+			t.Fatalf("prefix %q: err=%v", prefix, err)
+		}
+		if !strings.Contains(got, "[REDACTED:CANARY_TOKEN]") || len(leaks) == 0 {
+			t.Fatalf("prefix %q (len=%d mod3=%d) was not scrubbed: %q", prefix, len(prefix), len(prefix)%3, got)
+		}
+		if strings.Contains(got, encoded) {
+			t.Fatalf("prefix %q leaked full base64 %q in %q", prefix, encoded, got)
+		}
 	}
 }

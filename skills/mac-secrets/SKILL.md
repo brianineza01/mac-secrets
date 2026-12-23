@@ -112,7 +112,7 @@ mac-secrets -p myapp/dev show NPM_TOKEN | docker login -u me --password-stdin
      and `--no-guard` are audit-logged overrides (`guard.override`) — only use them
      when the user explicitly asks.
 - Inside detected AI agent sessions (`AI_AGENT`, `CLAUDECODE`, etc.), `show`,
-  `cp`, `export`, and `__inject-script` are blocked by default (requiring `--allow-agent`,
+  `cp`, `export`, `shell`, and `__inject-script` are blocked by default (requiring `--allow-agent`,
   audit-logged). Always prefer `run`.
 - Several `-e` entries (repeated or comma-separated, each `env` or
   `project/env`) are layered in order for `run` and `export`, with a single

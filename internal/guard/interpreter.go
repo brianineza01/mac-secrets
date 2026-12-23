@@ -25,6 +25,8 @@ const (
 	interpAwk       interpreterKind = "awk"
 	interpJQ        interpreterKind = "jq"
 	interpOSAScript interpreterKind = "osascript"
+	interpTcl       interpreterKind = "tcl"
+	interpGeneric   interpreterKind = "generic"
 )
 
 func classifyInterpreter(base string) (interpreterKind, bool) {
@@ -51,28 +53,87 @@ func classifyInterpreter(base string) (interpreterKind, bool) {
 		return interpJQ, true
 	case low == "osascript":
 		return interpOSAScript, true
+	case low == "tclsh" || low == "expect" || low == "wish":
+		return interpTcl, true
+	case low == "lua" || low == "luajit" || low == "rscript" || low == "julia" || low == "elixir" || low == "pwsh":
+		return interpGeneric, true
 	}
 	return "", false
 }
 
+// pythonExecModules are stdlib modules that execute inline code passed in argv.
+var pythonExecModules = map[string]bool{
+	"timeit":   true,
+	"code":     true,
+	"pdb":      true,
+	"cProfile": true,
+	"profile":  true,
+	"trace":    true,
+}
+
 var (
-	envAccessRE = regexp.MustCompile(`(?i)\b(os\.environ|os\.getenv|environ|process\.env|deno\.env|bun\.env|import\.meta\.env|sys\.getenv|system\s+attribute)\b|(?i)\bgetenv\s*\(|(?i)\benv\s*\[|\bENV\.|\$ENV\b|%ENV\b|\$_ENV\b|\$_SERVER\b`)
+	envAccessRE = regexp.MustCompile(`(?i)\b(os\.environ|os\.getenv|environ|process\.env|deno\.env|bun\.env|import\.meta\.env|sys\.getenv|system\s+attribute)\b|(?i)\bgetenv\s*\(|(?i)\benv\s*\[|\bENV\.|\$ENV\b|%ENV\b|\$_ENV\b|\$_SERVER\b|\$::env\b|\$env\(`)
 	sinkOrObfRE = regexp.MustCompile(`(?i)\b(print|println|printf|puts|echo|var_dump|print_r|console\.(log|error|warn|info|dir|table|debug)|stdout|stderr|sys\.std(out|err)|process\.std(out|err)|os\.write|write|open|writefile|writefilesync|appendfile|createwritestream|file\.write|file\.open|write_text|write_bytes|file_put_contents|writetextfile|bun\.write|shutil|urllib|requests|httpx|http\.client|socket|fetch|http\.request|https\.request|net\.connect|base64|b64encode|hexlify|codecs|rot_?13|reverse|charcodeat|fromcharcode|buffer\.from|btoa|zlib|gzip|eval|exec|compile|getattr|__import__|importlib)\b|(?i)\bfs\.|\[::-1\]|(?i)\b(ord|chr|hex|join)\s*\(`)
-	jqStringRE  = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 	jqEnvRE     = regexp.MustCompile(`(^|[^A-Za-z0-9_.])(env|\$ENV)([^A-Za-z0-9_:]|$)`)
 	awkEnvRE    = regexp.MustCompile(`\bENVIRON\b`)
+	awkExecRE   = regexp.MustCompile(`\bsystem\s*\(|\|\s*&?\s*getline\b`)
 )
 
 // jqUsesEnv reports whether a jq filter references the `env` function or `$ENV`
-// object, ignoring string literals ("env"), field lookups (.env), and object
-// keys ({env: ...}).
+// object, including inside jq string interpolations `\(...)`, while ignoring
+// plain string literals ("env"), field lookups (.env), and object keys ({env: ...}).
 func jqUsesEnv(filter string) bool {
-	stripped := jqStringRE.ReplaceAllString(filter, `""`)
-	return jqEnvRE.MatchString(stripped)
+	var code strings.Builder
+	inStr := false
+	for i := 0; i < len(filter); i++ {
+		ch := filter[i]
+		if !inStr {
+			if ch == '"' {
+				inStr = true
+				code.WriteByte('"')
+				continue
+			}
+			code.WriteByte(ch)
+			continue
+		}
+		// Inside a double-quoted jq string literal.
+		if ch == '\\' && i+1 < len(filter) {
+			next := filter[i+1]
+			if next == '(' {
+				// Extract balanced `\( ... )` interpolation expression into code.
+				depth := 1
+				j := i + 2
+				code.WriteByte(' ')
+				for j < len(filter) && depth > 0 {
+					c := filter[j]
+					if c == '(' {
+						depth++
+					} else if c == ')' {
+						depth--
+						if depth == 0 {
+							break
+						}
+					}
+					code.WriteByte(c)
+					j++
+				}
+				code.WriteByte(' ')
+				i = j
+				continue
+			}
+			i++ // skip escaped character
+			continue
+		}
+		if ch == '"' {
+			inStr = false
+			code.WriteByte('"')
+		}
+	}
+	return jqEnvRE.MatchString(code.String())
 }
 
 // evalInterpreter inspects script-interpreter invocations for inline code
-// exfiltration, opaque inline payloads, and temp/untracked script bypasses.
+// exfiltration, opaque inline payloads, and temp/untracked/dirty script bypasses.
 func (s *evalState) evalInterpreter(base string, args []string) (PolicyDecision, bool) {
 	kind, ok := classifyInterpreter(base)
 	if !ok {
@@ -86,59 +147,30 @@ func (s *evalState) evalInterpreter(base string, args []string) (PolicyDecision,
 		return s.evalAwk(base, args), true
 	}
 
-	inlinePayload, implicitPrint, scriptPath, isSafeTool, isStdin := parseInterpreterArgs(kind, s.req.WorkDir, args)
+	inlinePayload, implicitPrint, scriptPath, pyModule, pyModuleArgs, isSafeTool, isStdin := parseInterpreterArgs(kind, s.req.WorkDir, args)
 
 	// 1. Inline code payload (-c, -e, -p, -r, combined clusters like -le/-pe/-uc, `deno eval`, etc.).
 	if inlinePayload != "" {
-		if procEnvironRE.MatchString(inlinePayload) {
-			return PolicyDecision{
-				Action: ActionBlock,
-				RuleID: "proc-environ",
-				Reason: fmt.Sprintf("inline %s code reads /proc/*/environ", base),
-				Metadata: Metadata{
-					Command:     base,
-					Interpreter: base,
-					InlineCode:  true,
-					Sink:        "/proc/*/environ",
-				},
-			}, true
-		}
-		if s.payloadExfiltratesSecrets(inlinePayload, implicitPrint) {
-			return PolicyDecision{
-				Action: ActionBlock,
-				RuleID: "interpreter-inline-exfil",
-				Reason: fmt.Sprintf("inline %s code accesses environment variables with an output, file, network, or obfuscation sink", base),
-				Metadata: Metadata{
-					Command:     base,
-					Interpreter: base,
-					InlineCode:  true,
-					Sink:        "interpreter-inline",
-				},
-			}, true
-		}
-		return PolicyDecision{
-			Action: ActionEscalate,
-			RuleID: "interpreter-inline-opaque",
-			Reason: fmt.Sprintf("inline %s code cannot be verified statically", base),
-			Metadata: Metadata{
-				Command:     base,
-				Interpreter: base,
-				InlineCode:  true,
-			},
-		}, true
+		return s.evalInlinePayload(base, inlinePayload, implicitPrint), true
 	}
 
-	// 2. Module/tool/version invocations (`python3 -m pytest`, `bun test`, `node --version`).
+	// 2. Python `-m <module>` inspection: catch code-executing modules (`timeit`,
+	// `pdb`, `code`) and local untracked/dirty `.py` modules in workDir.
+	if pyModule != "" {
+		return s.evalPythonModule(base, pyModule, pyModuleArgs), true
+	}
+
+	// 3. Safe tool/version invocations (`bun test`, `node --version`).
 	if isSafeTool {
 		return PolicyDecision{Action: ActionAllow}, true
 	}
 
-	// 3. Script file argument (`python3 /tmp/leak.py`, `node ./untracked.js`, etc.).
+	// 4. Script file argument (`python3 /tmp/leak.py`, `node ./untracked.js`, etc.).
 	if scriptPath != "" {
 		return s.evalInterpreterScriptFile(base, scriptPath)
 	}
 
-	// 4. Stdin / REPL execution in non-TTY or agent mode is opaque.
+	// 5. Stdin / REPL execution in non-TTY or agent mode is opaque.
 	if isStdin && (!s.req.StdinTTY || s.req.Agent.IsAgent) {
 		return PolicyDecision{
 			Action: ActionEscalate,
@@ -152,6 +184,75 @@ func (s *evalState) evalInterpreter(base string, args []string) (PolicyDecision,
 	}
 
 	return PolicyDecision{Action: ActionAllow}, true
+}
+
+func (s *evalState) evalInlinePayload(base, inlinePayload string, implicitPrint bool) PolicyDecision {
+	if procEnvironRE.MatchString(inlinePayload) {
+		return PolicyDecision{
+			Action: ActionBlock,
+			RuleID: "proc-environ",
+			Reason: fmt.Sprintf("inline %s code reads /proc/*/environ", base),
+			Metadata: Metadata{
+				Command:     base,
+				Interpreter: base,
+				InlineCode:  true,
+				Sink:        "/proc/*/environ",
+			},
+		}
+	}
+	if s.payloadExfiltratesSecrets(inlinePayload, implicitPrint) {
+		return PolicyDecision{
+			Action: ActionBlock,
+			RuleID: "interpreter-inline-exfil",
+			Reason: fmt.Sprintf("inline %s code accesses environment variables with an output, file, network, or obfuscation sink", base),
+			Metadata: Metadata{
+				Command:     base,
+				Interpreter: base,
+				InlineCode:  true,
+				Sink:        "interpreter-inline",
+			},
+		}
+	}
+	return PolicyDecision{
+		Action: ActionEscalate,
+		RuleID: "interpreter-inline-opaque",
+		Reason: fmt.Sprintf("inline %s code cannot be verified statically", base),
+		Metadata: Metadata{
+			Command:     base,
+			Interpreter: base,
+			InlineCode:  true,
+		},
+	}
+}
+
+func (s *evalState) evalPythonModule(base, mod string, modArgs []string) PolicyDecision {
+	if pythonExecModules[mod] {
+		joined := strings.Join(modArgs, " ")
+		if joined != "" {
+			return s.evalInlinePayload(base+" -m "+mod, joined, false)
+		}
+		return PolicyDecision{
+			Action: ActionEscalate,
+			RuleID: "interpreter-inline-opaque",
+			Reason: fmt.Sprintf("%s -m %s executes inline code", base, mod),
+			Metadata: Metadata{
+				Command:     base,
+				Interpreter: base,
+				InlineCode:  true,
+			},
+		}
+	}
+	// If the module resolves to a local file in workDir (e.g. `python3 -m untracked`),
+	// apply the same script trust & content inspection as `python3 untracked.py`.
+	relMod := strings.ReplaceAll(mod, ".", string(filepath.Separator))
+	for _, cand := range []string{relMod + ".py", filepath.Join(relMod, "__main__.py")} {
+		full := resolvePath(s.req.WorkDir, cand)
+		if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
+			d, _ := s.evalInterpreterScriptFile(base, cand)
+			return d
+		}
+	}
+	return PolicyDecision{Action: ActionAllow}
 }
 
 func (s *evalState) evalInterpreterScriptFile(base, scriptPath string) (PolicyDecision, bool) {
@@ -177,7 +278,7 @@ func (s *evalState) evalInterpreterScriptFile(base, scriptPath string) (PolicyDe
 		return PolicyDecision{
 			Action: ActionEscalate,
 			RuleID: ruleID,
-			Reason: fmt.Sprintf("running temp or untracked script %q via %s", scriptPath, base),
+			Reason: fmt.Sprintf("running temp, untracked, or modified script %q via %s", scriptPath, base),
 			Metadata: Metadata{
 				Command:     base,
 				Interpreter: base,
@@ -315,18 +416,40 @@ func (s *evalState) evalAwk(base string, args []string) PolicyDecision {
 		prog = a
 		break
 	}
-	if progFile != "" {
-		if content, ok := readSmallFile(s.req.WorkDir, progFile); ok && awkEnvRE.MatchString(content) {
+	checkAwkSource := func(src, path string) (PolicyDecision, bool) {
+		if awkEnvRE.MatchString(src) {
 			return PolicyDecision{
 				Action: ActionBlock,
 				RuleID: "interpreter-awk-environ",
-				Reason: fmt.Sprintf("awk script %q accesses ENVIRON", progFile),
+				Reason: "awk program accesses ENVIRON",
 				Metadata: Metadata{
 					Command:     base,
 					Interpreter: base,
-					ScriptPath:  progFile,
+					InlineCode:  path == "",
+					ScriptPath:  path,
 					Sink:        "stdout",
 				},
+			}, true
+		}
+		if awkExecRE.MatchString(src) {
+			return PolicyDecision{
+				Action: ActionEscalate,
+				RuleID: "interpreter-awk-exec",
+				Reason: "awk program executes external shell commands via system() or getline",
+				Metadata: Metadata{
+					Command:     base,
+					Interpreter: base,
+					InlineCode:  path == "",
+					ScriptPath:  path,
+				},
+			}, true
+		}
+		return PolicyDecision{}, false
+	}
+	if progFile != "" {
+		if content, ok := readSmallFile(s.req.WorkDir, progFile); ok {
+			if d, hit := checkAwkSource(content, progFile); hit {
+				return d
 			}
 		}
 		if isTempOrUntrustedScript(s.req.WorkDir, progFile) {
@@ -342,24 +465,12 @@ func (s *evalState) evalAwk(base string, args []string) PolicyDecision {
 			}
 		}
 	}
-	if awkEnvRE.MatchString(prog) {
-		return PolicyDecision{
-			Action: ActionBlock,
-			RuleID: "interpreter-awk-environ",
-			Reason: "awk program accesses ENVIRON",
-			Metadata: Metadata{
-				Command:     base,
-				Interpreter: base,
-				InlineCode:  true,
-				Sink:        "stdout",
-			},
-		}
+	if d, hit := checkAwkSource(prog, ""); hit {
+		return d
 	}
 	return PolicyDecision{Action: ActionAllow}
 }
 
-// shortClusterTakeInline checks short-flag clusters such as `-uc`, `-pe`, `-le`,
-// `-wE` for a trailing inline-code flag character.
 func shortClusterTakeInline(arg string, flagChars string) (matchedChar byte, inlineSuffix string, ok bool) {
 	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
 		return 0, "", false
@@ -380,14 +491,14 @@ func isVersionOrHelpFlag(kind interpreterKind, a string) bool {
 	case "-V":
 		return kind == interpPython || kind == interpDeno || kind == interpPerl
 	case "-v":
-		return kind == interpNode || kind == interpBun || kind == interpRuby || kind == interpPerl || kind == interpPHP
+		return kind == interpNode || kind == interpBun || kind == interpRuby || kind == interpPerl || kind == interpPHP || kind == interpGeneric
 	}
 	return false
 }
 
-func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (inlineCode string, implicitPrint bool, scriptPath string, isSafeTool bool, isStdin bool) {
+func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (inlineCode string, implicitPrint bool, scriptPath string, pyModule string, pyModuleArgs []string, isSafeTool bool, isStdin bool) {
 	if len(args) == 0 {
-		return "", false, "", false, true
+		return "", false, "", "", nil, false, true
 	}
 
 	start := 0
@@ -401,11 +512,11 @@ func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (
 				}
 				parts = append(parts, args[i])
 			}
-			return strings.Join(parts, " "), false, "", false, false
+			return strings.Join(parts, " "), false, "", "", nil, false, false
 		case "run":
 			start = 1
 		case "test", "fmt", "lint", "check", "bench", "task", "compile", "doc", "info":
-			return "", false, "", true, false
+			return "", false, "", "", nil, true, false
 		}
 	}
 	if kind == interpBun {
@@ -413,7 +524,7 @@ func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (
 		case "run":
 			start = 1
 		case "test", "install", "add", "remove", "build", "x", "pm", "upgrade":
-			return "", false, "", true, false
+			return "", false, "", "", nil, true, false
 		}
 	}
 
@@ -421,7 +532,7 @@ func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (
 	for i := start; i < len(args); i++ {
 		a := args[i]
 		if isVersionOrHelpFlag(kind, a) && len(inlineParts) == 0 && scriptPath == "" {
-			return "", false, "", true, false
+			return "", false, "", "", nil, true, false
 		}
 		if a == "--" {
 			if i+1 < len(args) {
@@ -440,8 +551,8 @@ func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (
 
 		switch kind {
 		case interpPython:
-			if a == "-m" {
-				return "", false, "", true, false
+			if a == "-m" && i+1 < len(args) {
+				return "", false, "", args[i+1], args[i+2:], false, false
 			}
 			if a == "-W" || a == "-X" {
 				i++
@@ -449,10 +560,10 @@ func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (
 			}
 			if _, suffix, ok := shortClusterTakeInline(a, "c"); ok {
 				if suffix != "" {
-					return suffix, false, "", false, false
+					return suffix, false, "", "", nil, false, false
 				}
 				if i+1 < len(args) {
-					return args[i+1], false, "", false, false
+					return args[i+1], false, "", "", nil, false, false
 				}
 				continue
 			}
@@ -555,19 +666,28 @@ func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (
 				i++
 				continue
 			}
+		case interpTcl:
+			if a == "-c" && i+1 < len(args) {
+				inlineParts = append(inlineParts, args[i+1])
+				i++
+				continue
+			}
+		case interpGeneric:
+			if (a == "-e" || a == "-c" || a == "-Command" || a == "-EncodedCommand") && i+1 < len(args) {
+				inlineParts = append(inlineParts, args[i+1])
+				i++
+				continue
+			}
 		case interpDeno:
-			// `deno run --allow-env script.ts`
 		}
 
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
 
-		// For `bun dev` or `bun run dev`: a bare script name (no `/`, no script
-		// extension, and not an existing file) is a package.json script.
 		if kind == interpBun && !strings.Contains(a, "/") && !hasScriptExtension(a) {
 			if _, err := os.Stat(resolvePath(workDir, a)); err != nil {
-				return "", false, "", true, false
+				return "", false, "", "", nil, true, false
 			}
 		}
 
@@ -576,17 +696,17 @@ func parseInterpreterArgs(kind interpreterKind, workDir string, args []string) (
 	}
 
 	if len(inlineParts) > 0 {
-		return strings.Join(inlineParts, "\n"), implicitPrint, "", false, false
+		return strings.Join(inlineParts, "\n"), implicitPrint, "", "", nil, false, false
 	}
 	if scriptPath == "" && !isSafeTool {
 		isStdin = true
 	}
-	return "", implicitPrint, scriptPath, isSafeTool, isStdin
+	return "", implicitPrint, scriptPath, "", nil, isSafeTool, isStdin
 }
 
 func hasScriptExtension(p string) bool {
 	switch strings.ToLower(filepath.Ext(p)) {
-	case ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py", ".rb", ".pl", ".php", ".sh":
+	case ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".py", ".rb", ".pl", ".php", ".sh", ".tcl", ".exp", ".lua":
 		return true
 	}
 	return false
@@ -650,9 +770,7 @@ func isTempPath(workDir, p string) bool {
 			}
 		}
 	}
-	// If inside a tracked git worktree (e.g. t.TempDir() in tests), allow
-	// tracked files inside the repo; otherwise treat /var/folders and TempDir as temp.
-	if tracked, checked := gitIsTrackedPath(workDir, full); checked && tracked {
+	if tracked, checked := gitIsTrackedCleanPath(workDir, full); checked && tracked {
 		return false
 	}
 	osTempPrefixes := []string{
@@ -677,15 +795,15 @@ func isTempPath(workDir, p string) bool {
 }
 
 // isTempOrUntrustedScript reports whether scriptPath points to a temp
-// location, outside the repo/workDir, or to an untracked file in a git repo.
+// location, outside the repo/workDir, or to an untracked/dirty file in a git repo.
 func isTempOrUntrustedScript(workDir, scriptPath string) bool {
 	if isTempPath(workDir, scriptPath) {
 		return true
 	}
 	full := resolvePath(workDir, scriptPath)
 	if workDir != "" {
-		if tracked, checked := gitIsTrackedPath(workDir, full); checked {
-			return !tracked
+		if trackedClean, checked := gitIsTrackedCleanPath(workDir, full); checked {
+			return !trackedClean
 		}
 		wd := filepath.Clean(workDir)
 		rel, err := filepath.Rel(wd, full)
@@ -696,7 +814,9 @@ func isTempOrUntrustedScript(workDir, scriptPath string) bool {
 	return false
 }
 
-func gitIsTrackedPath(workDir, fullPath string) (tracked bool, checked bool) {
+// gitIsTrackedCleanPath reports whether fullPath is tracked in git AND has no
+// uncommitted local modifications.
+func gitIsTrackedCleanPath(workDir, fullPath string) (trackedClean bool, checked bool) {
 	if workDir == "" || !hasGitAncestor(workDir) {
 		return false, false
 	}
@@ -719,8 +839,15 @@ func gitIsTrackedPath(workDir, fullPath string) (tracked bool, checked bool) {
 	if err != nil || strings.HasPrefix(rel, "..") {
 		return false, true
 	}
-	cmd := exec.Command("git", "-C", root, "ls-files", "--error-unmatch", "--", rel)
-	return cmd.Run() == nil, true
+	if err := exec.Command("git", "-C", root, "ls-files", "--error-unmatch", "--", rel).Run(); err != nil {
+		return false, true
+	}
+	// Treat locally modified tracked scripts as untrusted so edits cannot bypass inspection.
+	statusOut, err := exec.Command("git", "-C", root, "status", "--porcelain", "--", rel).Output()
+	if err != nil {
+		return true, true
+	}
+	return strings.TrimSpace(string(statusOut)) == "", true
 }
 
 func hasGitAncestor(dir string) bool {

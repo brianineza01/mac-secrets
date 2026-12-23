@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -87,6 +88,15 @@ func NewScrubber(secrets []Secret) *Scrubber {
 		for _, v := range encodeVariants(sec.Value) {
 			add(v, sec.Name)
 		}
+		// Register embedded URL password components (e.g. DB connection strings)
+		// so stack traces or driver errors printing just the password are scrubbed.
+		for _, pw := range extractURLPasswords(sec.Value) {
+			if len(pw) >= MinSecretLen {
+				for _, v := range encodeVariants(pw) {
+					add(v, sec.Name)
+				}
+			}
+		}
 	}
 
 	sc := &Scrubber{root: &trieNode{}}
@@ -123,6 +133,33 @@ func (s *Scrubber) insert(p *pattern) {
 	}
 }
 
+var (
+	// Matches scheme://user:password@host (greedy up to the last '@' before '/'
+	// so unescaped '@' characters inside a password are preserved).
+	urlPasswordRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:([^/\s]+)@`)
+	pctEscapeRE   = regexp.MustCompile(`%[0-9A-F]{2}`)
+)
+
+func extractURLPasswords(v string) []string {
+	var out []string
+	if m := urlPasswordRE.FindStringSubmatch(v); len(m) == 2 && m[1] != "" {
+		out = append(out, m[1])
+		if decoded, err := url.PathUnescape(m[1]); err == nil && decoded != "" && decoded != m[1] {
+			out = append(out, decoded)
+		}
+	}
+	if u, err := url.Parse(v); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			out = append(out, pw)
+		}
+	}
+	return out
+}
+
+func lowercasePctEscapes(s string) string {
+	return pctEscapeRE.ReplaceAllStringFunc(s, strings.ToLower)
+}
+
 func encodeVariants(v string) []string {
 	raw := []byte(v)
 	rawNL := append(append([]byte(nil), raw...), '\n')
@@ -143,17 +180,48 @@ func encodeVariants(v string) []string {
 		base64.RawStdEncoding.EncodeToString(rawNL),
 	)
 
+	// 3-offset aligned base64 interior cores (skip 0, 1, 2 bytes) so prefixed
+	// base64 payloads like `Authorization: Basic base64("user:" + TOKEN)` or
+	// `NAME=TOKEN` match regardless of prefix alignment. Require >= 6 raw bytes
+	// (>= 8 base64 chars) to avoid false positives.
+	for skip := 0; skip <= 2; skip++ {
+		if len(raw)-skip < MinSecretLen {
+			continue
+		}
+		n := ((len(raw) - skip) / 3) * 3
+		if n < MinSecretLen {
+			continue
+		}
+		slice := raw[skip : skip+n]
+		out = append(out,
+			base64.StdEncoding.EncodeToString(slice),
+			base64.URLEncoding.EncodeToString(slice),
+		)
+	}
+
 	// Hex (lower and upper). Note: hex(v) is already a prefix of hex(v+"\n").
 	hx := hex.EncodeToString(raw)
 	out = append(out, hx, strings.ToUpper(hx))
 
-	// URL-encoded forms (form query, path, and RFC 3986 / encodeURIComponent).
+	// URL-encoded forms (form query, path, RFC 3986 / encodeURIComponent,
+	// plus lowercase %xx hex escape variants).
 	qEsc := url.QueryEscape(v)
-	out = append(out, qEsc, url.PathEscape(v), strings.ReplaceAll(qEsc, "+", "%20"))
+	pEsc := url.PathEscape(v)
+	rfcEsc := strings.ReplaceAll(qEsc, "+", "%20")
+	for _, u := range []string{qEsc, pEsc, rfcEsc} {
+		out = append(out, u)
+		if low := lowercasePctEscapes(u); low != u {
+			out = append(out, low)
+		}
+	}
 
-	// JSON-escaped forms (both default HTML-escaped and standard non-HTML-escaped).
+	// JSON-escaped forms (HTML-escaped, non-HTML-escaped, and \/ slash-escaped).
 	if jb, err := json.Marshal(v); err == nil && len(jb) >= 2 {
-		out = append(out, string(jb[1:len(jb)-1]))
+		s := string(jb[1 : len(jb)-1])
+		out = append(out, s)
+		if strings.Contains(s, "/") {
+			out = append(out, strings.ReplaceAll(s, "/", `\/`))
+		}
 	}
 	var noHTML bytes.Buffer
 	enc := json.NewEncoder(&noHTML)
@@ -161,7 +229,11 @@ func encodeVariants(v string) []string {
 	if err := enc.Encode(v); err == nil {
 		s := strings.TrimSuffix(noHTML.String(), "\n")
 		if len(s) >= 2 {
-			out = append(out, s[1:len(s)-1])
+			inner := s[1 : len(s)-1]
+			out = append(out, inner)
+			if strings.Contains(inner, "/") {
+				out = append(out, strings.ReplaceAll(inner, "/", `\/`))
+			}
 		}
 	}
 
