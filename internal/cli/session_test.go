@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/store"
 )
 
 func TestSessionShell(t *testing.T) {
@@ -136,7 +137,13 @@ func TestInjectScriptSafeAndRefused(t *testing.T) {
 	}
 
 	h.auth.Err = nil
-	app := &App{Stdin: strings.NewReader(""), Stdout: brokenWriter{}, Stderr: &bytes.Buffer{}, Getenv: func(k string) string { return h.env[k] }, Auth: h.auth, Keys: h.keys}
+	app := &App{
+		Stdin: strings.NewReader(""), Stdout: brokenWriter{}, Stderr: &bytes.Buffer{},
+		Getenv: func(k string) string { return h.env[k] }, Auth: h.auth, Keys: h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: os.Getppid(), Path: "/bin/sh"}}}
+		},
+	}
 	defer app.Close()
 	root := NewRootCmd(app)
 	root.SetArgs([]string{"__inject-script"})

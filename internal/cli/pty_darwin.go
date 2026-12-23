@@ -46,7 +46,20 @@ func openPTY() (master, slave *os.File, err error) {
 		cleanupMaster()
 		return nil, nil, fmt.Errorf("open %s: %w", slaveName, err)
 	}
+	// Put master in non-blocking mode so os.File uses Go's netpoller and Close()
+	// reliably interrupts blocked reads if a background child holds slave open.
+	_ = unix.SetNonblock(mfd, true)
 	return os.NewFile(uintptr(mfd), "/dev/ptmx"), os.NewFile(uintptr(sfd), slaveName), nil
+}
+
+// isForegroundTTY reports whether this process group currently owns the
+// controlling terminal attached to f, preventing SIGTTOU when backgrounded.
+func isForegroundTTY(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	pgrp, err := unix.IoctlGetInt(int(f.Fd()), unix.TIOCGPGRP)
+	return err == nil && pgrp == syscall.Getpgrp()
 }
 
 func syncWinsize(srcFD, dstFD int) {
@@ -65,6 +78,13 @@ func ptySysProcAttr() *syscall.SysProcAttr {
 	}
 }
 
+func killProcess(pid int, sig syscall.Signal) {
+	if pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(pid, sig)
+}
+
 func killProcessGroup(pid int, sig syscall.Signal) {
 	if pid <= 0 {
 		return
@@ -72,7 +92,11 @@ func killProcessGroup(pid int, sig syscall.Signal) {
 	_ = syscall.Kill(-pid, sig)
 }
 
-func forwardSignalsList() []os.Signal {
+func forwardSignalsList(sharedTTY bool) []os.Signal {
+	if sharedTTY {
+		// Terminal driver already delivers SIGINT/SIGQUIT to the foreground group.
+		return []os.Signal{syscall.SIGTERM, syscall.SIGHUP}
+	}
 	return []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
 }
 

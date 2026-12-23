@@ -135,16 +135,25 @@ func (a *App) guardAgentExpose(command string, allowAgent bool) error {
 	if !agentCtx.IsAgent {
 		return nil
 	}
+	v, envs, targetErr := a.targets()
 	if allowAgent {
-		if v, envs, err := a.targets(); err == nil && len(envs) > 0 {
-			_ = v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", fmt.Sprintf("%s --allow-agent (%s)", command, agentCtx.Signal))
+		if targetErr != nil {
+			return targetErr
+		}
+		if len(envs) > 0 {
+			if err := v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", fmt.Sprintf("%s --allow-agent (%s)", command, agentCtx.Signal)); err != nil {
+				return fmt.Errorf("record audit event for --allow-agent: %w", err)
+			}
 		}
 		return nil
 	}
-	if v, envs, err := a.targets(); err == nil && len(envs) > 0 {
-		_ = v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("%s blocked in agent session (%s)", command, agentCtx.Signal))
+	blockErr := fmt.Errorf("%s is blocked in an agent session (%s); use \"mac-secrets run -- <command>\" instead, or pass --allow-agent to override", command, agentCtx.Signal)
+	if targetErr == nil && len(envs) > 0 {
+		if err := v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("%s blocked in agent session (%s)", command, agentCtx.Signal)); err != nil {
+			return fmt.Errorf("%w (audit write failed: %v)", blockErr, err)
+		}
 	}
-	return fmt.Errorf("%s is blocked in an agent session (%s); use \"mac-secrets run -- <command>\" instead, or pass --allow-agent to override", command, agentCtx.Signal)
+	return blockErr
 }
 
 // DefaultDBPath is ~/Library/Application Support/mac-secrets/secrets.db.

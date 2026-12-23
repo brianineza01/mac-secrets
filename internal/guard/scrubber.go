@@ -147,8 +147,9 @@ func encodeVariants(v string) []string {
 	hx := hex.EncodeToString(raw)
 	out = append(out, hx, strings.ToUpper(hx))
 
-	// URL-encoded forms.
-	out = append(out, url.QueryEscape(v), url.PathEscape(v))
+	// URL-encoded forms (form query, path, and RFC 3986 / encodeURIComponent).
+	qEsc := url.QueryEscape(v)
+	out = append(out, qEsc, url.PathEscape(v), strings.ReplaceAll(qEsc, "+", "%20"))
 
 	// JSON-escaped forms (both default HTML-escaped and standard non-HTML-escaped).
 	if jb, err := json.Marshal(v); err == nil && len(jb) >= 2 {
@@ -169,8 +170,7 @@ func encodeVariants(v string) []string {
 
 // StreamScrubber is a stateful sliding-window io.Writer for a single output
 // stream (stdout, stderr, or PTY). It holds back only trailing bytes that are
-// an active prefix of a secret pattern, so interactive output flushes without
-// artificial latency.
+// an active prefix of a secret pattern, flushing all other output immediately.
 type StreamScrubber struct {
 	scrubber *Scrubber
 	dst      io.Writer
@@ -273,8 +273,9 @@ func (w *StreamScrubber) process(eof bool) error {
 		}
 
 		// If we hit the end of the current buffer while longer patterns could
-		// still match, hold back from i until more bytes arrive (unless EOF).
-		if reachedEnd && !eof && len(cur.children) > 0 {
+		// still match, hold back from i until more bytes arrive (unless EOF, or
+		// fail mode already has a complete match and must abort immediately).
+		if reachedEnd && !eof && len(cur.children) > 0 && !(w.mode == RedactModeFail && best != nil) {
 			if err := flushSafe(i); err != nil {
 				return err
 			}

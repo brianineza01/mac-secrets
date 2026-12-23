@@ -49,6 +49,7 @@ func TestScrubberVariantsAndMinLength(t *testing.T) {
 	hexUp := strings.ToUpper(hexLow)
 	urlQ := url.QueryEscape(val)
 	urlP := url.PathEscape(val)
+	urlRFC3986 := strings.ReplaceAll(urlQ, "+", "%20")
 	jb, _ := json.Marshal(val)
 	jsonEsc := string(jb[1 : len(jb)-1])
 	crlf := strings.ReplaceAll(val, "\n", "\r\n")
@@ -70,6 +71,7 @@ func TestScrubberVariantsAndMinLength(t *testing.T) {
 		{"hex_upper", "hex=" + hexUp + "!", "hex=[REDACTED:API_KEY]!"},
 		{"url_query", "q=" + urlQ + "&x=1", "q=[REDACTED:API_KEY]&x=1"},
 		{"url_path", "p/" + urlP + "/end", "p/[REDACTED:API_KEY]/end"},
+		{"url_rfc3986", "c=" + urlRFC3986 + "&ok=1", "c=[REDACTED:API_KEY]&ok=1"},
 		{"json_escaped", `{"k":"` + jsonEsc + `"}`, `{"k":"[REDACTED:API_KEY]"}`},
 	}
 
@@ -129,5 +131,15 @@ func TestScrubberFailModeAbortsWithoutLeaking(t *testing.T) {
 	}
 	if len(leaks) != 1 || leaks[0] != "STRIPE_KEY" {
 		t.Fatalf("leaks = %v", leaks)
+	}
+
+	// Regression: fail mode must abort immediately on a complete match even
+	// when that match is a prefix of a longer pattern (e.g. raw vs padded base64),
+	// without waiting for EOF or more bytes.
+	b64Raw := base64.RawStdEncoding.EncodeToString([]byte(secret))
+	var immediate bytes.Buffer
+	stream := sc.NewStream(&immediate, RedactModeFail, nil)
+	if _, err := stream.Write([]byte(b64Raw)); !errors.Is(err, ErrSecretLeak) {
+		t.Fatalf("fail mode delayed abort on base64 prefix: err=%v out=%q", err, immediate.String())
 	}
 }

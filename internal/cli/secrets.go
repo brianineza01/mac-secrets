@@ -198,6 +198,7 @@ func (a *App) showCmd() *cobra.Command {
 
 func (a *App) cpCmd() *cobra.Command {
 	var clearAfter time.Duration
+	var allowAgent bool
 	cmd := &cobra.Command{
 		Use: "cp <key>", Aliases: []string{"copy"}, Short: "Copy a secret to the clipboard (asks for Touch ID / password)", Args: cobra.ExactArgs(1), ValidArgsFunction: a.completeFirstSecret,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -220,6 +221,9 @@ func (a *App) cpCmd() *cobra.Command {
 					au.Output += " (cleared after " + duration.String() + ")"
 				}
 			})
+			if err := a.guardAgentExpose("cp", allowAgent); err != nil {
+				return err
+			}
 			val, err := a.reveal(args[0], "copy")
 			if err != nil {
 				return err
@@ -243,6 +247,7 @@ func (a *App) cpCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().DurationVar(&clearAfter, "clear-after", 45*time.Second, "clear clipboard after duration (0 disables; env: "+EnvClipTime+")")
+	cmd.Flags().BoolVar(&allowAgent, "allow-agent", false, "allow copying a secret to clipboard inside an agent session (audit-logged)")
 	return cmd
 }
 
@@ -750,7 +755,9 @@ func (a *App) runCmd() *cobra.Command {
 			agentCtx := a.agentContext()
 			if noGuard {
 				if len(envs) > 0 {
-					_ = v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", "run --no-guard")
+					if err := v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", "run --no-guard"); err != nil {
+						return fmt.Errorf("record audit event for --no-guard: %w", err)
+					}
 				}
 			} else {
 				wd, _ := os.Getwd()
@@ -771,10 +778,13 @@ func (a *App) runCmd() *cobra.Command {
 				decision := eval.Evaluate(req)
 				switch decision.Action {
 				case guard.ActionBlock:
+					blockErr := fmt.Errorf("blocked by secret guard [%s]: %s (pass --no-guard to override)", decision.RuleID, decision.Reason)
 					if len(envs) > 0 {
-						_ = v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run blocked [%s]: %s", decision.RuleID, decision.Reason))
+						if err := v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run blocked [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
+							return fmt.Errorf("%w (audit write failed: %v)", blockErr, err)
+						}
 					}
-					return fmt.Errorf("blocked by secret guard [%s]: %s (pass --no-guard to override)", decision.RuleID, decision.Reason)
+					return blockErr
 				case guard.ActionEscalate:
 					esc := a.Escalator
 					if esc == nil {
@@ -785,17 +795,22 @@ func (a *App) runCmd() *cobra.Command {
 						return err
 					}
 					if !allowed {
-						if len(envs) > 0 {
-							_ = v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run escalated/denied [%s]: %s", decision.RuleID, decision.Reason))
-						}
 						if reason == "" {
 							reason = fmt.Sprintf("escalated command denied [%s]: %s", decision.RuleID, decision.Reason)
 						}
-						return errors.New(reason)
+						denyErr := errors.New(reason)
+						if len(envs) > 0 {
+							if err := v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run escalated/denied [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
+								return fmt.Errorf("%w (audit write failed: %v)", denyErr, err)
+							}
+						}
+						return denyErr
 					}
 					if allowEscalated {
 						if len(envs) > 0 {
-							_ = v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", fmt.Sprintf("run --allow-escalated [%s]: %s", decision.RuleID, decision.Reason))
+							if err := v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", fmt.Sprintf("run --allow-escalated [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
+								return fmt.Errorf("record audit event for --allow-escalated: %w", err)
+							}
 						}
 					} else if !agentCtx.IsAgent {
 						a.note("guard notice [%s]: %s (output redaction active)", decision.RuleID, decision.Reason)
@@ -803,7 +818,9 @@ func (a *App) runCmd() *cobra.Command {
 				}
 			}
 			if noRedact && len(envs) > 0 {
-				_ = v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", "run --no-redact")
+				if err := v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", "run --no-redact"); err != nil {
+					return fmt.Errorf("record audit event for --no-redact: %w", err)
+				}
 			}
 
 			sets, err := v.RevealForRun(cmd.Context(), envs, keys)

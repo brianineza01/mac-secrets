@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brianineza/mac-secrets/internal/guard"
 	"github.com/brianineza/mac-secrets/internal/store"
@@ -246,7 +247,7 @@ func TestAgentSessionGuardsShowExportAndInjectScript(t *testing.T) {
 
 	// Via CLAUDECODE env var
 	h.env["CLAUDECODE"] = "1"
-	for _, args := range [][]string{{"show", "API_KEY"}, {"export"}, {"__inject-script"}} {
+	for _, args := range [][]string{{"show", "API_KEY"}, {"cp", "API_KEY"}, {"export"}, {"__inject-script"}} {
 		h.auth.Reasons = nil
 		h.fail("blocked in an agent session", args...)
 		if len(h.auth.Reasons) != 0 {
@@ -256,6 +257,10 @@ func TestAgentSessionGuardsShowExportAndInjectScript(t *testing.T) {
 	// Explicit override --allow-agent succeeds
 	if got := h.ok("", "show", "--allow-agent", "API_KEY"); got != "sk-live-secret-123456" {
 		t.Fatalf("show --allow-agent = %q", got)
+	}
+	h.ok("", "cp", "--allow-agent", "API_KEY")
+	if string(h.clipboard) != "sk-live-secret-123456" {
+		t.Fatalf("cp --allow-agent clipboard = %q", h.clipboard)
 	}
 	if got := h.ok("", "export", "--allow-agent"); !strings.Contains(got, "API_KEY=") {
 		t.Fatalf("export --allow-agent = %q", got)
@@ -274,4 +279,121 @@ func TestAgentSessionGuardsShowExportAndInjectScript(t *testing.T) {
 	h.parents = []store.Process{{PID: 99, Path: "/usr/local/bin/claude"}}
 	h.fail("parent:claude", "show", "API_KEY")
 	h.parents = nil
+}
+
+func TestSupervisedRunBackgroundDescendantAndWriteErrorDoNotHang(t *testing.T) {
+	h := newHarness(t)
+	h.ok("", "add", "API_KEY", "sk-live-secret-123456")
+
+	// 1. Background child inheriting stdout/stderr must not hang `run` for 5s.
+	start := time.Now()
+	_, _, err := h.runSupervised("run", "--", "/bin/sh", "-c", "sleep 5 & exit 0")
+	if err != nil {
+		t.Fatalf("background descendant run failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("run waited %v for background descendant", elapsed)
+	}
+
+	// 2. Destination write error must propagate without deadlocking the child.
+	var errb bytes.Buffer
+	app := &App{
+		Stdin:    strings.NewReader(""),
+		Stdout:   brokenWriter{},
+		Stderr:   &errb,
+		Getenv:   func(k string) string { return h.env[k] },
+		Environ:  func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
+		LookPath: exec.LookPath,
+		Auth:     h.auth,
+		Keys:     h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: 1, Path: "/bin/sh"}}}
+		},
+	}
+	app.Supervise = app.superviseChild
+	defer app.Close()
+	root := NewRootCmd(app)
+	root.SetArgs([]string{"run", "--", "/bin/sh", "-c", "yes hello | head -n 5000"})
+	err = root.Execute()
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("write error = %v, want disk full", err)
+	}
+}
+
+func TestSupervisedPTYSeparatesRedirectedStderrAndScrubsBoth(t *testing.T) {
+	if !ptySupported {
+		t.Skip("PTY test requires darwin")
+	}
+	// Allocate a host PTY so supervisePTY has a real TTY for stdin/stdout while
+	// stderr is redirected to a non-TTY buffer (simulating `2>err.log`).
+	hostMaster, hostSlave, err := openPTY()
+	if err != nil {
+		t.Skipf("openPTY unavailable in environment: %v", err)
+	}
+	defer hostMaster.Close()
+	defer hostSlave.Close()
+
+	var stderrBuf bytes.Buffer
+	secret := "sk-live-pty-secret-999999"
+	app := &App{
+		Stdin:     hostSlave,
+		Stdout:    hostSlave,
+		Stderr:    &stderrBuf,
+		StdinTTY:  true,
+		StdoutTTY: true,
+	}
+
+	// Drain hostMaster asynchronously and send a line to child stdin through the PTY.
+	var ptyOut bytes.Buffer
+	doneRead := make(chan struct{})
+	go func() {
+		defer close(doneRead)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := hostMaster.Read(buf)
+			if n > 0 {
+				ptyOut.Write(buf[:n])
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_, _ = hostMaster.Write([]byte("ping\n"))
+	}()
+
+	err = app.supervisePTY(
+		context.Background(),
+		"/bin/sh",
+		[]string{"/bin/sh", "-c", `IFS= read -r line; printf 'in=%s out=%s\n' "$line" "$API_KEY"; printf 'err=%s\n' "$API_KEY" >&2`},
+		[]string{"PATH=" + os.Getenv("PATH"), "API_KEY=" + secret},
+		hostSlave,
+		hostSlave,
+		RunOptions{
+			Secrets:    []guard.Secret{{Name: "API_KEY", Value: secret}},
+			RedactMode: guard.RedactModeRedact,
+		},
+	)
+	// Allow buffered bytes to flush to hostMaster, then close master to stop reader.
+	time.Sleep(20 * time.Millisecond)
+	_ = hostMaster.Close()
+	<-doneRead
+
+	if err != nil {
+		t.Fatalf("supervisePTY failed: %v", err)
+	}
+	if strings.Contains(ptyOut.String(), secret) || strings.Contains(stderrBuf.String(), secret) {
+		t.Fatalf("secret leaked! pty=%q stderr=%q", ptyOut.String(), stderrBuf.String())
+	}
+	if !strings.Contains(ptyOut.String(), "in=ping out=[REDACTED:API_KEY]") {
+		t.Errorf("pty stdout missing scrubbed output: %q", ptyOut.String())
+	}
+	if !strings.Contains(stderrBuf.String(), "err=[REDACTED:API_KEY]") {
+		t.Errorf("redirected stderr missing scrubbed output: %q", stderrBuf.String())
+	}
+	if strings.Contains(ptyOut.String(), "err=") {
+		t.Errorf("redirected stderr leaked into PTY stdout: %q", ptyOut.String())
+	}
 }

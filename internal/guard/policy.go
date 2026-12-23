@@ -109,10 +109,11 @@ func (g ASTGuard) Evaluate(req Request) PolicyDecision {
 		maxDepth = 8
 	}
 	st := &evalState{
-		req:      req,
-		tainted:  make(map[string]string, len(req.SecretNames)),
-		maxDepth: maxDepth,
-		decision: PolicyDecision{Action: ActionAllow},
+		req:           req,
+		tainted:       make(map[string]string, len(req.SecretNames)),
+		pipedUpstream: map[*syntax.Stmt]bool{},
+		maxDepth:      maxDepth,
+		decision:      PolicyDecision{Action: ActionAllow},
 	}
 	for k := range req.SecretNames {
 		st.tainted[k] = k
@@ -126,11 +127,12 @@ func (g ASTGuard) Evaluate(req Request) PolicyDecision {
 }
 
 type evalState struct {
-	req      Request
-	tainted  map[string]string // shell var -> original secret name
-	commands []string
-	maxDepth int
-	decision PolicyDecision
+	req           Request
+	tainted       map[string]string // shell var -> original secret name
+	pipedUpstream map[*syntax.Stmt]bool
+	commands      []string
+	maxDepth      int
+	decision      PolicyDecision
 }
 
 func (s *evalState) merge(d PolicyDecision) {
@@ -172,6 +174,21 @@ var shellBinaries = map[string]bool{
 	"mksh": true,
 }
 
+// emitterCommands output their arguments or stdin directly to stdout.
+var emitterCommands = map[string]bool{
+	"echo":   true,
+	"printf": true,
+	"cat":    true,
+	"print":  true,
+}
+
+var clipboardCommands = map[string]bool{
+	"pbcopy":  true,
+	"xclip":   true,
+	"xsel":    true,
+	"wl-copy": true,
+}
+
 var directSinkCommands = map[string]bool{
 	"echo":    true,
 	"printf":  true,
@@ -198,6 +215,17 @@ var obfuscationCommands = map[string]bool{
 	"sed":      true,
 	"uuencode": true,
 	"openssl":  true,
+}
+
+var passthroughStdoutSinks = map[string]bool{
+	"cat":  true,
+	"head": true,
+	"tail": true,
+	"more": true,
+	"less": true,
+	"fold": true,
+	"cut":  true,
+	"fmt":  true,
 }
 
 // evalArgv evaluates a direct command + arguments slice (from CLI argv or from
@@ -233,6 +261,11 @@ func (s *evalState) evalArgv(argv []string, depth int) {
 	base := filepath.Base(argv[0])
 	args := argv[1:]
 	s.addCommand(base)
+
+	// `command -v` / `command -V` only resolves command paths; it does not run them.
+	if base == "command" && (hasFlag(args, "-v") || hasFlag(args, "-V")) {
+		return
+	}
 
 	// Unwrap `env`: dump if no subcommand, else inspect the inner command.
 	if base == "env" {
@@ -294,7 +327,7 @@ func (s *evalState) evalArgv(argv []string, depth int) {
 	if directSinkCommands[base] {
 		if refs := s.findSecretRefsInStrings(args); len(refs) > 0 {
 			sink := "stdout"
-			if base == "pbcopy" || base == "xclip" || base == "xsel" || base == "wl-copy" {
+			if clipboardCommands[base] {
 				sink = "clipboard"
 			} else if base == "tee" {
 				sink = "file"
@@ -334,6 +367,60 @@ func (s *evalState) evalArgv(argv []string, depth int) {
 	if d, handled := s.evalInterpreter(base, args); handled {
 		s.merge(d)
 		return
+	}
+
+	// Directly executed shebang scripts (e.g. `./leak.sh`, `/tmp/leak.py`).
+	if strings.Contains(argv[0], "/") {
+		s.evalDirectExecutableScript(argv[0], depth+1)
+	}
+}
+
+// evalDirectExecutableScript inspects a directly invoked path (containing `/`)
+// if it is a regular script with a `#!` shebang, routing it through the same
+// shell/interpreter trust policy as explicit interpreter invocations.
+func (s *evalState) evalDirectExecutableScript(scriptPath string, depth int) {
+	content, ok := readSmallFile(s.req.WorkDir, scriptPath)
+	if !ok || !strings.HasPrefix(content, "#!") {
+		return
+	}
+	firstLine, _, _ := strings.Cut(content[2:], "\n")
+	fields := strings.Fields(strings.TrimSpace(firstLine))
+	if len(fields) == 0 {
+		return
+	}
+	interp := filepath.Base(fields[0])
+	if interp == "env" {
+		inner := unwrapEnv(fields[1:])
+		if len(inner) == 0 {
+			return
+		}
+		interp = filepath.Base(inner[0])
+	}
+	if shellBinaries[interp] {
+		s.evalShellScriptFile(interp, scriptPath, depth)
+		return
+	}
+	if _, ok := classifyInterpreter(interp); ok {
+		if d, handled := s.evalInterpreterScriptFile(interp, scriptPath); handled {
+			s.merge(d)
+		}
+		return
+	}
+	if isTempOrUntrustedScript(s.req.WorkDir, scriptPath) {
+		ruleID := "interpreter-untrusted-script"
+		if isTempPath(s.req.WorkDir, scriptPath) {
+			ruleID = "interpreter-temp-script"
+		}
+		s.merge(PolicyDecision{
+			Action: ActionEscalate,
+			RuleID: ruleID,
+			Reason: fmt.Sprintf("executing temp or untracked script %q", scriptPath),
+			Metadata: Metadata{
+				Command:     filepath.Base(scriptPath),
+				Interpreter: interp,
+				ScriptPath:  scriptPath,
+			},
+		})
 	}
 }
 
@@ -479,11 +566,6 @@ func unwrapWrapper(base string, args []string) []string {
 			base = "" // only skip one duration
 			continue
 		}
-		// arch -arm64 cmd
-		if base == "arch" && i == 0 && strings.HasPrefix(a, "-") {
-			i++
-			continue
-		}
 		break
 	}
 	if i >= len(args) {
@@ -493,56 +575,58 @@ func unwrapWrapper(base string, args []string) []string {
 }
 
 // evalShellInvocation inspects `sh`/`bash`/`zsh` invocations for `-c`, script
-// file arguments, or stdin execution.
+// file arguments, or stdin execution. It handles clustered flags (`-eo pipefail`,
+// `-lc`), intervening flags after `-c` (`sh -c -e '...'`), and `--`.
 func (s *evalState) evalShellInvocation(shell string, args []string, depth int) {
-	inlineCode := ""
 	hasC := false
-	scriptFile := ""
+	firstPositional := ""
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--version" || a == "--help" {
+			return
+		}
 		if a == "--" {
 			if i+1 < len(args) {
-				if hasC {
-					inlineCode = args[i+1]
-				} else {
-					scriptFile = args[i+1]
-				}
+				firstPositional = args[i+1]
 			}
 			break
 		}
-		if a == "-o" || a == "+o" {
-			i++ // skip option name (e.g. -o pipefail)
-			continue
+		if a == "-" {
+			if i+1 < len(args) {
+				firstPositional = args[i+1]
+			}
+			break
 		}
-		if strings.HasPrefix(a, "-") && len(a) > 1 && !strings.HasPrefix(a, "--") {
-			if strings.ContainsRune(a[1:], 'c') {
-				hasC = true
-				if i+1 < len(args) {
-					inlineCode = args[i+1]
-				}
-				break
+		if strings.HasPrefix(a, "--") {
+			if a == "--rcfile" || a == "--init-file" {
+				i++
 			}
 			continue
 		}
-		if strings.HasPrefix(a, "--") {
+		if (strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+")) && len(a) > 1 {
+			flags := a[1:]
+			if strings.ContainsRune(flags, 'c') && a[0] == '-' {
+				hasC = true
+			}
+			// `-o` / `+o` (standalone or clustered, e.g. `-euo pipefail`) consumes
+			// the next argument as the shell option name.
+			if strings.ContainsRune(flags, 'o') {
+				i++
+			}
 			continue
 		}
-		if hasC {
-			inlineCode = a
-		} else {
-			scriptFile = a
-		}
+		firstPositional = a
 		break
 	}
 
 	if hasC {
-		s.evalShellScript(inlineCode, shell, depth)
+		s.evalShellScript(firstPositional, shell, depth)
 		return
 	}
 
-	if scriptFile != "" && scriptFile != "-" {
-		s.evalShellScriptFile(shell, scriptFile, depth)
+	if firstPositional != "" && firstPositional != "-" {
+		s.evalShellScriptFile(shell, firstPositional, depth)
 		return
 	}
 
@@ -661,18 +745,21 @@ func (s *evalState) evalShellScript(src, interpreter string, depth int) {
 }
 
 func (s *evalState) walkFile(file *syntax.File, depth int) {
-	// Pass 1: track taint propagation through variable assignments in document order.
+	// Pass 1: track taint propagation through assignments and mark piped
+	// upstream statements so pipelines like `echo "$TOKEN" | docker login`
+	// are judged by their downstream consumer.
 	syntax.Walk(file, func(n syntax.Node) bool {
 		switch node := n.(type) {
 		case *syntax.Assign:
 			if node.Name != nil && node.Value != nil {
-				if refs := s.findSecretRefsInNode(node.Value); len(refs) > 0 {
+				if refs := s.findTaintSourcesInWord(node.Value); len(refs) > 0 {
 					s.tainted[node.Name.Value] = refs[0]
 				}
 			}
 		case *syntax.ParamExp:
-			// Indirect parameter expansion: ${!var}, ${!PREFIX*}, zsh ${(P)var}
-			if node.Excl || (node.Flags != nil && strings.Contains(node.Flags.Value, "P")) {
+			// Indirect parameter expansion: ${!var}, ${!PREFIX*}, zsh ${(P)var}.
+			// Skip array key listing `${!arr[@]}` / `${!arr[*]}` which sets Index.
+			if (node.Excl && node.Index == nil) || (node.Flags != nil && strings.Contains(node.Flags.Value, "P")) {
 				s.merge(PolicyDecision{
 					Action: ActionBlock,
 					RuleID: "indirect-env-access",
@@ -681,6 +768,13 @@ func (s *evalState) walkFile(file *syntax.File, depth int) {
 						Sink: "param-indirection",
 					},
 				})
+			}
+		case *syntax.BinaryCmd:
+			if node.Op == syntax.Pipe || node.Op == syntax.PipeAll {
+				stages := flattenPipeline(node)
+				for i := 0; i < len(stages)-1; i++ {
+					s.pipedUpstream[stages[i]] = true
+				}
 			}
 		}
 		return true
@@ -701,7 +795,6 @@ func (s *evalState) walkFile(file *syntax.File, depth int) {
 }
 
 func (s *evalState) inspectStmt(stmt *syntax.Stmt, depth int) {
-	// Check redirections on this statement.
 	var fileTargets []string
 	var redirSecretRefs []string
 	for _, r := range stmt.Redirs {
@@ -726,35 +819,55 @@ func (s *evalState) inspectStmt(stmt *syntax.Stmt, depth int) {
 			}
 		}
 	}
+	redirSecretRefs = uniqueStrings(redirSecretRefs)
 
-	// Collect any secret references anywhere in this statement's command + redirs.
-	stmtRefs := append([]string(nil), redirSecretRefs...)
-	if stmt.Cmd != nil {
-		stmtRefs = append(stmtRefs, s.findSecretRefsInNode(stmt.Cmd)...)
-	}
-	stmtRefs = uniqueStrings(stmtRefs)
-
-	// Block shell redirections writing injected secret vars to files.
-	if len(fileTargets) > 0 && len(stmtRefs) > 0 {
-		cmdName := stmtCommandName(stmt.Cmd)
-		s.merge(PolicyDecision{
-			Action: ActionBlock,
-			RuleID: "secret-file-redirect",
-			Reason: fmt.Sprintf("redirection writes command referencing secret(s) %s to %s", strings.Join(stmtRefs, ", "), fileTargets[0]),
-			Metadata: Metadata{
-				Command:    cmdName,
-				SecretRefs: stmtRefs,
-				Sink:       "file:" + fileTargets[0],
-			},
-		})
+	// Block shell file redirections when writing emitted secrets (from an
+	// emitter command, heredoc/herestring, or env-dump), without blocking
+	// normal tools like `curl -H "Authorization: Bearer $TOKEN" ... > out.json`.
+	if len(fileTargets) > 0 {
+		if emitted := s.stmtEmittedSecrets(stmt, redirSecretRefs); len(emitted) > 0 {
+			cmdName := stmtCommandName(stmt.Cmd)
+			s.merge(PolicyDecision{
+				Action: ActionBlock,
+				RuleID: "secret-file-redirect",
+				Reason: fmt.Sprintf("redirection writes secret(s) %s to %s", strings.Join(emitted, ", "), fileTargets[0]),
+				Metadata: Metadata{
+					Command:    cmdName,
+					SecretRefs: emitted,
+					Sink:       "file:" + fileTargets[0],
+				},
+			})
+		}
 	}
 
 	switch cmd := stmt.Cmd.(type) {
 	case *syntax.DeclClause:
 		s.inspectDeclClause(cmd)
 	case *syntax.CallExpr:
-		s.inspectCallExpr(cmd, redirSecretRefs, depth)
+		s.inspectCallExpr(stmt, cmd, redirSecretRefs, depth)
 	}
+}
+
+// stmtEmittedSecrets returns secret names whose values are emitted on stdout
+// by stmt (via an emitter command, heredoc/herestring, or obfuscation tool),
+// distinguishing secret emission from normal consumers like curl or psql.
+func (s *evalState) stmtEmittedSecrets(stmt *syntax.Stmt, redirSecretRefs []string) []string {
+	if len(redirSecretRefs) > 0 {
+		return redirSecretRefs
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return nil
+	}
+	base := filepath.Base(wordEvalText(call.Args[0]))
+	if !emitterCommands[base] && !obfuscationCommands[base] && base != "tee" {
+		return nil
+	}
+	var refs []string
+	for _, w := range call.Args[1:] {
+		refs = append(refs, s.findSecretRefsInNode(w)...)
+	}
+	return uniqueStrings(refs)
 }
 
 func (s *evalState) inspectDeclClause(dc *syntax.DeclClause) {
@@ -778,13 +891,11 @@ func (s *evalState) inspectDeclClause(dc *syntax.DeclClause) {
 	}
 }
 
-func (s *evalState) inspectCallExpr(call *syntax.CallExpr, redirSecretRefs []string, depth int) {
+func (s *evalState) inspectCallExpr(stmt *syntax.Stmt, call *syntax.CallExpr, redirSecretRefs []string, depth int) {
 	if len(call.Args) == 0 {
 		return
 	}
 
-	// Convert word arguments to strings, preserving unquoted/quoted values for
-	// command & interpreter inspection while also keeping AST secret refs.
 	argv := make([]string, len(call.Args))
 	for i, w := range call.Args {
 		argv[i] = wordEvalText(w)
@@ -813,25 +924,28 @@ func (s *evalState) inspectCallExpr(call *syntax.CallExpr, redirSecretRefs []str
 	callRefs = uniqueStrings(callRefs)
 
 	// Check direct sinks (echo, printf, cat, tee, pbcopy, etc.) with AST secret refs.
+	// Piped emitters (`printf %s "$TOKEN" | docker login --password-stdin`) are
+	// evaluated by inspectPipeline based on their downstream consumer.
 	if directSinkCommands[base] && len(callRefs) > 0 {
-		sink := "stdout"
-		switch base {
-		case "pbcopy", "xclip", "xsel", "wl-copy":
-			sink = "clipboard"
-		case "tee":
-			sink = "file"
+		if !(s.pipedUpstream[stmt] && emitterCommands[base]) {
+			sink := "stdout"
+			if clipboardCommands[base] {
+				sink = "clipboard"
+			} else if base == "tee" {
+				sink = "file"
+			}
+			s.merge(PolicyDecision{
+				Action: ActionBlock,
+				RuleID: "secret-sink",
+				Reason: fmt.Sprintf("%s outputs injected secret variable(s): %s", base, strings.Join(callRefs, ", ")),
+				Metadata: Metadata{
+					Command:    base,
+					SecretRefs: callRefs,
+					Sink:       sink,
+				},
+			})
+			return
 		}
-		s.merge(PolicyDecision{
-			Action: ActionBlock,
-			RuleID: "secret-sink",
-			Reason: fmt.Sprintf("%s outputs injected secret variable(s): %s", base, strings.Join(callRefs, ", ")),
-			Metadata: Metadata{
-				Command:    base,
-				SecretRefs: callRefs,
-				Sink:       sink,
-			},
-		})
-		return
 	}
 
 	// Check obfuscation commands receiving secrets directly via args or here-string/heredoc.
@@ -885,56 +999,113 @@ func (s *evalState) inspectCallExpr(call *syntax.CallExpr, redirSecretRefs []str
 	}
 
 	// Delegate remaining checks (env/printenv/set, nested sh -c, eval literal,
-	// source, python/node/ruby/perl/php/awk/jq) to evalArgv.
+	// source, python/node/ruby/perl/php/awk/jq, shebang scripts) to evalArgv.
+	if s.pipedUpstream[stmt] && emitterCommands[base] {
+		return
+	}
 	s.evalArgv(argv, depth)
 }
 
-// inspectPipeline checks pipelines `a | b | c` for secret flows into
-// obfuscation/encoding/file/clipboard sinks.
+// inspectPipeline checks pipelines `a | b | c` for secret flows from emitters
+// or heredocs into obfuscation/encoding/file/clipboard/stdout-echo sinks, while
+// permitting legitimate stdin consumers like `printf %s "$TOKEN" | docker login`.
 func (s *evalState) inspectPipeline(pipe *syntax.BinaryCmd) {
 	stages := flattenPipeline(pipe)
 	var pipeRefs []string
 	for _, st := range stages {
-		refs := s.findSecretRefsInNode(st)
-		if len(refs) > 0 {
-			pipeRefs = uniqueStrings(append(pipeRefs, refs...))
+		var redirRefs []string
+		var fileTargets []string
+		for _, r := range st.Redirs {
+			target := wordText(r.Word)
+			if isFileWriteRedir(r.Op) && target != "" && target != "/dev/null" {
+				fileTargets = append(fileTargets, target)
+			}
+			if r.Op == syntax.WordHdoc || r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
+				if r.Word != nil {
+					redirRefs = append(redirRefs, s.findSecretRefsInNode(r.Word)...)
+				}
+				if r.Hdoc != nil {
+					redirRefs = append(redirRefs, s.findSecretRefsInNode(r.Hdoc)...)
+				}
+			}
+		}
+		emitted := s.stmtEmittedSecrets(st, uniqueStrings(redirRefs))
+		if len(emitted) > 0 {
+			pipeRefs = uniqueStrings(append(pipeRefs, emitted...))
 			continue
 		}
 		if len(pipeRefs) == 0 {
 			continue
 		}
+
 		cmdName := stmtCommandName(st.Cmd)
-		if obfuscationCommands[cmdName] {
+		switch {
+		case obfuscationCommands[cmdName]:
 			s.merge(PolicyDecision{
 				Action: ActionBlock,
 				RuleID: "secret-obfuscation",
-				Reason: fmt.Sprintf("pipeline sends secret-referencing output (%s) into %s", strings.Join(pipeRefs, ", "), cmdName),
+				Reason: fmt.Sprintf("pipeline sends emitted secret (%s) into %s", strings.Join(pipeRefs, ", "), cmdName),
 				Metadata: Metadata{
 					Command:    cmdName,
 					SecretRefs: pipeRefs,
 					Sink:       "obfuscation:" + cmdName,
 				},
 			})
-		} else if cmdName == "tee" {
+		case cmdName == "tee":
 			s.merge(PolicyDecision{
 				Action: ActionBlock,
 				RuleID: "secret-file-redirect",
-				Reason: fmt.Sprintf("pipeline writes secret-referencing output (%s) via tee", strings.Join(pipeRefs, ", ")),
+				Reason: fmt.Sprintf("pipeline writes emitted secret (%s) via tee", strings.Join(pipeRefs, ", ")),
 				Metadata: Metadata{
 					Command:    cmdName,
 					SecretRefs: pipeRefs,
 					Sink:       "file:tee",
 				},
 			})
-		} else if cmdName == "pbcopy" || cmdName == "xclip" || cmdName == "xsel" || cmdName == "wl-copy" {
+		case clipboardCommands[cmdName]:
 			s.merge(PolicyDecision{
 				Action: ActionBlock,
 				RuleID: "secret-sink",
-				Reason: fmt.Sprintf("pipeline copies secret-referencing output (%s) to clipboard via %s", strings.Join(pipeRefs, ", "), cmdName),
+				Reason: fmt.Sprintf("pipeline copies emitted secret (%s) to clipboard via %s", strings.Join(pipeRefs, ", "), cmdName),
 				Metadata: Metadata{
 					Command:    cmdName,
 					SecretRefs: pipeRefs,
 					Sink:       "clipboard",
+				},
+			})
+		case passthroughStdoutSinks[cmdName] || emitterCommands[cmdName]:
+			if len(fileTargets) > 0 {
+				s.merge(PolicyDecision{
+					Action: ActionBlock,
+					RuleID: "secret-file-redirect",
+					Reason: fmt.Sprintf("pipeline writes emitted secret (%s) to %s", strings.Join(pipeRefs, ", "), fileTargets[0]),
+					Metadata: Metadata{
+						Command:    cmdName,
+						SecretRefs: pipeRefs,
+						Sink:       "file:" + fileTargets[0],
+					},
+				})
+			} else {
+				s.merge(PolicyDecision{
+					Action: ActionBlock,
+					RuleID: "secret-sink",
+					Reason: fmt.Sprintf("pipeline outputs emitted secret (%s) through %s", strings.Join(pipeRefs, ", "), cmdName),
+					Metadata: Metadata{
+						Command:    cmdName,
+						SecretRefs: pipeRefs,
+						Sink:       "stdout",
+					},
+				})
+			}
+		case len(fileTargets) > 0:
+			s.merge(PolicyDecision{
+				Action: ActionBlock,
+				RuleID: "secret-file-redirect",
+				Reason: fmt.Sprintf("pipeline writes emitted secret (%s) to %s", strings.Join(pipeRefs, ", "), fileTargets[0]),
+				Metadata: Metadata{
+					Command:    cmdName,
+					SecretRefs: pipeRefs,
+					Sink:       "file:" + fileTargets[0],
 				},
 			})
 		}
@@ -960,12 +1131,15 @@ func flattenPipeline(b *syntax.BinaryCmd) []*syntax.Stmt {
 	return out
 }
 
-func (s *evalState) findSecretRefsInNode(node syntax.Node) []string {
-	if node == nil || len(s.tainted) == 0 {
+// findTaintSourcesInWord collects secrets directly assigned to a variable
+// (`X=$SECRET`, `X=$(echo $SECRET)`), without tainting the output of normal
+// commands like `R=$(curl -H "Authorization: Bearer $TOKEN" https://...)`.
+func (s *evalState) findTaintSourcesInWord(w *syntax.Word) []string {
+	if w == nil || len(s.tainted) == 0 {
 		return nil
 	}
 	var refs []string
-	syntax.Walk(node, func(n syntax.Node) bool {
+	syntax.Walk(w, func(n syntax.Node) bool {
 		switch x := n.(type) {
 		case *syntax.ParamExp:
 			if x.Param != nil {
@@ -973,10 +1147,34 @@ func (s *evalState) findSecretRefsInNode(node syntax.Node) []string {
 					refs = append(refs, orig)
 				}
 			}
-		case *syntax.Word:
-			// Also catch unparsed single-quoted references only when passed to
-			// nested shells (handled during recursion); ParamExp handles all
-			// real shell expansions.
+		case *syntax.CmdSubst:
+			for _, st := range x.Stmts {
+				var redirRefs []string
+				for _, r := range st.Redirs {
+					if r.Op == syntax.WordHdoc || r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc {
+						redirRefs = append(redirRefs, s.findSecretRefsInNode(r.Word)...)
+						redirRefs = append(redirRefs, s.findSecretRefsInNode(r.Hdoc)...)
+					}
+				}
+				refs = append(refs, s.stmtEmittedSecrets(st, uniqueStrings(redirRefs))...)
+			}
+			return false // do not descend into arbitrary consumer commands
+		}
+		return true
+	})
+	return uniqueStrings(refs)
+}
+
+func (s *evalState) findSecretRefsInNode(node syntax.Node) []string {
+	if node == nil || len(s.tainted) == 0 {
+		return nil
+	}
+	var refs []string
+	syntax.Walk(node, func(n syntax.Node) bool {
+		if x, ok := n.(*syntax.ParamExp); ok && x.Param != nil {
+			if orig, ok := s.tainted[x.Param.Value]; ok {
+				refs = append(refs, orig)
+			}
 		}
 		return true
 	})
@@ -1049,32 +1247,45 @@ func wordText(w *syntax.Word) string {
 	return b.String()
 }
 
-// wordEvalText unwraps outer single/double quotes from a syntax.Word so inline
-// payloads passed to `sh -c '...'` or `python3 -c "..."` decode to the exact
-// script text the child will receive.
+// wordEvalText unwraps outer single/double quotes and unquoted backslash
+// escapes from a syntax.Word so commands like `\env` and inline payloads
+// passed to `sh -c '...'` or `python3 -c "..."` decode to what the child sees.
 func wordEvalText(w *syntax.Word) string {
 	if w == nil {
 		return ""
 	}
 	var b strings.Builder
 	for _, part := range w.Parts {
-		writeWordPart(&b, part)
+		writeWordPart(&b, part, false)
 	}
 	return b.String()
 }
 
-func writeWordPart(b *strings.Builder, part syntax.WordPart) {
+func writeWordPart(b *strings.Builder, part syntax.WordPart, inDblQuote bool) {
 	switch p := part.(type) {
 	case *syntax.Lit:
-		b.WriteString(p.Value)
+		if inDblQuote {
+			b.WriteString(p.Value)
+		} else {
+			writeUnescapedLit(b, p.Value)
+		}
 	case *syntax.SglQuoted:
 		b.WriteString(p.Value)
 	case *syntax.DblQuoted:
 		for _, sub := range p.Parts {
-			writeWordPart(b, sub)
+			writeWordPart(b, sub, true)
 		}
 	default:
 		_ = syntax.NewPrinter().Print(b, part)
+	}
+}
+
+func writeUnescapedLit(b *strings.Builder, s string) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
 	}
 }
 

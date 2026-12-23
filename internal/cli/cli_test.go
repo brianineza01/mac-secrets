@@ -529,6 +529,9 @@ func TestOutputErrorsPropagate(t *testing.T) {
 		app := &App{
 			Stdin: strings.NewReader(""), Stdout: brokenWriter{}, Stderr: &bytes.Buffer{},
 			Getenv: func(k string) string { return h.env[k] }, Auth: h.auth, Keys: h.keys,
+			ProcessAudit: func() store.Audit {
+				return store.Audit{User: "tester", Parents: []store.Process{{PID: os.Getppid(), Path: "/bin/sh"}}}
+			},
 		}
 		root := NewRootCmd(app)
 		root.SetArgs(args)
