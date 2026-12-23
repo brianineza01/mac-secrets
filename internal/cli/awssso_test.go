@@ -170,7 +170,7 @@ func TestAWSSSOLoginBindRunCacheUnlockAndAudit(t *testing.T) {
 
 	// 3. First run on `always` env: prompts once, calls GetRoleCredentials, injects all 5 AWS vars + APP_ENV.
 	h.auth.Reasons = nil
-	_, stderr, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--", "env")
+	_, stderr, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--", "aws")
 	if err != nil {
 		t.Fatalf("first run failed: %v (stderr: %s)", err, stderr)
 	}
@@ -199,7 +199,7 @@ func TestAWSSSOLoginBindRunCacheUnlockAndAudit(t *testing.T) {
 	// 4. Second run 1 minute later: still prompts (`always` policy), hits STS cache without calling AWS.
 	h.now = h.now.Add(1 * time.Minute)
 	h.auth.Reasons = nil
-	_, _, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--", "env")
+	_, _, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--", "aws")
 	if err != nil {
 		t.Fatalf("second run failed: %v", err)
 	}
@@ -212,14 +212,14 @@ func TestAWSSSOLoginBindRunCacheUnlockAndAudit(t *testing.T) {
 
 	// 5. Canceled Touch ID refuses to vend even with warm cache and makes no AWS calls.
 	h.auth.Err = auth.ErrCanceled
-	_, _, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--", "env")
+	_, _, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--", "aws")
 	if !errors.Is(err, auth.ErrCanceled) {
 		t.Fatalf("expected auth.ErrCanceled, got %v", err)
 	}
 	h.auth.Err = nil
 
 	// 6. Verify --prefix/--lowercase transforms APP_ENV while keeping AWS_* raw.
-	_, _, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--prefix", "TF_VAR_", "--lowercase", "--", "env")
+	_, _, err = h.runWithAWS(clients, nil, "-p", "infra", "-e", "prod", "run", "--prefix", "TF_VAR_", "--lowercase", "--", "terraform")
 	if err != nil {
 		t.Fatalf("terraform run failed: %v", err)
 	}
@@ -293,7 +293,7 @@ func TestAWSSSOLoginBindRunCacheUnlockAndAudit(t *testing.T) {
 	}
 	h.auth.Reasons = nil
 	// First run prompts once to unlock infra/dev for 1h.
-	_, _, err = h.runWithAWS(clients, nil, "-p", "infra/dev", "run", "--", "env")
+	_, _, err = h.runWithAWS(clients, nil, "-p", "infra/dev", "run", "--", "aws")
 	if err != nil {
 		t.Fatalf("dev first run failed: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestAWSSSOLoginBindRunCacheUnlockAndAudit(t *testing.T) {
 		t.Fatalf("dev first run prompts = %v", h.auth.Reasons)
 	}
 	// Second run is silent (unlocked) and uses STS cache.
-	_, _, err = h.runWithAWS(clients, nil, "-p", "infra/dev", "run", "--", "env")
+	_, _, err = h.runWithAWS(clients, nil, "-p", "infra/dev", "run", "--", "aws")
 	if err != nil {
 		t.Fatalf("dev second run failed: %v", err)
 	}
@@ -369,7 +369,7 @@ func TestAWSSSOExpiredRefreshTokenCLIError(t *testing.T) {
 
 	// Advance past access token expiry so refresh is attempted and fails.
 	h.now = h.now.Add(10 * time.Minute)
-	_, _, err := h.runWithAWS(clients, nil, "run", "--", "env")
+	_, _, err := h.runWithAWS(clients, nil, "run", "--", "aws")
 	if err == nil {
 		t.Fatal("expected error for expired refresh token")
 	}
@@ -494,7 +494,7 @@ func TestAWSSSOExistingStaticKeysShadowingTFAndLayering(t *testing.T) {
 	}
 
 	// 2. Plain run strips all stale stored + ambient AWS config/cred vars and injects only fresh SSO creds.
-	_, runStderr, err := runWithAmbient("-p", "infra/dev", "run", "--", "env")
+	_, runStderr, err := runWithAmbient("-p", "infra/dev", "run", "--", "aws")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -527,7 +527,7 @@ func TestAWSSSOExistingStaticKeysShadowingTFAndLayering(t *testing.T) {
 	}
 
 	// 3. run --tf must NOT leak stale TF_VAR_aws_access_key_id / TF_VAR_aws_secret_access_key.
-	if _, _, err := runWithAmbient("-p", "infra/dev", "run", "--tf", "--", "env"); err != nil {
+	if _, _, err := runWithAmbient("-p", "infra/dev", "run", "--tf", "--", "terraform"); err != nil {
 		t.Fatalf("run --tf: %v", err)
 	}
 	if !slices.Contains(h.execd, "TF_VAR_app_secret=keep-me") {
@@ -540,7 +540,7 @@ func TestAWSSSOExistingStaticKeysShadowingTFAndLayering(t *testing.T) {
 	}
 
 	// 4. Layered: -e static -e dev (SSO second -> SSO wins).
-	if _, _, err := runWithAmbient("-p", "infra", "-e", "static", "-e", "dev", "run", "--", "env"); err != nil {
+	if _, _, err := runWithAmbient("-p", "infra", "-e", "static", "-e", "dev", "run", "--", "aws"); err != nil {
 		t.Fatalf("layered static+sso: %v", err)
 	}
 	if !slices.Contains(h.execd, "AWS_ACCESS_KEY_ID=ASIAFRESHSSO00000001") {
@@ -549,7 +549,7 @@ func TestAWSSSOExistingStaticKeysShadowingTFAndLayering(t *testing.T) {
 
 	// 5. Layered: -e dev -e static (explicit static second -> later -e wins, SSO not called).
 	callsBefore := ssoMock.calls
-	if _, _, err := runWithAmbient("-p", "infra", "-e", "dev", "-e", "static", "run", "--", "env"); err != nil {
+	if _, _, err := runWithAmbient("-p", "infra", "-e", "dev", "-e", "static", "run", "--", "aws"); err != nil {
 		t.Fatalf("layered sso+static: %v", err)
 	}
 	if ssoMock.calls != callsBefore {

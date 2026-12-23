@@ -159,10 +159,10 @@ func TestHistoryVerbose(t *testing.T) {
 	h := newHarness(t)
 	h.ok("", "add", "A", "one")
 	h.ok("", "add", "B", "two")
-	h.ok("", "run", "--", "env", "API_TOKEN=typed")
+	h.ok("", "run", "--", "myapp", "API_TOKEN=typed")
 	out := h.ok("", "history", "-v", "--action", "reveal")
 	for _, want := range []string{"secret.reveal  default/default/A  (run)", "auth      prompt", "who       ", "via       cli run",
-		"exec      /bin/env  argv: env API_TOKEN=***", "output    environment of the command", "cwd       ", "process   ",
+		"exec      /bin/myapp  argv: myapp API_TOKEN=***", "output    environment of the command", "cwd       ", "process   ",
 		"context   same invocation as above"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("verbose history missing %q:\n%s", want, out)

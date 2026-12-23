@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/brianineza/mac-secrets/internal/auth"
+	"github.com/brianineza/mac-secrets/internal/store"
 )
 
 func TestSessionShell(t *testing.T) {
@@ -58,7 +59,10 @@ func TestSessionEnvironmentReplacement(t *testing.T) {
 		Environ: func() []string {
 			return []string{"API_KEY=old", "MAC_SECRETS_SESSION=old", "PATH=/bin", "API_KEY=older"}
 		},
-		Exec: func(_ string, _ []string, env []string) error { result = env; return nil }, Auth: h.auth, Keys: h.keys}
+		Exec: func(_ string, _ []string, env []string) error { result = env; return nil }, Auth: h.auth, Keys: h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: os.Getppid(), Path: "/bin/sh"}}}
+		}}
 	defer app.Close()
 	root := NewRootCmd(app)
 	root.SetArgs([]string{"shell"})
@@ -73,14 +77,14 @@ func TestSessionEnvironmentReplacement(t *testing.T) {
 func TestSessionMappingAndStatus(t *testing.T) {
 	h := newHarness(t)
 	h.ok("", "add", "KEY", "v")
-	for _, args := range [][]string{{"shell", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"__inject-script", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"export", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"run", "--prefix", "TF_VAR_", "--lowercase", "--tf", "--", "env"}} {
+	for _, args := range [][]string{{"shell", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"__inject-script", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"export", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"run", "--prefix", "TF_VAR_", "--lowercase", "--tf", "--", "myapp"}} {
 		h.fail("both map", args...)
 	}
 	out := h.ok("", "export", "--tf")
 	if !strings.Contains(out, "KEY='v'") || !strings.Contains(out, "TF_VAR_key='v'") {
 		t.Fatal(out)
 	}
-	h.ok("", "run", "--tf", "--", "env")
+	h.ok("", "run", "--tf", "--", "myapp")
 	if !slices.Contains(h.execd, "TF_VAR_key=v") {
 		t.Fatal(h.execd)
 	}
@@ -136,7 +140,13 @@ func TestInjectScriptSafeAndRefused(t *testing.T) {
 	}
 
 	h.auth.Err = nil
-	app := &App{Stdin: strings.NewReader(""), Stdout: brokenWriter{}, Stderr: &bytes.Buffer{}, Getenv: func(k string) string { return h.env[k] }, Auth: h.auth, Keys: h.keys}
+	app := &App{
+		Stdin: strings.NewReader(""), Stdout: brokenWriter{}, Stderr: &bytes.Buffer{},
+		Getenv: func(k string) string { return h.env[k] }, Auth: h.auth, Keys: h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: os.Getppid(), Path: "/bin/sh"}}}
+		},
+	}
 	defer app.Close()
 	root := NewRootCmd(app)
 	root.SetArgs([]string{"__inject-script"})

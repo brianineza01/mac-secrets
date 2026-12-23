@@ -162,6 +162,7 @@ func secretCount(pairs []outputPair) int {
 
 func (a *App) shellCmd() *cobra.Command {
 	var f sessionFlags
+	var allowAgent bool
 	cmd := &cobra.Command{Use: "shell", Short: "Open a shell with the environment's secrets", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shell := a.Getenv("SHELL")
@@ -181,6 +182,9 @@ func (a *App) shellCmd() *cobra.Command {
 				au.ExecArgv = []string{audit.Clean(filepath.Base(shell)), "-i"}
 				au.Output = "environment of a new shell"
 			})
+			if err := a.guardAgentExpose("shell", allowAgent); err != nil {
+				return err
+			}
 			pairs, target, err := a.sessionSecrets(f, "shell")
 			if err != nil {
 				return err
@@ -197,6 +201,7 @@ func (a *App) shellCmd() *cobra.Command {
 			return a.Exec(path, []string{filepath.Base(shell), "-i"}, environ)
 		}}
 	f.register(cmd)
+	cmd.Flags().BoolVar(&allowAgent, "allow-agent", false, "allow opening a secret shell inside an agent session (audit-logged)")
 	return cmd
 }
 
@@ -254,12 +259,16 @@ func writeInjectScript(b *bytes.Buffer, pairs []outputPair, target string) {
 
 func (a *App) injectScriptCmd() *cobra.Command {
 	var f sessionFlags
+	var allowAgent bool
 	cmd := &cobra.Command{Use: "__inject-script", Hidden: true, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a.updateAudit(func(au *store.Audit) {
 				au.Command = "inject"
 				au.Output = "the calling shell (via the mac-secrets hook)"
 			})
+			if err := a.guardAgentExpose("__inject-script", allowAgent); err != nil {
+				return err
+			}
 			pairs, target, err := a.sessionSecrets(f, "inject")
 			if err != nil {
 				return err
@@ -277,6 +286,7 @@ func (a *App) injectScriptCmd() *cobra.Command {
 			return nil
 		}}
 	f.register(cmd)
+	cmd.Flags().BoolVar(&allowAgent, "allow-agent", false, "allow injecting secrets inside an agent session (audit-logged)")
 	return cmd
 }
 

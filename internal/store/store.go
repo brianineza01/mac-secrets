@@ -44,6 +44,8 @@ const (
 	ActionAWSSSOBind    = "aws_sso.bind"
 	ActionAWSSSOUnbind  = "aws_sso.unbind"
 	ActionAWSSSOAccess  = "aws_sso.access"
+	ActionGuardBlock    = "guard.block"
+	ActionGuardOverride = "guard.override"
 )
 
 // NormalizeAction expands a short action name from a filter: "unlock",
