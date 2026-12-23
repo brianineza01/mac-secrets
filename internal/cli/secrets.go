@@ -169,8 +169,7 @@ func (a *App) reveal(name, purpose string) ([]byte, error) {
 }
 
 func (a *App) showCmd() *cobra.Command {
-	var allowAgent bool
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:               "show <key>",
 		Aliases:           []string{"get"},
 		Short:             "Decrypt and print a secret (asks for Touch ID / password)",
@@ -178,7 +177,7 @@ func (a *App) showCmd() *cobra.Command {
 		ValidArgsFunction: a.completeFirstSecret,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a.updateAudit(func(au *store.Audit) { au.Output = a.stdoutTarget() })
-			if err := a.guardAgentExpose("show", allowAgent); err != nil {
+			if err := a.guardAgentExpose("show"); err != nil {
 				return err
 			}
 			val, err := a.reveal(args[0], "show")
@@ -192,13 +191,10 @@ func (a *App) showCmd() *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().BoolVar(&allowAgent, "allow-agent", false, "allow printing a secret inside an agent session (audit-logged)")
-	return cmd
 }
 
 func (a *App) cpCmd() *cobra.Command {
 	var clearAfter time.Duration
-	var allowAgent bool
 	cmd := &cobra.Command{
 		Use: "cp <key>", Aliases: []string{"copy"}, Short: "Copy a secret to the clipboard (asks for Touch ID / password)", Args: cobra.ExactArgs(1), ValidArgsFunction: a.completeFirstSecret,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -221,7 +217,7 @@ func (a *App) cpCmd() *cobra.Command {
 					au.Output += " (cleared after " + duration.String() + ")"
 				}
 			})
-			if err := a.guardAgentExpose("cp", allowAgent); err != nil {
+			if err := a.guardAgentExpose("cp"); err != nil {
 				return err
 			}
 			val, err := a.reveal(args[0], "copy")
@@ -247,7 +243,6 @@ func (a *App) cpCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().DurationVar(&clearAfter, "clear-after", 45*time.Second, "clear clipboard after duration (0 disables; env: "+EnvClipTime+")")
-	cmd.Flags().BoolVar(&allowAgent, "allow-agent", false, "allow copying a secret to clipboard inside an agent session (audit-logged)")
 	return cmd
 }
 
@@ -596,7 +591,7 @@ func exportNameKind(format string) string {
 
 func (a *App) exportCmd() *cobra.Command {
 	var format, prefix string
-	var lower, tf, allowAgent bool
+	var lower, tf bool
 	cmd := &cobra.Command{
 		Use:   "export [key]...",
 		Short: "Print secrets as dotenv, shell, JSON or Terraform tfvars (one Touch ID / password prompt)",
@@ -617,7 +612,7 @@ func (a *App) exportCmd() *cobra.Command {
 				return errors.New("--tf is for environment variables; use -f tfvars for Terraform variable files")
 			}
 			a.updateAudit(func(au *store.Audit) { au.Output = a.stdoutTarget() })
-			if err := a.guardAgentExpose("export", allowAgent); err != nil {
+			if err := a.guardAgentExpose("export"); err != nil {
 				return err
 			}
 			vals, _, err := a.revealLayered(args, "export")
@@ -666,7 +661,6 @@ func (a *App) exportCmd() *cobra.Command {
 	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each name (after --lowercase)")
 	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
 	cmd.Flags().BoolVar(&tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
-	cmd.Flags().BoolVar(&allowAgent, "allow-agent", false, "allow exporting secrets inside an agent session (audit-logged)")
 	return cmd
 }
 
@@ -712,7 +706,7 @@ func collectRunSecretNames(v *vault.Vault, envs []store.Env, keys []string, pref
 func (a *App) runCmd() *cobra.Command {
 	var keys []string
 	var prefix, redactModeStr string
-	var lower, tf, noRedact, noGuard, allowEscalated bool
+	var lower, tf bool
 	cmd := &cobra.Command{
 		Use:   "run [flags] -- <command> [args]...",
 		Short: "Run a command with the environment's secrets as env vars (one prompt)",
@@ -728,22 +722,15 @@ func (a *App) runCmd() *cobra.Command {
 			default:
 				return fmt.Errorf("unknown --redact-mode %q (redact, fail)", redactModeStr)
 			}
-			if noRedact && cmd.Flags().Changed("redact-mode") {
-				return errors.New("cannot combine --no-redact with --redact-mode")
-			}
 
 			path, err := a.LookPath(args[0])
 			if err != nil {
 				return err
 			}
-			outputDesc := "environment of the command"
-			if noRedact {
-				outputDesc = "environment of the command (no-redact)"
-			}
 			a.updateAudit(func(au *store.Audit) {
 				au.ExecPath = audit.Clean(absPath(path))
 				au.ExecArgv = audit.Redact(args)
-				au.Output = outputDesc
+				au.Output = "environment of the command"
 			})
 			v, envs, err := a.targets()
 			if err != nil {
@@ -753,73 +740,54 @@ func (a *App) runCmd() *cobra.Command {
 			// Layer 2: Pre-execution Shell AST & interpreter guard (runs before
 			// Touch ID / decryption using metadata secret names).
 			agentCtx := a.agentContext()
-			if noGuard {
-				if len(envs) > 0 {
-					if err := v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", "run --no-guard"); err != nil {
-						return fmt.Errorf("record audit event for --no-guard: %w", err)
-					}
-				}
-			} else {
-				wd, _ := os.Getwd()
-				if a.audit != nil && a.audit.Cwd != "" {
-					wd = a.audit.Cwd
-				}
-				req := guard.Request{
-					Argv:        args,
-					SecretNames: collectRunSecretNames(v, envs, keys, prefix, lower, tf),
-					WorkDir:     wd,
-					StdinTTY:    a.StdinTTY,
-					Agent:       agentCtx,
-				}
-				eval := a.Evaluator
-				if eval == nil {
-					eval = guard.ASTGuard{}
-				}
-				decision := eval.Evaluate(req)
-				switch decision.Action {
-				case guard.ActionBlock:
-					blockErr := fmt.Errorf("blocked by secret guard [%s]: %s (pass --no-guard to override)", decision.RuleID, decision.Reason)
-					if len(envs) > 0 {
-						if err := v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run blocked [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
-							return fmt.Errorf("%w (audit write failed: %v)", blockErr, err)
-						}
-					}
-					return blockErr
-				case guard.ActionEscalate:
-					esc := a.Escalator
-					if esc == nil {
-						esc = guard.DefaultEscalator{AllowEscalated: allowEscalated}
-					}
-					allowed, reason, err := esc.Approve(cmd.Context(), req, decision)
-					if err != nil {
-						return err
-					}
-					if !allowed {
-						if reason == "" {
-							reason = fmt.Sprintf("escalated command denied [%s]: %s", decision.RuleID, decision.Reason)
-						}
-						denyErr := errors.New(reason)
-						if len(envs) > 0 {
-							if err := v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run escalated/denied [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
-								return fmt.Errorf("%w (audit write failed: %v)", denyErr, err)
-							}
-						}
-						return denyErr
-					}
-					if allowEscalated {
-						if len(envs) > 0 {
-							if err := v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", fmt.Sprintf("run --allow-escalated [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
-								return fmt.Errorf("record audit event for --allow-escalated: %w", err)
-							}
-						}
-					} else if !agentCtx.IsAgent {
-						a.note("guard notice [%s]: %s (output redaction active)", decision.RuleID, decision.Reason)
-					}
-				}
+			wd, _ := os.Getwd()
+			if a.audit != nil && a.audit.Cwd != "" {
+				wd = a.audit.Cwd
 			}
-			if noRedact && len(envs) > 0 {
-				if err := v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", "run --no-redact"); err != nil {
-					return fmt.Errorf("record audit event for --no-redact: %w", err)
+			req := guard.Request{
+				Argv:        args,
+				SecretNames: collectRunSecretNames(v, envs, keys, prefix, lower, tf),
+				WorkDir:     wd,
+				StdinTTY:    a.StdinTTY,
+				Agent:       agentCtx,
+			}
+			eval := a.Evaluator
+			if eval == nil {
+				eval = guard.ASTGuard{}
+			}
+			decision := eval.Evaluate(req)
+			switch decision.Action {
+			case guard.ActionBlock:
+				blockErr := fmt.Errorf("blocked by secret guard [%s]: %s", decision.RuleID, decision.Reason)
+				if len(envs) > 0 {
+					if err := v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run blocked [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
+						return fmt.Errorf("%w (audit write failed: %v)", blockErr, err)
+					}
+				}
+				return blockErr
+			case guard.ActionEscalate:
+				esc := a.Escalator
+				if esc == nil {
+					esc = guard.DefaultEscalator{}
+				}
+				allowed, reason, err := esc.Approve(cmd.Context(), req, decision)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					if reason == "" {
+						reason = fmt.Sprintf("escalated command denied [%s]: %s", decision.RuleID, decision.Reason)
+					}
+					denyErr := errors.New(reason)
+					if len(envs) > 0 {
+						if err := v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("run escalated/denied [%s]: %s", decision.RuleID, decision.Reason)); err != nil {
+							return fmt.Errorf("%w (audit write failed: %v)", denyErr, err)
+						}
+					}
+					return denyErr
+				}
+				if !agentCtx.IsAgent {
+					a.note("guard notice [%s]: %s (output redaction active)", decision.RuleID, decision.Reason)
 				}
 			}
 
@@ -885,7 +853,6 @@ func (a *App) runCmd() *cobra.Command {
 
 			opt := RunOptions{
 				Secrets:    scrubberSecrets,
-				NoRedact:   noRedact,
 				RedactMode: mode,
 				Agent:      agentCtx,
 			}
@@ -902,10 +869,7 @@ func (a *App) runCmd() *cobra.Command {
 	cmd.Flags().StringVar(&prefix, "prefix", "", "prepend this to each variable name (after --lowercase)")
 	cmd.Flags().BoolVar(&lower, "lowercase", false, "lowercase names before applying --prefix")
 	cmd.Flags().BoolVar(&tf, "tf", false, "also add TF_VAR_ copies of lowercase secret names")
-	cmd.Flags().BoolVar(&noRedact, "no-redact", false, "disable stdout/stderr secret redaction (audit-logged)")
 	cmd.Flags().StringVar(&redactModeStr, "redact-mode", string(guard.RedactModeRedact), "output leak handling: redact or fail")
-	cmd.Flags().BoolVar(&noGuard, "no-guard", false, "bypass the pre-execution shell AST command guard (audit-logged)")
-	cmd.Flags().BoolVar(&allowEscalated, "allow-escalated", false, "allow commands flagged as escalated by the pre-execution guard (audit-logged)")
 	return cmd
 }
 

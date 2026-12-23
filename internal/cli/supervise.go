@@ -41,7 +41,6 @@ func (e *ExitError) Unwrap() error { return e.Err }
 // RunOptions configures supervised child execution for `mac-secrets run`.
 type RunOptions struct {
 	Secrets    []guard.Secret
-	NoRedact   bool
 	RedactMode guard.RedactMode
 	Agent      guard.AgentContext
 }
@@ -125,9 +124,6 @@ func (d *dstWriter) Err() error {
 // stderr through the deterministic secret scrubber and preserving exact exit
 // status and 128+signal semantics.
 func (a *App) superviseChild(ctx context.Context, path string, args, env []string, opt RunOptions) error {
-	if opt.NoRedact {
-		return a.supervisePassthrough(ctx, path, args, env)
-	}
 	if ptySupported && a.StdinTTY && a.StdoutTTY && !opt.Agent.IsAgent {
 		if inF, ok1 := a.Stdin.(*os.File); ok1 && isForegroundTTY(inF) {
 			if outF, ok2 := a.Stdout.(*os.File); ok2 {
@@ -142,22 +138,6 @@ func (a *App) superviseChild(ctx context.Context, path string, args, env []strin
 }
 
 var errPTYFallback = errors.New("pty unavailable; falling back to pipes")
-
-func (a *App) supervisePassthrough(ctx context.Context, path string, args, env []string) error {
-	cmd := exec.CommandContext(ctx, path)
-	cmd.Args = args
-	cmd.Env = env
-	cmd.Stdin = a.Stdin
-	cmd.Stdout = a.Stdout
-	cmd.Stderr = a.Stderr
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	stopSig := forwardSignals(cmd.Process.Pid, false, a.StdinTTY)
-	err := cmd.Wait()
-	stopSig()
-	return exitErrorFromWait(err)
-}
 
 func (a *App) supervisePipes(ctx context.Context, path string, args, env []string, opt RunOptions) error {
 	scrubber := guard.NewScrubber(opt.Secrets)
