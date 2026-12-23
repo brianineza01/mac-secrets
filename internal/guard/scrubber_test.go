@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"testing"
@@ -172,5 +174,77 @@ func TestScrubberPrefixedBase64AllAlignments(t *testing.T) {
 		if strings.Contains(got, encoded) {
 			t.Fatalf("prefix %q leaked full base64 %q in %q", prefix, encoded, got)
 		}
+	}
+}
+
+func makeBenchSecrets(n int) []Secret {
+	const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	out := make([]Secret, n)
+	for i := 0; i < n; i++ {
+		c1 := alpha[i%len(alpha)]
+		c2 := alpha[(i*7+3)%len(alpha)]
+		out[i] = Secret{
+			Name:  fmt.Sprintf("SECRET_KEY_%03d", i),
+			Value: fmt.Sprintf("%c%c-live-%03d-a9b8c7d6e5f40123456789abcdef", c1, c2, i),
+		}
+	}
+	return out
+}
+
+func BenchmarkNewScrubber(b *testing.B) {
+	for _, n := range []int{10, 50, 200} {
+		secs := makeBenchSecrets(n)
+		b.Run(fmt.Sprintf("secrets=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = NewScrubber(secs)
+			}
+		})
+	}
+}
+
+func BenchmarkStreamScrubberThroughput(b *testing.B) {
+	line := []byte(`{"ts":"2026-12-23T09:48:01Z","level":"info","service":"api-gateway","req_id":"7f8e9a0b-1c2d-4e5f-8a9b-0c1d2e3f4a5b","status":200,"latency_ms":14.2,"msg":"handled request cleanly"}` + "\n")
+	chunk := bytes.Repeat(line, 180) // ~32 KB per Write, matching io.Copy
+
+	for _, n := range []int{10, 50, 200} {
+		sc := NewScrubber(makeBenchSecrets(n))
+		b.Run(fmt.Sprintf("clean/secrets=%d", n), func(b *testing.B) {
+			b.SetBytes(int64(len(chunk)))
+			b.ReportAllocs()
+			stream := sc.NewStream(io.Discard, RedactModeRedact, nil)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := stream.Write(chunk); err != nil {
+					b.Fatal(err)
+				}
+			}
+			_ = stream.Flush()
+		})
+	}
+}
+
+func BenchmarkASTGuardEvaluate(b *testing.B) {
+	g := ASTGuard{}
+	secrets := make(map[string]bool, 50)
+	for i := 0; i < 50; i++ {
+		secrets[fmt.Sprintf("SECRET_KEY_%03d", i)] = true
+	}
+	cases := []struct {
+		name string
+		argv []string
+	}{
+		{"direct_binary", []string{"terraform", "plan", "-no-color"}},
+		{"shell_psql", []string{"sh", "-c", `psql "$SECRET_KEY_001" -c "select 1"`}},
+		{"shell_curl_jq", []string{"sh", "-c", `curl -s -H "Authorization: Bearer $SECRET_KEY_001" https://api.example.com | jq .status`}},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			req := Request{Argv: tc.argv, SecretNames: secrets}
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = g.Evaluate(req)
+			}
+		})
 	}
 }

@@ -792,7 +792,7 @@ func readSmallFile(workDir, p string) (string, bool) {
 	return string(data), true
 }
 
-func isTempPath(workDir, p string) bool {
+func isAlwaysTempPath(workDir, p string) bool {
 	if strings.HasPrefix(p, "/dev/fd/") || p == "/dev/stdin" {
 		return true
 	}
@@ -801,21 +801,21 @@ func isTempPath(workDir, p string) bool {
 	if eval, err := filepath.EvalSymlinks(full); err == nil {
 		candidates = append(candidates, eval)
 	}
-	alwaysTemp := []string{
-		"/tmp/",
-		"/var/tmp/",
-		"/private/tmp/",
-		"/private/var/tmp/",
-	}
 	for _, c := range candidates {
-		for _, pref := range alwaysTemp {
+		for _, pref := range []string{"/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/tmp/"} {
 			if strings.HasPrefix(c, pref) {
 				return true
 			}
 		}
 	}
-	if tracked, checked := gitIsTrackedCleanPath(workDir, full); checked && tracked {
-		return false
+	return false
+}
+
+func isOSTempPath(workDir, p string) bool {
+	full := resolvePath(workDir, p)
+	candidates := []string{full}
+	if eval, err := filepath.EvalSymlinks(full); err == nil {
+		candidates = append(candidates, eval)
 	}
 	osTempPrefixes := []string{
 		"/private/var/folders/",
@@ -838,10 +838,24 @@ func isTempPath(workDir, p string) bool {
 	return false
 }
 
+func isTempPath(workDir, p string) bool {
+	if isAlwaysTempPath(workDir, p) {
+		return true
+	}
+	if !isOSTempPath(workDir, p) {
+		return false
+	}
+	if tracked, checked := gitIsTrackedCleanPath(workDir, resolvePath(workDir, p)); checked && tracked {
+		return false
+	}
+	return true
+}
+
 // isTempOrUntrustedScript reports whether scriptPath points to a temp
 // location, outside the repo/workDir, or to an untracked/dirty file in a git repo.
+// Checks git at most once per call.
 func isTempOrUntrustedScript(workDir, scriptPath string) bool {
-	if isTempPath(workDir, scriptPath) {
+	if isAlwaysTempPath(workDir, scriptPath) {
 		return true
 	}
 	full := resolvePath(workDir, scriptPath)
@@ -849,13 +863,17 @@ func isTempOrUntrustedScript(workDir, scriptPath string) bool {
 		if trackedClean, checked := gitIsTrackedCleanPath(workDir, full); checked {
 			return !trackedClean
 		}
+		if isOSTempPath(workDir, scriptPath) {
+			return true
+		}
 		wd := filepath.Clean(workDir)
 		rel, err := filepath.Rel(wd, full)
 		if err != nil || strings.HasPrefix(rel, "..") {
 			return true
 		}
+		return false
 	}
-	return false
+	return isOSTempPath(workDir, scriptPath)
 }
 
 // gitIsTrackedCleanPath reports whether fullPath is tracked in git AND has no

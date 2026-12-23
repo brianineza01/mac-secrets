@@ -51,7 +51,8 @@ type trieNode struct {
 // writers.
 type Scrubber struct {
 	root       *trieNode
-	firstByte  [256]*trieNode // fast O(1) root lookup for the common non-matching byte
+	firstByte  [256]*trieNode // root lookup for matches and 1-byte EOF/chunk-end holdback
+	twoByte    [8192]byte     // 65,536-bit L1-resident prefilter on first two bytes of every pattern
 	hasPattern bool
 }
 
@@ -120,9 +121,11 @@ func NewScrubber(secrets []Secret) *Scrubber {
 }
 
 func (s *Scrubber) insert(p *pattern) {
-	if len(p.bytes) == 0 {
+	if len(p.bytes) < 2 {
 		return
 	}
+	pair := uint16(p.bytes[0])<<8 | uint16(p.bytes[1])
+	s.twoByte[pair>>3] |= 1 << (pair & 7)
 	cur := s.firstByte[p.bytes[0]]
 	if cur == nil {
 		cur = &trieNode{}
@@ -327,6 +330,7 @@ func (w *StreamScrubber) process(eof bool) error {
 	n := len(buf)
 	safeStart := 0
 	i := 0
+	sc := w.scrubber
 
 	flushSafe := func(end int) error {
 		if end > safeStart {
@@ -339,7 +343,17 @@ func (w *StreamScrubber) process(eof bool) error {
 	}
 
 	for i < n {
-		node := w.scrubber.firstByte[buf[i]]
+		// Fast 2-byte L1-resident prefilter skips ~98%+ of non-matching bytes
+		// without touching the trie map. Every pattern has len >= MinSecretLen (6).
+		if i+1 < n {
+			pair := uint16(buf[i])<<8 | uint16(buf[i+1])
+			if sc.twoByte[pair>>3]&(1<<(pair&7)) == 0 {
+				i++
+				continue
+			}
+		}
+
+		node := sc.firstByte[buf[i]]
 		if node == nil {
 			i++
 			continue
@@ -379,9 +393,15 @@ func (w *StreamScrubber) process(eof bool) error {
 			if err := flushSafe(i); err != nil {
 				return err
 			}
-			rem := make([]byte, n-i)
-			copy(rem, buf[i:])
-			w.pending = rem
+			remLen := n - i
+			if cap(w.pending) > 128*1024 && remLen < 4096 {
+				rem := make([]byte, remLen)
+				copy(rem, buf[i:])
+				w.pending = rem
+			} else {
+				copy(w.pending, buf[i:])
+				w.pending = w.pending[:remLen]
+			}
 			return nil
 		}
 
