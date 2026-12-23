@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,14 +46,64 @@ type RunOptions struct {
 	Agent      guard.AgentContext
 }
 
-// dstWriter tracks destination write errors separately from pipe/PTY read errors.
+// dstWriter tracks destination write errors separately from pipe/PTY read errors
+// and reports active write progress so slow destinations are never truncated.
 type dstWriter struct {
-	w   io.Writer
-	mu  sync.Mutex
-	err error
+	w        io.Writer
+	mu       sync.Mutex
+	err      error
+	activity *drainActivity
+}
+
+type drainActivity struct {
+	lastNano atomic.Int64
+	inFlight atomic.Int64
+}
+
+func (da *drainActivity) touch() {
+	da.lastNano.Store(time.Now().UnixNano())
+}
+
+func (da *drainActivity) waitOrClose(drainDone <-chan struct{}, grace time.Duration, closeReads func()) {
+	da.touch()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-drainDone:
+			return
+		case <-ticker.C:
+			if da.inFlight.Load() == 0 && time.Since(time.Unix(0, da.lastNano.Load())) >= grace {
+				closeReads()
+				<-drainDone
+				return
+			}
+		}
+	}
+}
+
+type activityReader struct {
+	r        io.Reader
+	activity *drainActivity
+}
+
+func (ar activityReader) Read(p []byte) (int, error) {
+	n, err := ar.r.Read(p)
+	if n > 0 && ar.activity != nil {
+		ar.activity.touch()
+	}
+	return n, err
 }
 
 func (d *dstWriter) Write(p []byte) (int, error) {
+	if d.activity != nil {
+		d.activity.inFlight.Add(1)
+		d.activity.touch()
+		defer func() {
+			d.activity.touch()
+			d.activity.inFlight.Add(-1)
+		}()
+	}
 	n, err := d.w.Write(p)
 	if err != nil {
 		d.mu.Lock()
@@ -164,8 +215,10 @@ func (a *App) supervisePipes(ctx context.Context, path string, args, env []strin
 		}
 	}
 
-	outDst := &dstWriter{w: a.Stdout}
-	errDst := &dstWriter{w: a.Stderr}
+	activity := &drainActivity{}
+	activity.touch()
+	outDst := &dstWriter{w: a.Stdout, activity: activity}
+	errDst := &dstWriter{w: a.Stderr, activity: activity}
 	outStream := scrubber.NewStream(outDst, mode, onLeak)
 	errStream := scrubber.NewStream(errDst, mode, onLeak)
 
@@ -173,7 +226,7 @@ func (a *App) supervisePipes(ctx context.Context, path string, args, env []strin
 	wg.Add(2)
 	drainPipe := func(r *os.File, stream *guard.StreamScrubber) {
 		defer wg.Done()
-		_, copyErr := io.Copy(stream, r)
+		_, copyErr := io.Copy(stream, activityReader{r: r, activity: activity})
 		if errors.Is(copyErr, guard.ErrSecretLeak) {
 			_ = r.Close()
 			return
@@ -191,20 +244,18 @@ func (a *App) supervisePipes(ctx context.Context, path string, args, env []strin
 
 	waitErr := cmd.Wait()
 
-	// Wait briefly for any remaining buffered output, then close parent read ends
-	// so background descendants inheriting stdout/stderr cannot hang us forever.
+	// Wait until pipes hit EOF or stay idle (with no writes in flight) for
+	// childDrainGrace, so slow writers keep draining while idle background
+	// descendants inheriting stdout/stderr cannot hang us forever.
 	drainDone := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(drainDone)
 	}()
-	select {
-	case <-drainDone:
-	case <-time.After(childDrainGrace):
+	activity.waitOrClose(drainDone, childDrainGrace, func() {
 		_ = outR.Close()
 		_ = errR.Close()
-		<-drainDone
-	}
+	})
 	_ = outR.Close()
 	_ = errR.Close()
 
@@ -323,7 +374,9 @@ func (a *App) supervisePTY(ctx context.Context, path string, args, env []string,
 		_, _ = io.Copy(master, inFile)
 	}()
 
-	outDst := &dstWriter{w: outFile}
+	activity := &drainActivity{}
+	activity.touch()
+	outDst := &dstWriter{w: outFile, activity: activity}
 	ptyStream := scrubber.NewStream(outDst, mode, onLeak)
 
 	var errDst *dstWriter
@@ -331,7 +384,7 @@ func (a *App) supervisePTY(ctx context.Context, path string, args, env []string,
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, copyErr := io.Copy(ptyStream, master)
+		_, copyErr := io.Copy(ptyStream, activityReader{r: master, activity: activity})
 		if errors.Is(copyErr, guard.ErrSecretLeak) {
 			return
 		}
@@ -342,12 +395,12 @@ func (a *App) supervisePTY(ctx context.Context, path string, args, env []string,
 		_ = ptyStream.Flush()
 	}()
 	if errR != nil {
-		errDst = &dstWriter{w: a.Stderr}
+		errDst = &dstWriter{w: a.Stderr, activity: activity}
 		errStream := scrubber.NewStream(errDst, mode, onLeak)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, copyErr := io.Copy(errStream, errR)
+			_, copyErr := io.Copy(errStream, activityReader{r: errR, activity: activity})
 			if errors.Is(copyErr, guard.ErrSecretLeak) {
 				_ = errR.Close()
 				return
@@ -367,15 +420,12 @@ func (a *App) supervisePTY(ctx context.Context, path string, args, env []string,
 		wg.Wait()
 		close(drainDone)
 	}()
-	select {
-	case <-drainDone:
-	case <-time.After(childDrainGrace):
+	activity.waitOrClose(drainDone, childDrainGrace, func() {
 		_ = master.Close()
 		if errR != nil {
 			_ = errR.Close()
 		}
-		<-drainDone
-	}
+	})
 	if errR != nil {
 		_ = errR.Close()
 	}

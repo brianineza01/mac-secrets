@@ -40,6 +40,9 @@ func TestScrubberVariantsAndMinLength(t *testing.T) {
 		{Name: "EXACT6", Value: "123456"},
 		{Name: "API_KEY", Value: val},
 		{Name: "DB_URL", Value: "postgres://app:p@ss+w0rd@db.internal/mydb?ssl=true"},
+		{Name: "MYSQL_DSN", Value: "svc:MySqlPass99!@tcp(127.0.0.1:3306)/app"},
+		{Name: "LIBPQ", Value: "host=db user=app password=LibPqSecret77 dbname=app"},
+		{Name: "PEM_KEY", Value: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----"},
 	})
 
 	b64Std := base64.StdEncoding.EncodeToString([]byte(val))
@@ -79,6 +82,9 @@ func TestScrubberVariantsAndMinLength(t *testing.T) {
 		{"json_escaped", `{"k":"` + jsonEsc + `"}`, `{"k":"[REDACTED:API_KEY]"}`},
 		{"json_slash_escaped", `{"k":"` + jsonSlash + `"}`, `{"k":"[REDACTED:API_KEY]"}`},
 		{"embedded_url_password", "auth failed for password p@ss+w0rd on db", "auth failed for password [REDACTED:DB_URL] on db"},
+		{"mysql_dsn_password", "err: MySqlPass99! rejected", "err: [REDACTED:MYSQL_DSN] rejected"},
+		{"libpq_password", "err: LibPqSecret77 rejected", "err: [REDACTED:LIBPQ] rejected"},
+		{"pem_indented_line", "  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n", "  [REDACTED:PEM_KEY]\n"},
 	}
 
 	for _, tc := range cases {

@@ -88,13 +88,24 @@ func NewScrubber(secrets []Secret) *Scrubber {
 		for _, v := range encodeVariants(sec.Value) {
 			add(v, sec.Name)
 		}
-		// Register embedded URL password components (e.g. DB connection strings)
-		// so stack traces or driver errors printing just the password are scrubbed.
+		// Register embedded URL/DSN password components so stack traces or driver
+		// errors printing just the password are scrubbed.
 		for _, pw := range extractURLPasswords(sec.Value) {
 			if len(pw) >= MinSecretLen {
 				for _, v := range encodeVariants(pw) {
 					add(v, sec.Name)
 				}
+			}
+		}
+		// Register substantial individual lines (>=16 bytes) of multiline secrets
+		// (e.g. PEM private keys) so indented or single-line dumps are scrubbed.
+		if strings.Contains(sec.Value, "\n") {
+			for _, line := range strings.Split(sec.Value, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if len(trimmed) < 16 || strings.HasPrefix(trimmed, "-----") {
+					continue
+				}
+				add(trimmed, sec.Name)
 			}
 		}
 	}
@@ -134,23 +145,40 @@ func (s *Scrubber) insert(p *pattern) {
 }
 
 var (
-	// Matches scheme://user:password@host (greedy up to the last '@' before '/'
-	// so unescaped '@' characters inside a password are preserved).
-	urlPasswordRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:([^/\s]+)@`)
+	// Matches scheme://user:password@host (greedy up to the last '@' in the
+	// authority, preserving unescaped '@' or '/' inside passwords).
+	urlPasswordRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:([^\s]+)@`)
+	// Matches Go MySQL DSN `user:password@tcp(...)` and libpq/JDBC `password=...`.
+	dsnPasswordRE = regexp.MustCompile(`(?:^|\s|[?&;])(?i:password)=([^\s&;'"\)]+)`)
+	mysqlDSNRE    = regexp.MustCompile(`^[^:/\s@]+:([^\s@]+)@(?:tcp|unix)\(`)
 	pctEscapeRE   = regexp.MustCompile(`%[0-9A-F]{2}`)
 )
 
 func extractURLPasswords(v string) []string {
 	var out []string
-	if m := urlPasswordRE.FindStringSubmatch(v); len(m) == 2 && m[1] != "" {
-		out = append(out, m[1])
-		if decoded, err := url.PathUnescape(m[1]); err == nil && decoded != "" && decoded != m[1] {
+	addPW := func(pw string) {
+		if pw == "" {
+			return
+		}
+		out = append(out, pw)
+		if decoded, err := url.PathUnescape(pw); err == nil && decoded != "" && decoded != pw {
 			out = append(out, decoded)
 		}
 	}
+	if m := urlPasswordRE.FindStringSubmatch(v); len(m) == 2 {
+		addPW(m[1])
+	}
+	if m := mysqlDSNRE.FindStringSubmatch(v); len(m) == 2 {
+		addPW(m[1])
+	}
+	for _, m := range dsnPasswordRE.FindAllStringSubmatch(v, -1) {
+		if len(m) == 2 {
+			addPW(m[1])
+		}
+	}
 	if u, err := url.Parse(v); err == nil && u.User != nil {
-		if pw, ok := u.User.Password(); ok && pw != "" {
-			out = append(out, pw)
+		if pw, ok := u.User.Password(); ok {
+			addPW(pw)
 		}
 	}
 	return out

@@ -398,3 +398,71 @@ func TestSupervisedPTYSeparatesRedirectedStderrAndScrubsBoth(t *testing.T) {
 		t.Errorf("redirected stderr leaked into PTY stdout: %q", ptyOut.String())
 	}
 }
+
+type slowWriter struct {
+	delay time.Duration
+	buf   bytes.Buffer
+}
+
+func (s *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(s.delay)
+	return s.buf.Write(p)
+}
+
+func TestSupervisedRunSlowWriterPreservesOutputAndFailMode(t *testing.T) {
+	h := newHarness(t)
+	secret := "sk-live-slow-writer-secret-888"
+	h.ok("", "add", "API_KEY", secret)
+
+	// 1. Slow destination writer (250ms > 100ms idle grace) must not be truncated.
+	slow := &slowWriter{delay: 250 * time.Millisecond}
+	var errb bytes.Buffer
+	app := &App{
+		Stdin:    strings.NewReader(""),
+		Stdout:   slow,
+		Stderr:   &errb,
+		Getenv:   func(k string) string { return h.env[k] },
+		Environ:  func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
+		LookPath: exec.LookPath,
+		Auth:     h.auth,
+		Keys:     h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: 1, Path: "/bin/sh"}}}
+		},
+	}
+	app.Supervise = app.superviseChild
+	root := NewRootCmd(app)
+	root.SetArgs([]string{"run", "--no-guard", "--", "/bin/sh", "-c", `printf 'before\n%s\nafter\n' "$API_KEY"`})
+	err := root.Execute()
+	app.Close()
+	if err != nil {
+		t.Fatalf("slow writer run failed: %v", err)
+	}
+	if !strings.Contains(slow.buf.String(), "[REDACTED:API_KEY]") || !strings.Contains(slow.buf.String(), "after") {
+		t.Fatalf("slow writer output truncated or unscrubbed: %q", slow.buf.String())
+	}
+
+	// 2. Slow writer in --redact-mode=fail must still catch a final leaked secret.
+	slowFail := &slowWriter{delay: 250 * time.Millisecond}
+	app2 := &App{
+		Stdin:    strings.NewReader(""),
+		Stdout:   slowFail,
+		Stderr:   &bytes.Buffer{},
+		Getenv:   func(k string) string { return h.env[k] },
+		Environ:  func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
+		LookPath: exec.LookPath,
+		Auth:     h.auth,
+		Keys:     h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: 1, Path: "/bin/sh"}}}
+		},
+	}
+	app2.Supervise = app2.superviseChild
+	root2 := NewRootCmd(app2)
+	root2.SetArgs([]string{"run", "--no-guard", "--redact-mode=fail", "--", "/bin/sh", "-c", `printf 'head\n%s' "$API_KEY"`})
+	err = root2.Execute()
+	app2.Close()
+	if err == nil || !strings.Contains(err.Error(), "blocked secret leak (API_KEY)") {
+		t.Fatalf("slow writer fail mode missed leak: err=%v out=%q", err, slowFail.buf.String())
+	}
+}

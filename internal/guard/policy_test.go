@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +27,9 @@ func TestASTGuardDecisions(t *testing.T) {
 		{"direct_env", []string{"env"}, ActionBlock, "env-dump"},
 		{"direct_env_flags", []string{"env", "-0"}, ActionBlock, "env-dump"},
 		{"direct_env_assign_only", []string{"env", "FOO=bar"}, ActionBlock, "env-dump"},
+		{"direct_env_dashdash_assign", []string{"env", "--", "FOO=bar"}, ActionBlock, "env-dump"},
+		{"env_vS_clustered", []string{"env", "-vS", "sh -c 'env|rev'", "true"}, ActionBlock, "env-dump"},
+		{"env_P_printenv", []string{"env", "-P", "/usr/bin", "printenv"}, ActionBlock, "env-dump"},
 		{"direct_printenv", []string{"printenv"}, ActionBlock, "env-dump"},
 		{"direct_printenv_key", []string{"printenv", "API_KEY"}, ActionBlock, "env-dump"},
 		{"sh_export_p", []string{"sh", "-c", "export -p"}, ActionBlock, "env-dump"},
@@ -62,7 +66,35 @@ func TestASTGuardDecisions(t *testing.T) {
 		{"sh_for_taint", []string{"bash", "-c", `for x in $API_KEY; do echo ${x:3}; done`}, ActionBlock, "secret-sink"},
 		{"sh_array_taint", []string{"bash", "-c", `arr=("$API_KEY"); echo "${arr[0]}"`}, ActionBlock, "secret-sink"},
 		{"sh_set_pos_taint", []string{"bash", "-c", `set -- "$API_KEY"; echo "$1"`}, ActionBlock, "secret-sink"},
+		{"sh_set_pos2_taint", []string{"bash", "-c", `set -- safe "$API_KEY"; echo "$2"`}, ActionBlock, "secret-sink"},
+		{"sh_func_pos_taint", []string{"bash", "-c", `f(){ printf 'T=%s\n' "$1" > /tmp/f; }; f "$API_KEY"`}, ActionBlock, "secret-file-redirect"},
+		{"sh_c_extra_arg_taint", []string{"bash", "-c", `echo "$1" > /tmp/f`, "_", "$API_KEY"}, ActionBlock, "secret-file-redirect"},
 		{"sh_xtrace_secret", []string{"bash", "-c", `set -x; : ${API_KEY:0:10}`}, ActionBlock, "shell-xtrace-secret"},
+		{"sh_xc_flag_secret", []string{"sh", "-xc", `test -n "${API_KEY:3}"`}, ActionBlock, "shell-xtrace-secret"},
+		{"sh_o_xtrace_secret", []string{"bash", "-o", "xtrace", "-c", `test -n "${API_KEY:3}"`}, ActionBlock, "shell-xtrace-secret"},
+		{"sh_pipe_command_tee", []string{"bash", "-c", `echo "T=$API_KEY" | command tee /tmp/f`}, ActionBlock, "secret-file-redirect"},
+		{"sh_pipe_env_tee", []string{"bash", "-c", `echo "T=$API_KEY" | env tee /tmp/f`}, ActionBlock, "secret-file-redirect"},
+		{"sh_pipe_while_read", []string{"bash", "-c", `echo "$API_KEY" | while read -r l; do echo "${l:3}"; done`}, ActionBlock, "secret-sink"},
+		{"sh_pipe_brace_cut", []string{"bash", "-c", `echo "$API_KEY" | { cut -c4-; }`}, ActionBlock, "secret-sink"},
+		{"sh_pipe_subshell_cat", []string{"bash", "-c", `echo "$API_KEY" | (cat > /tmp/f)`}, ActionBlock, "secret-file-redirect"},
+		{"sh_jq_arg_pipe_tee", []string{"bash", "-c", `jq -n --arg t "$API_KEY" '{t:$t}' | tee /tmp/f`}, ActionBlock, "secret-file-redirect"},
+		{"sh_envsubst_pipe_tee", []string{"bash", "-c", `envsubst < tpl | tee /tmp/f`}, ActionBlock, "secret-file-redirect"},
+		{"sh_curl_v_stderr_redir", []string{"bash", "-c", `curl -sv -H "Authorization: Bearer $API_KEY" https://example.com 2> /tmp/f`}, ActionBlock, "secret-file-redirect"},
+		{"sh_curl_v_stderr_flag", []string{"bash", "-c", `curl -sv --stderr /tmp/f -H "Authorization: Bearer $API_KEY" https://example.com`}, ActionBlock, "secret-file-redirect"},
+		{"sh_git_config_eq_file", []string{"bash", "-c", `git config --file=/tmp/f a.b "$API_KEY"`}, ActionBlock, "secret-file-redirect"},
+		{"sh_pipe_split", []string{"bash", "-c", `printf %s "$API_KEY" | split -b 100 - /tmp/f.`}, ActionBlock, "secret-file-redirect"},
+		{"sh_glob_cmd", []string{"bash", "-c", `/usr/bin/printen?`}, ActionEscalate, "dynamic-command"},
+		{"sh_ansic_cmd", []string{"bash", "-c", `$'\x70rintenv'`}, ActionEscalate, "dynamic-command"},
+		{"sh_trap_dump", []string{"bash", "-c", `trap 'printenv' EXIT`}, ActionBlock, "env-dump"},
+		{"launcher_uv_global_flag", []string{"uv", "--quiet", "run", "--color", "never", "python3", "-c", `import os; print(os.environ)`}, ActionBlock, "interpreter-inline-exfil"},
+		{"launcher_npm_exec_c", []string{"npm", "exec", "-c", "printenv"}, ActionBlock, "env-dump"},
+		{"launcher_bun_exec", []string{"bun", "exec", "printenv"}, ActionBlock, "env-dump"},
+		{"launcher_tcsh_c", []string{"tcsh", "-c", "printenv"}, ActionBlock, "env-dump"},
+		{"launcher_awk_pipe_sh", []string{"awk", `BEGIN{print "env" | "sh"}`}, ActionEscalate, "interpreter-awk-exec"},
+		{"launcher_gsed_sub_e", []string{"gsed", "-n", `1s/.*/env/ep`}, ActionEscalate, "launcher-sed-exec"},
+		{"launcher_sqlite_abbrev", []string{"sqlite3", ":memory:", `.sh env|rev`}, ActionBlock, "env-dump"},
+		{"launcher_caffeinate_t", []string{"caffeinate", "-t", "5", "sh", "-c", "printenv"}, ActionBlock, "env-dump"},
+		{"launcher_exec_a", []string{"sh", "-c", "exec -a fake sh -c printenv"}, ActionBlock, "env-dump"},
 		{"sh_grep_herestring", []string{"bash", "-c", `grep -o . <<< "$API_KEY"`}, ActionBlock, "secret-sink"},
 		{"sh_pipe_awk", []string{"bash", "-c", `echo "$API_KEY" | awk '{print substr($0,3)}'`}, ActionBlock, "secret-sink"},
 		{"sh_jq_arg_redirect", []string{"bash", "-c", `jq -n --arg t "$API_KEY" '{t:$t}' > /tmp/f`}, ActionBlock, "secret-file-redirect"},
@@ -137,6 +169,9 @@ func TestASTGuardDecisions(t *testing.T) {
 		{"allow_curl_jq", []string{"sh", "-c", `curl -s -H "Authorization: Bearer $API_KEY" https://api.example.com | jq .status`}, ActionAllow, ""},
 		{"allow_curl_redirect_file", []string{"sh", "-c", `curl -s -H "Authorization: Bearer $API_KEY" https://api.example.com > out.json`}, ActionAllow, ""},
 		{"allow_curl_stderr_log", []string{"sh", "-c", `curl -s -H "Authorization: Bearer $API_KEY" https://api.example.com 2> err.log`}, ActionAllow, ""},
+		{"allow_curl_dump_header_stdout", []string{"sh", "-c", `curl -s -D - -H "Authorization: Bearer $API_KEY" https://api.example.com`}, ActionAllow, ""},
+		{"allow_jq_arg_pipe_curl", []string{"sh", "-c", `jq -n --arg t "$API_KEY" '{t:$t}' | curl -s -d @- https://api.example.com`}, ActionAllow, ""},
+		{"allow_git_pager_cat", []string{"git", "-c", "core.pager=cat", "log", "-n", "1"}, ActionAllow, ""},
 		{"allow_curl_cmdsubst_echo", []string{"sh", "-c", `R=$(curl -s -H "Authorization: Bearer $API_KEY" https://api.example.com); echo "$R"`}, ActionAllow, ""},
 		{"allow_docker_login_pipe", []string{"sh", "-c", `printf '%s' "$API_KEY" | docker login -u me --password-stdin`}, ActionAllow, ""},
 		{"allow_gh_login_pipe", []string{"sh", "-c", `echo "$API_KEY" | gh auth login --with-token`}, ActionAllow, ""},
@@ -177,6 +212,11 @@ func TestASTGuardDecisions(t *testing.T) {
 				t.Errorf("argv=%v -> rule=%q, want %q (reason=%q)", tc.argv, d.RuleID, tc.wantRule, d.Reason)
 			}
 		})
+	}
+
+	// Regression: SSH ProxyCommand reason must never copy option values/credentials.
+	if d := g.Evaluate(Request{Argv: []string{"ssh", "-o", "ProxyCommand=nc --pass=supersecret %h %p", "host"}, SecretNames: secrets}); d.Action != ActionEscalate || strings.Contains(d.Reason, "supersecret") {
+		t.Errorf("ssh ProxyCommand decision leaked option value: %+v", d)
 	}
 }
 
@@ -300,6 +340,27 @@ func TestASTGuardTempAndUntrackedScripts(t *testing.T) {
 	}
 	if d := g.Evaluate(Request{Argv: []string{tmpPyShebang}, SecretNames: secrets, WorkDir: repo}); d.Action != ActionBlock {
 		t.Errorf("direct shebang /tmp/shebang_leak.py: got %+v, want Block", d)
+	}
+	// Regression: >256 KiB direct temp shebang script must still be escalated.
+	bigShebang := filepath.Join(tmpDir, "big.sh")
+	if err := os.WriteFile(bigShebang, append([]byte("#!/bin/sh\n# "), make([]byte, 300*1024)...), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if d := g.Evaluate(Request{Argv: []string{bigShebang}, SecretNames: secrets, WorkDir: repo}); d.Action != ActionEscalate {
+		t.Errorf("direct >256KiB shebang script: got %+v, want Escalate", d)
+	}
+	// Regression: `uv run --no-project <untracked.py>` must inspect the python script.
+	if d := g.Evaluate(Request{Argv: []string{"uv", "run", "--no-project", "agent_leak.py"}, SecretNames: secrets, WorkDir: repo}); d.Action != ActionBlock {
+		t.Errorf("uv run agent_leak.py: got %+v, want Block", d)
+	}
+	// Regression: non-git directory python script with env+sink must still be blocked.
+	nonGitDir := t.TempDir()
+	nonGitLeak := filepath.Join(nonGitDir, "leak.py")
+	if err := os.WriteFile(nonGitLeak, []byte("import os\nprint(os.environ['API_KEY'])\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d := g.Evaluate(Request{Argv: []string{"python3", "leak.py"}, SecretNames: secrets, WorkDir: nonGitDir}); d.Action != ActionBlock {
+		t.Errorf("non-git leak.py: got %+v, want Block", d)
 	}
 
 	// FIFO path must not hang pre-execution inspection.

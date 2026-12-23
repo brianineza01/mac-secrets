@@ -59,7 +59,10 @@ func TestSessionEnvironmentReplacement(t *testing.T) {
 		Environ: func() []string {
 			return []string{"API_KEY=old", "MAC_SECRETS_SESSION=old", "PATH=/bin", "API_KEY=older"}
 		},
-		Exec: func(_ string, _ []string, env []string) error { result = env; return nil }, Auth: h.auth, Keys: h.keys}
+		Exec: func(_ string, _ []string, env []string) error { result = env; return nil }, Auth: h.auth, Keys: h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: os.Getppid(), Path: "/bin/sh"}}}
+		}}
 	defer app.Close()
 	root := NewRootCmd(app)
 	root.SetArgs([]string{"shell"})

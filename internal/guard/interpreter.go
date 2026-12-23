@@ -75,8 +75,8 @@ var (
 	envAccessRE = regexp.MustCompile(`(?i)\b(os\.environ|os\.getenv|environ|process\.env|deno\.env|bun\.env|import\.meta\.env|sys\.getenv|system\s+attribute)\b|(?i)\bgetenv\s*\(|(?i)\benv\s*\[|\bENV\.|\$ENV\b|%ENV\b|\$_ENV\b|\$_SERVER\b|\$::env\b|\$env\(`)
 	sinkOrObfRE = regexp.MustCompile(`(?i)\b(print|println|printf|puts|echo|var_dump|print_r|console\.(log|error|warn|info|dir|table|debug)|stdout|stderr|sys\.std(out|err)|process\.std(out|err)|os\.write|write|open|writefile|writefilesync|appendfile|createwritestream|file\.write|file\.open|write_text|write_bytes|file_put_contents|writetextfile|bun\.write|shutil|urllib|requests|httpx|http\.client|socket|fetch|http\.request|https\.request|net\.connect|base64|b64encode|hexlify|codecs|rot_?13|reverse|charcodeat|fromcharcode|buffer\.from|btoa|zlib|gzip|eval|exec|compile|getattr|__import__|importlib)\b|(?i)\bfs\.|\[::-1\]|(?i)\b(ord|chr|hex|join)\s*\(`)
 	jqEnvRE     = regexp.MustCompile(`(^|[^A-Za-z0-9_.])(env|\$ENV)([^A-Za-z0-9_:]|$)`)
-	awkEnvRE    = regexp.MustCompile(`\bENVIRON\b`)
-	awkExecRE   = regexp.MustCompile(`\bsystem\s*\(|\|\s*&?\s*getline\b`)
+	awkEnvRE  = regexp.MustCompile(`\bENVIRON\b`)
+	awkExecRE = regexp.MustCompile(`\bsystem\s*\(|\|\s*&?\s*getline\b|\|\s*["']`)
 )
 
 // jqUsesEnv reports whether a jq filter references the `env` function or `$ENV`
@@ -242,14 +242,27 @@ func (s *evalState) evalPythonModule(base, mod string, modArgs []string) PolicyD
 			},
 		}
 	}
-	// If the module resolves to a local file in workDir (e.g. `python3 -m untracked`),
-	// apply the same script trust & content inspection as `python3 untracked.py`.
-	relMod := strings.ReplaceAll(mod, ".", string(filepath.Separator))
-	for _, cand := range []string{relMod + ".py", filepath.Join(relMod, "__main__.py")} {
-		full := resolvePath(s.req.WorkDir, cand)
-		if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
-			d, _ := s.evalInterpreterScriptFile(base, cand)
-			return d
+	// Check modules that load another named local module (e.g. `python3 -m runpy untrk`,
+	// `python3 -m unittest untrk`) as well as direct `python3 -m <local>`.
+	modsToCheck := []string{mod}
+	if mod == "runpy" || mod == "unittest" {
+		for _, a := range modArgs {
+			if !strings.HasPrefix(a, "-") && a != "" {
+				modsToCheck = append(modsToCheck, a)
+				break
+			}
+		}
+	}
+	for _, m := range modsToCheck {
+		relMod := strings.ReplaceAll(m, ".", string(filepath.Separator))
+		for _, cand := range []string{relMod + ".py", filepath.Join(relMod, "__main__.py")} {
+			full := resolvePath(s.req.WorkDir, cand)
+			if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
+				d, _ := s.evalInterpreterScriptFile(base, cand)
+				if d.Action != ActionAllow {
+					return d
+				}
+			}
 		}
 	}
 	return PolicyDecision{Action: ActionAllow}
@@ -257,12 +270,15 @@ func (s *evalState) evalPythonModule(base, mod string, modArgs []string) PolicyD
 
 func (s *evalState) evalInterpreterScriptFile(base, scriptPath string) (PolicyDecision, bool) {
 	content, readable := readSmallFile(s.req.WorkDir, scriptPath)
-	if isTempOrUntrustedScript(s.req.WorkDir, scriptPath) {
-		if readable && (procEnvironRE.MatchString(content) || s.payloadExfiltratesSecrets(content, false)) {
+	untrusted := isTempOrUntrustedScript(s.req.WorkDir, scriptPath)
+	// Even in a non-git directory (where git tracking is unavailable), inspect
+	// readable script content for obvious env+sink exfiltration.
+	if readable && (untrusted || !hasGitAncestor(resolvePath(s.req.WorkDir, "."))) {
+		if procEnvironRE.MatchString(content) || s.payloadExfiltratesSecrets(content, false) {
 			return PolicyDecision{
 				Action: ActionBlock,
 				RuleID: "interpreter-script-exfil",
-				Reason: fmt.Sprintf("untrusted script %q accesses environment variables with an output, file, network, or obfuscation sink", scriptPath),
+				Reason: fmt.Sprintf("script %q accesses environment variables with an output, file, network, or obfuscation sink", scriptPath),
 				Metadata: Metadata{
 					Command:     base,
 					Interpreter: base,
@@ -271,6 +287,8 @@ func (s *evalState) evalInterpreterScriptFile(base, scriptPath string) (PolicyDe
 				},
 			}, true
 		}
+	}
+	if untrusted {
 		ruleID := "interpreter-untrusted-script"
 		if isTempPath(s.req.WorkDir, scriptPath) {
 			ruleID = "interpreter-temp-script"
@@ -725,6 +743,32 @@ func resolvePath(workDir, p string) string {
 		return filepath.Clean(p)
 	}
 	return filepath.Clean(filepath.Join(workDir, p))
+}
+
+// readShebang reads the first `#!` line from any regular file regardless of
+// total file size, so large (>256 KiB) temp/untracked shebang scripts cannot
+// bypass direct-execution trust checks.
+func readShebang(workDir, p string) (string, bool) {
+	full := resolvePath(workDir, p)
+	info, err := os.Stat(full)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	var buf [512]byte
+	n, err := f.Read(buf[:])
+	if n < 2 || (err != nil && err != io.EOF) {
+		return "", false
+	}
+	if buf[0] != '#' || buf[1] != '!' {
+		return "", false
+	}
+	line, _, _ := strings.Cut(string(buf[2:n]), "\n")
+	return line, true
 }
 
 // readSmallFile reads regular files up to maxInspectScriptBytes. FIFOs, device
