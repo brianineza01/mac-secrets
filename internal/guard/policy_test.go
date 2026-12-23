@@ -407,7 +407,4 @@ func TestDetectAgentSessionAndDefaultEscalator(t *testing.T) {
 	if ok, _, _ := esc.Approve(context.Background(), Request{}, dec); !ok {
 		t.Fatal("human session should allow escalated decision by default")
 	}
-	if ok, _, _ := (DefaultEscalator{AllowEscalated: true}).Approve(context.Background(), Request{Agent: AgentContext{IsAgent: true, Signal: "env:AI_AGENT"}}, dec); !ok {
-		t.Fatal("AllowEscalated should override agent denial")
-	}
 }

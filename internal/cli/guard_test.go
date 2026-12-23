@@ -17,19 +17,30 @@ import (
 	"github.com/brianineza/mac-secrets/internal/store"
 )
 
+type allowAllEvaluator struct{}
+
+func (allowAllEvaluator) Evaluate(guard.Request) guard.PolicyDecision {
+	return guard.PolicyDecision{Action: guard.ActionAllow}
+}
+
 // runSupervised executes a real child process through `mac-secrets run` using
 // App.superviseChild (real LookPath, real pipes, real output scrubber).
 func (h *harness) runSupervised(args ...string) (stdout, stderr string, err error) {
+	return h.runSupervisedWithEvaluator(nil, args...)
+}
+
+func (h *harness) runSupervisedWithEvaluator(eval guard.Evaluator, args ...string) (stdout, stderr string, err error) {
 	var out, errb bytes.Buffer
 	app := &App{
-		Stdin:    strings.NewReader(""),
-		Stdout:   &out,
-		Stderr:   &errb,
-		Getenv:   func(k string) string { return h.env[k] },
-		Environ:  func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
-		LookPath: exec.LookPath,
-		Auth:     h.auth,
-		Keys:     h.keys,
+		Stdin:     strings.NewReader(""),
+		Stdout:    &out,
+		Stderr:    &errb,
+		Getenv:    func(k string) string { return h.env[k] },
+		Environ:   func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
+		LookPath:  exec.LookPath,
+		Evaluator: eval,
+		Auth:      h.auth,
+		Keys:      h.keys,
 		ProcessAudit: func() store.Audit {
 			return store.Audit{
 				User:    "tester",
@@ -54,9 +65,9 @@ func TestSupervisedRunScrubsStdoutStderrEncodedAndChunked(t *testing.T) {
 	b64 := base64.StdEncoding.EncodeToString([]byte(secret))
 	hx := hex.EncodeToString([]byte(secret))
 
-	// Use --no-guard here specifically to exercise Layer 1 (scrubber) even when
-	// a child intentionally emits raw, base64, hex, and chunked secret bytes on
-	// both stdout and stderr.
+	// Use allowAllEvaluator in this unit test to exercise Layer 1 (scrubber)
+	// directly even when a child intentionally emits raw, base64, hex, and
+	// chunked secret bytes on both stdout and stderr.
 	script := `
 printf 'raw=%s\n' "$API_KEY"
 printf 'err=%s\n' "$API_KEY" >&2
@@ -69,7 +80,7 @@ printf '%s' "${s%??????????}"
 sleep 0.02
 printf '%s\n' "${s#????????????????}"
 `
-	stdout, stderr, err := h.runSupervised("run", "--no-guard", "--", "/bin/sh", "-c", script)
+	stdout, stderr, err := h.runSupervisedWithEvaluator(allowAllEvaluator{}, "run", "--", "/bin/sh", "-c", script)
 	if err != nil {
 		t.Fatalf("supervised run failed: %v\nstdout=%q\nstderr=%q", err, stdout, stderr)
 	}
@@ -100,7 +111,7 @@ func TestSupervisedRunRedactModeFailKillsChild(t *testing.T) {
 	secret := "super-secret-fail-mode-token"
 	h.ok("", "add", "API_KEY", secret)
 
-	stdout, _, err := h.runSupervised("run", "--no-guard", "--redact-mode=fail", "--", "/bin/sh", "-c", `printf 'leak:%s\n' "$API_KEY"; sleep 5; echo after`)
+	stdout, _, err := h.runSupervisedWithEvaluator(allowAllEvaluator{}, "run", "--redact-mode=fail", "--", "/bin/sh", "-c", `printf 'leak:%s\n' "$API_KEY"; sleep 5; echo after`)
 	if err == nil {
 		t.Fatal("expected error in --redact-mode=fail")
 	}
@@ -112,27 +123,22 @@ func TestSupervisedRunRedactModeFailKillsChild(t *testing.T) {
 	}
 }
 
-func TestSupervisedRunNoRedactIsAuditLogged(t *testing.T) {
+func TestCLIEscapeFlagsRejected(t *testing.T) {
 	h := newHarness(t)
-	secret := "plain-when-no-redact-12345"
-	h.ok("", "add", "API_KEY", secret)
+	h.ok("", "add", "API_KEY", "no-cli-escape-secret-12345")
 
-	stdout, _, err := h.runSupervised("run", "--no-guard", "--no-redact", "--", "/bin/sh", "-c", `printf '%s' "$API_KEY"`)
-	if err != nil {
-		t.Fatalf("run --no-redact failed: %v", err)
+	cases := [][]string{
+		{"run", "--no-redact", "--", "true"},
+		{"run", "--no-guard", "--", "true"},
+		{"run", "--allow-escalated", "--", "true"},
+		{"show", "--allow-agent", "API_KEY"},
+		{"cp", "--allow-agent", "API_KEY"},
+		{"export", "--allow-agent"},
+		{"shell", "--allow-agent"},
+		{"__inject-script", "--allow-agent"},
 	}
-	if stdout != secret {
-		t.Fatalf("stdout = %q, want %q", stdout, secret)
-	}
-	evs := h.events("--action", store.ActionGuardOverride)
-	foundNoRedact := false
-	for _, e := range evs {
-		if strings.Contains(e.Detail, "--no-redact") && e.Invocation != nil && strings.Contains(e.Invocation.Flags, "--no-redact=true") {
-			foundNoRedact = true
-		}
-	}
-	if !foundNoRedact {
-		t.Fatalf("missing audit log for --no-redact: %+v", evs)
+	for _, args := range cases {
+		h.fail("unknown flag", args...)
 	}
 }
 
@@ -235,10 +241,37 @@ func TestCustomEscalatorHookAndAgentModeEscalation(t *testing.T) {
 		t.Fatalf("escalator state: called=%d seen=%+v", esc.called, esc.seen)
 	}
 
-	// 2. Agent session blocks opaque python3 -c by default, allows with --allow-escalated
+	// 2. Custom Escalator approving opaque python3 -c in an agent session
 	h.env["CLAUDECODE"] = "1"
+	escAllow := &stubEscalator{allow: true}
+	appAllow := &App{
+		Stdin:     strings.NewReader(""),
+		Stdout:    &bytes.Buffer{},
+		Stderr:    &bytes.Buffer{},
+		Getenv:    func(k string) string { return h.env[k] },
+		Environ:   func() []string { return []string{"PATH=/bin"} },
+		LookPath:  func(s string) (string, error) { return "/bin/" + s, nil },
+		Exec:      func(path string, argv, env []string) error { h.execd = argv; return nil },
+		Escalator: escAllow,
+		Auth:      h.auth,
+		Keys:      h.keys,
+		ProcessAudit: func() store.Audit {
+			return store.Audit{User: "tester", Parents: []store.Process{{PID: 1, Path: "/bin/sh"}}}
+		},
+	}
+	rootAllow := NewRootCmd(appAllow)
+	rootAllow.SetArgs([]string{"run", "--", "python3", "-c", "import app; app.migrate()"})
+	err = rootAllow.Execute()
+	appAllow.Close()
+	if err != nil {
+		t.Fatalf("custom escalator allow: got %v", err)
+	}
+	if escAllow.called != 1 {
+		t.Fatalf("custom escalator allow called=%d, want 1", escAllow.called)
+	}
+
+	// 3. Default agent session blocks opaque python3 -c with no CLI escape
 	h.fail("escalated command blocked in agent session", "run", "--", "python3", "-c", "import app; app.migrate()")
-	h.ok("", "run", "--allow-escalated", "--", "python3", "-c", "import app; app.migrate()")
 }
 
 func TestAgentSessionGuardsShowExportAndInjectScript(t *testing.T) {
@@ -254,22 +287,23 @@ func TestAgentSessionGuardsShowExportAndInjectScript(t *testing.T) {
 			t.Errorf("%v prompted in agent session: %v", args, h.auth.Reasons)
 		}
 	}
-	// Explicit override --allow-agent succeeds
-	if got := h.ok("", "show", "--allow-agent", "API_KEY"); got != "sk-live-secret-123456" {
-		t.Fatalf("show --allow-agent = %q", got)
-	}
-	h.ok("", "cp", "--allow-agent", "API_KEY")
-	if string(h.clipboard) != "sk-live-secret-123456" {
-		t.Fatalf("cp --allow-agent clipboard = %q", h.clipboard)
-	}
-	if got := h.ok("", "export", "--allow-agent"); !strings.Contains(got, "API_KEY=") {
-		t.Fatalf("export --allow-agent = %q", got)
-	}
-	h.ok("", "shell", "--allow-agent")
-	if got := h.ok("", "__inject-script", "--allow-agent"); !strings.Contains(got, "export API_KEY=") {
-		t.Fatalf("__inject-script --allow-agent = %q", got)
-	}
 	delete(h.env, "CLAUDECODE")
+
+	// Outside an agent session, normal commands succeed.
+	if got := h.ok("", "show", "API_KEY"); got != "sk-live-secret-123456" {
+		t.Fatalf("show = %q", got)
+	}
+	h.ok("", "cp", "API_KEY")
+	if string(h.clipboard) != "sk-live-secret-123456" {
+		t.Fatalf("cp clipboard = %q", h.clipboard)
+	}
+	if got := h.ok("", "export"); !strings.Contains(got, "API_KEY=") {
+		t.Fatalf("export = %q", got)
+	}
+	h.ok("", "shell")
+	if got := h.ok("", "__inject-script"); !strings.Contains(got, "export API_KEY=") {
+		t.Fatalf("__inject-script = %q", got)
+	}
 
 	// Via AI_AGENT env var
 	h.env["AI_AGENT"] = "true"
@@ -418,21 +452,22 @@ func TestSupervisedRunSlowWriterPreservesOutputAndFailMode(t *testing.T) {
 	slow := &slowWriter{delay: 250 * time.Millisecond}
 	var errb bytes.Buffer
 	app := &App{
-		Stdin:    strings.NewReader(""),
-		Stdout:   slow,
-		Stderr:   &errb,
-		Getenv:   func(k string) string { return h.env[k] },
-		Environ:  func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
-		LookPath: exec.LookPath,
-		Auth:     h.auth,
-		Keys:     h.keys,
+		Stdin:     strings.NewReader(""),
+		Stdout:    slow,
+		Stderr:    &errb,
+		Getenv:    func(k string) string { return h.env[k] },
+		Environ:   func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
+		LookPath:  exec.LookPath,
+		Evaluator: allowAllEvaluator{},
+		Auth:      h.auth,
+		Keys:      h.keys,
 		ProcessAudit: func() store.Audit {
 			return store.Audit{User: "tester", Parents: []store.Process{{PID: 1, Path: "/bin/sh"}}}
 		},
 	}
 	app.Supervise = app.superviseChild
 	root := NewRootCmd(app)
-	root.SetArgs([]string{"run", "--no-guard", "--", "/bin/sh", "-c", `printf 'before\n%s\nafter\n' "$API_KEY"`})
+	root.SetArgs([]string{"run", "--", "/bin/sh", "-c", `printf 'before\n%s\nafter\n' "$API_KEY"`})
 	err := root.Execute()
 	app.Close()
 	if err != nil {
@@ -445,21 +480,22 @@ func TestSupervisedRunSlowWriterPreservesOutputAndFailMode(t *testing.T) {
 	// 2. Slow writer in --redact-mode=fail must still catch a final leaked secret.
 	slowFail := &slowWriter{delay: 250 * time.Millisecond}
 	app2 := &App{
-		Stdin:    strings.NewReader(""),
-		Stdout:   slowFail,
-		Stderr:   &bytes.Buffer{},
-		Getenv:   func(k string) string { return h.env[k] },
-		Environ:  func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
-		LookPath: exec.LookPath,
-		Auth:     h.auth,
-		Keys:     h.keys,
+		Stdin:     strings.NewReader(""),
+		Stdout:    slowFail,
+		Stderr:    &bytes.Buffer{},
+		Getenv:    func(k string) string { return h.env[k] },
+		Environ:   func() []string { return []string{"PATH=" + os.Getenv("PATH")} },
+		LookPath:  exec.LookPath,
+		Evaluator: allowAllEvaluator{},
+		Auth:      h.auth,
+		Keys:      h.keys,
 		ProcessAudit: func() store.Audit {
 			return store.Audit{User: "tester", Parents: []store.Process{{PID: 1, Path: "/bin/sh"}}}
 		},
 	}
 	app2.Supervise = app2.superviseChild
 	root2 := NewRootCmd(app2)
-	root2.SetArgs([]string{"run", "--no-guard", "--redact-mode=fail", "--", "/bin/sh", "-c", `printf 'head\n%s' "$API_KEY"`})
+	root2.SetArgs([]string{"run", "--redact-mode=fail", "--", "/bin/sh", "-c", `printf 'head\n%s' "$API_KEY"`})
 	err = root2.Execute()
 	app2.Close()
 	if err == nil || !strings.Contains(err.Error(), "blocked secret leak (API_KEY)") {

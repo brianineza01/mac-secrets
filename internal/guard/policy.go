@@ -78,18 +78,13 @@ type Escalator interface {
 	Approve(ctx context.Context, req Request, decision PolicyDecision) (allowed bool, reason string, err error)
 }
 
-// DefaultEscalator blocks escalated commands in agent sessions (unless
-// AllowEscalated is set) and allows them in interactive/human sessions.
-type DefaultEscalator struct {
-	AllowEscalated bool
-}
+// DefaultEscalator blocks escalated commands in agent sessions and allows them
+// in interactive/human sessions (with output scrubbing active).
+type DefaultEscalator struct{}
 
 func (e DefaultEscalator) Approve(_ context.Context, req Request, d PolicyDecision) (bool, string, error) {
-	if e.AllowEscalated {
-		return true, "overridden with --allow-escalated", nil
-	}
 	if req.Agent.IsAgent {
-		return false, fmt.Sprintf("escalated command blocked in agent session (%s): %s [%s]; pass --allow-escalated to override", req.Agent.Signal, d.Reason, d.RuleID), nil
+		return false, fmt.Sprintf("escalated command blocked in agent session (%s): %s [%s]", req.Agent.Signal, d.Reason, d.RuleID), nil
 	}
 	return true, "allowed in non-agent session (output scrubbing active)", nil
 }

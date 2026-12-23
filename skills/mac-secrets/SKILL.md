@@ -102,18 +102,16 @@ mac-secrets -p myapp/dev show NPM_TOKEN | docker login -u me --password-stdin
      pipelines (`echo $SECRET`, `> /tmp/...`, `| base64`/`xxd`/`od`/`tr`/`rev`/`sed`),
      and interpreter env-exfiltration (`python3 -c`, `node -e`, `awk ENVIRON`, `jq env`).
      Opaque inline interpreter payloads and temp/untracked scripts are escalated
-     (blocked in agent sessions unless overridden with `--allow-escalated`).
+     (blocked in agent sessions unless approved by a configured escalator).
      Legitimate project commands (`psql "$DATABASE_URL"`, `curl -H "Authorization: Bearer $API_KEY" ... | jq .id`,
      `terraform plan`, `npm run ...`, `python3 -m pytest`, tracked project scripts) are allowed.
   2. **Deterministic output scrubber**: streams stdout and stderr through a
      sliding-window redactor replacing injected values (`>= 6` bytes) in raw,
      base64, hex, URL-encoded, and JSON-escaped forms with `[REDACTED:KEY]`.
-     Use `--redact-mode=fail` to kill the child immediately on leak; `--no-redact`
-     and `--no-guard` are audit-logged overrides (`guard.override`) — only use them
-     when the user explicitly asks.
+     Use `--redact-mode=fail` to kill the child immediately on leak. Both
+     layers are always enforced with no CLI override flags.
 - Inside detected AI agent sessions (`AI_AGENT`, `CLAUDECODE`, etc.), `show`,
-  `cp`, `export`, `shell`, and `__inject-script` are blocked by default (requiring `--allow-agent`,
-  audit-logged). Always prefer `run`.
+  `cp`, `export`, `shell`, and `__inject-script` are always blocked. Always prefer `run`.
 - Several `-e` entries (repeated or comma-separated, each `env` or
   `project/env`) are layered in order for `run` and `export`, with a single
   prompt for all of them. Don't chain one `mac-secrets run` inside another.
