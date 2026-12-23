@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/brianineza/mac-secrets/internal/audit"
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/keychain"
 	"github.com/brianineza/mac-secrets/internal/store"
@@ -45,6 +47,7 @@ type harness struct {
 	bucket         *vaultsync.Memory // shared storage for sync tests; a fresh one when nil
 	agent          *fakeAgent
 	deviceName     string
+	parents        []store.Process // optional override for ProcessAudit parents
 }
 
 // fakeAgent records launchd calls instead of making them.
@@ -145,6 +148,21 @@ func (h *harness) run(stdin string, args ...string) (stdout, stderr string, err 
 		},
 		Agent:      h.agent,
 		DeviceName: func() string { return h.deviceName },
+		ProcessAudit: func() store.Audit {
+			au := audit.Process(Version)
+			if h.parents != nil {
+				au.Parents = h.parents
+			} else {
+				// Keep tests deterministic even when `go test` itself runs inside an AI agent.
+				au.Parents = []store.Process{{PID: os.Getppid(), Path: "/bin/sh"}}
+			}
+			if au.User == "" {
+				if u, err := user.Current(); err == nil {
+					au.User, au.UID = u.Username, u.Uid
+				}
+			}
+			return au
+		},
 	}
 	if h.agent == nil {
 		app.Agent = nil
@@ -409,14 +427,14 @@ func TestExportAndRun(t *testing.T) {
 	}
 	h.fail("unknown format", "export", "-f", "yaml")
 
-	h.ok("", "run", "-k", "A", "--", "env", "-0")
-	want := []string{"/bin/env", "env", "-0", "PATH=/bin", `A=it's "quoted" $HOME`}
+	h.ok("", "run", "-k", "A", "--", "myapp", "-0")
+	want := []string{"/bin/myapp", "myapp", "-0", "PATH=/bin", `A=it's "quoted" $HOME`}
 	if !slices.Equal(h.execd, want) {
 		t.Errorf("exec = %q", h.execd)
 	}
 	h.auth.Err = auth.ErrFailed
 	h.execd = nil
-	h.fail("authentication failed", "run", "--", "env")
+	h.fail("authentication failed", "run", "--", "myapp")
 	if h.execd != nil {
 		t.Error("command ran without authentication")
 	}
@@ -491,7 +509,7 @@ func TestRunReplacesInheritedVariables(t *testing.T) {
 	}
 	defer app.Close()
 	root := NewRootCmd(app)
-	root.SetArgs([]string{"run", "--", "printenv"})
+	root.SetArgs([]string{"run", "--", "myapp"})
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}

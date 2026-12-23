@@ -1,0 +1,316 @@
+package guard
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"sort"
+	"strings"
+)
+
+// MinSecretLen is the minimum byte length of a secret value tracked by the
+// output scrubber. Shorter values would cause high false-positive rates.
+const MinSecretLen = 6
+
+// RedactMode controls how the scrubber reacts when a secret appears in output.
+type RedactMode string
+
+const (
+	RedactModeRedact RedactMode = "redact"
+	RedactModeFail   RedactMode = "fail"
+)
+
+// ErrSecretLeak is returned by a StreamScrubber configured with RedactModeFail
+// as soon as a secret value is detected in the output stream.
+var ErrSecretLeak = errors.New("secret leaked in command output")
+
+// Secret is a named secret value injected into a child process.
+type Secret struct {
+	Name  string
+	Value string
+}
+
+type pattern struct {
+	bytes []byte
+	key   string
+}
+
+type trieNode struct {
+	children map[byte]*trieNode
+	match    *pattern
+}
+
+// Scrubber is an immutable compiled set of secret byte patterns (raw, base64,
+// hex, URL-encoded, and JSON-escaped) used to create per-stream sliding-window
+// writers.
+type Scrubber struct {
+	root       *trieNode
+	firstByte  [256]*trieNode // fast O(1) root lookup for the common non-matching byte
+	hasPattern bool
+}
+
+// NewScrubber compiles patterns for every secret with len(Value) >= MinSecretLen.
+func NewScrubber(secrets []Secret) *Scrubber {
+	var pats []pattern
+	seen := make(map[string]string) // pattern string -> winning key name
+
+	// Sort secrets by descending value length, then key name, so longer secrets
+	// win deterministically if two share an encoded form.
+	sorted := append([]Secret(nil), secrets...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if len(sorted[i].Value) != len(sorted[j].Value) {
+			return len(sorted[i].Value) > len(sorted[j].Value)
+		}
+		return sorted[i].Name < sorted[j].Name
+	})
+
+	add := func(s, key string) {
+		if len(s) < MinSecretLen {
+			return
+		}
+		if _, exists := seen[s]; exists {
+			return
+		}
+		seen[s] = key
+		pats = append(pats, pattern{bytes: []byte(s), key: key})
+	}
+
+	for _, sec := range sorted {
+		if len(sec.Value) < MinSecretLen {
+			continue
+		}
+		for _, v := range encodeVariants(sec.Value) {
+			add(v, sec.Name)
+		}
+	}
+
+	sc := &Scrubber{root: &trieNode{}}
+	for i := range pats {
+		p := &pats[i]
+		sc.insert(p)
+	}
+	sc.hasPattern = len(pats) > 0
+	return sc
+}
+
+func (s *Scrubber) insert(p *pattern) {
+	if len(p.bytes) == 0 {
+		return
+	}
+	cur := s.firstByte[p.bytes[0]]
+	if cur == nil {
+		cur = &trieNode{}
+		s.firstByte[p.bytes[0]] = cur
+	}
+	for _, b := range p.bytes[1:] {
+		if cur.children == nil {
+			cur.children = make(map[byte]*trieNode, 2)
+		}
+		next := cur.children[b]
+		if next == nil {
+			next = &trieNode{}
+			cur.children[b] = next
+		}
+		cur = next
+	}
+	if cur.match == nil {
+		cur.match = p
+	}
+}
+
+func encodeVariants(v string) []string {
+	raw := []byte(v)
+	rawNL := append(append([]byte(nil), raw...), '\n')
+
+	out := []string{v}
+	// PTYs with ONLCR translate \n to \r\n for multiline secrets.
+	if strings.Contains(v, "\n") && !strings.Contains(v, "\r\n") {
+		out = append(out, strings.ReplaceAll(v, "\n", "\r\n"))
+	}
+
+	// Base64 (standard, raw, URL, raw URL, plus trailing-newline echo forms).
+	out = append(out,
+		base64.StdEncoding.EncodeToString(raw),
+		base64.RawStdEncoding.EncodeToString(raw),
+		base64.URLEncoding.EncodeToString(raw),
+		base64.RawURLEncoding.EncodeToString(raw),
+		base64.StdEncoding.EncodeToString(rawNL),
+		base64.RawStdEncoding.EncodeToString(rawNL),
+	)
+
+	// Hex (lower and upper). Note: hex(v) is already a prefix of hex(v+"\n").
+	hx := hex.EncodeToString(raw)
+	out = append(out, hx, strings.ToUpper(hx))
+
+	// URL-encoded forms.
+	out = append(out, url.QueryEscape(v), url.PathEscape(v))
+
+	// JSON-escaped forms (both default HTML-escaped and standard non-HTML-escaped).
+	if jb, err := json.Marshal(v); err == nil && len(jb) >= 2 {
+		out = append(out, string(jb[1:len(jb)-1]))
+	}
+	var noHTML bytes.Buffer
+	enc := json.NewEncoder(&noHTML)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err == nil {
+		s := strings.TrimSuffix(noHTML.String(), "\n")
+		if len(s) >= 2 {
+			out = append(out, s[1:len(s)-1])
+		}
+	}
+
+	return out
+}
+
+// StreamScrubber is a stateful sliding-window io.Writer for a single output
+// stream (stdout, stderr, or PTY). It holds back only trailing bytes that are
+// an active prefix of a secret pattern, so interactive output flushes without
+// artificial latency.
+type StreamScrubber struct {
+	scrubber *Scrubber
+	dst      io.Writer
+	mode     RedactMode
+	onLeak   func(key string)
+	pending  []byte
+	aborted  bool
+}
+
+// NewStream wraps dst in a sliding-window scrubber.
+func (s *Scrubber) NewStream(dst io.Writer, mode RedactMode, onLeak func(key string)) *StreamScrubber {
+	if mode == "" {
+		mode = RedactModeRedact
+	}
+	return &StreamScrubber{
+		scrubber: s,
+		dst:      dst,
+		mode:     mode,
+		onLeak:   onLeak,
+	}
+}
+
+// Write scrubs p and writes all safe bytes immediately to the underlying writer.
+func (w *StreamScrubber) Write(p []byte) (int, error) {
+	if w.aborted {
+		return 0, ErrSecretLeak
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.scrubber == nil || !w.scrubber.hasPattern {
+		return w.dst.Write(p)
+	}
+	w.pending = append(w.pending, p...)
+	if err := w.process(false); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Flush processes any remaining held-back bytes at EOF.
+func (w *StreamScrubber) Flush() error {
+	if w.aborted {
+		return nil
+	}
+	if w.scrubber == nil || !w.scrubber.hasPattern || len(w.pending) == 0 {
+		return nil
+	}
+	return w.process(true)
+}
+
+func (w *StreamScrubber) process(eof bool) error {
+	buf := w.pending
+	n := len(buf)
+	safeStart := 0
+	i := 0
+
+	flushSafe := func(end int) error {
+		if end > safeStart {
+			if _, err := w.dst.Write(buf[safeStart:end]); err != nil {
+				return err
+			}
+			safeStart = end
+		}
+		return nil
+	}
+
+	for i < n {
+		node := w.scrubber.firstByte[buf[i]]
+		if node == nil {
+			i++
+			continue
+		}
+
+		// Walk the trie starting at buf[i:].
+		var best *pattern
+		bestEnd := 0
+		if node.match != nil {
+			best = node.match
+			bestEnd = i + 1
+		}
+		j := i + 1
+		cur := node
+		reachedEnd := false
+		for {
+			if j == n {
+				reachedEnd = true
+				break
+			}
+			next := cur.children[buf[j]]
+			if next == nil {
+				break
+			}
+			cur = next
+			j++
+			if cur.match != nil {
+				best = cur.match
+				bestEnd = j
+			}
+		}
+
+		// If we hit the end of the current buffer while longer patterns could
+		// still match, hold back from i until more bytes arrive (unless EOF).
+		if reachedEnd && !eof && len(cur.children) > 0 {
+			if err := flushSafe(i); err != nil {
+				return err
+			}
+			rem := make([]byte, n-i)
+			copy(rem, buf[i:])
+			w.pending = rem
+			return nil
+		}
+
+		if best != nil {
+			if err := flushSafe(i); err != nil {
+				return err
+			}
+			if w.onLeak != nil {
+				w.onLeak(best.key)
+			}
+			marker := fmt.Sprintf("[REDACTED:%s]", best.key)
+			if _, err := io.WriteString(w.dst, marker); err != nil {
+				return err
+			}
+			if w.mode == RedactModeFail {
+				w.aborted = true
+				w.pending = nil
+				return ErrSecretLeak
+			}
+			i = bestEnd
+			safeStart = i
+			continue
+		}
+
+		i++
+	}
+
+	if err := flushSafe(n); err != nil {
+		return err
+	}
+	w.pending = w.pending[:0]
+	return nil
+}

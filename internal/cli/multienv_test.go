@@ -23,11 +23,11 @@ func multiEnvHarness(t *testing.T) *harness {
 
 func TestRunLayersEnvironmentsWithOnePrompt(t *testing.T) {
 	h := multiEnvHarness(t)
-	_, stderr, err := h.run("", "-p", "myapp", "-e", "shared", "-e", "dev", "run", "--", "env")
+	_, stderr, err := h.run("", "-p", "myapp", "-e", "shared", "-e", "dev", "run", "--", "myapp")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"/bin/env", "env", "PATH=/bin", "A=shared-a", "B=dev-b", "C=dev-c"}
+	want := []string{"/bin/myapp", "myapp", "PATH=/bin", "A=shared-a", "B=dev-b", "C=dev-c"}
 	if !slices.Equal(h.execd, want) {
 		t.Errorf("exec = %q", h.execd)
 	}
@@ -39,7 +39,7 @@ func TestRunLayersEnvironmentsWithOnePrompt(t *testing.T) {
 	}
 
 	// The order decides which value wins.
-	h.ok("", "-p", "myapp", "-e", "dev,shared", "run", "-k", "B", "--", "env")
+	h.ok("", "-p", "myapp", "-e", "dev,shared", "run", "-k", "B", "--", "myapp")
 	if !slices.Contains(h.execd, "B=shared-b") {
 		t.Errorf("reversed exec = %q", h.execd)
 	}
@@ -106,7 +106,7 @@ func TestUnlockLockAndStatusTakeSeveral(t *testing.T) {
 	if !slices.Equal(h.auth.Reasons, []string{"unlock myapp/shared for 1h, myapp/dev for 1h (reads only)"}) {
 		t.Errorf("prompts = %q", h.auth.Reasons)
 	}
-	h.ok("", "-p", "myapp", "-e", "shared,dev", "run", "--", "env")
+	h.ok("", "-p", "myapp", "-e", "shared,dev", "run", "--", "myapp")
 	if len(h.auth.Reasons) != 1 {
 		t.Errorf("run while unlocked prompted: %q", h.auth.Reasons)
 	}

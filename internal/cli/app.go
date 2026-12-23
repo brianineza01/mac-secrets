@@ -19,6 +19,7 @@ import (
 	"github.com/brianineza/mac-secrets/internal/auth"
 	"github.com/brianineza/mac-secrets/internal/awssso"
 	"github.com/brianineza/mac-secrets/internal/clipboard"
+	"github.com/brianineza/mac-secrets/internal/guard"
 	"github.com/brianineza/mac-secrets/internal/keychain"
 	"github.com/brianineza/mac-secrets/internal/oneshot"
 	"github.com/brianineza/mac-secrets/internal/store"
@@ -57,6 +58,9 @@ type App struct {
 	Now                  func() time.Time // optional clock for unlocks and audit timestamps
 	LookPath             func(string) (string, error)
 	Exec                 func(path string, argv, env []string) error
+	Supervise            func(ctx context.Context, path string, argv, env []string, opt RunOptions) error
+	Evaluator            guard.Evaluator
+	Escalator            guard.Escalator
 	OpenBrowser          func(string) error
 	NewTunnel            func(kind string) (oneshot.Tunnel, error)
 	KeepAwake            func() func()
@@ -86,7 +90,7 @@ type App struct {
 
 // NewApp wires the real terminal, clipboard, Keychain and LocalAuthentication.
 func NewApp() *App {
-	return &App{
+	app := &App{
 		Stdin:     os.Stdin,
 		Stdout:    os.Stdout,
 		Stderr:    os.Stderr,
@@ -112,6 +116,35 @@ func NewApp() *App {
 		Agent:                launchd{},
 		DeviceName:           computerName,
 	}
+	app.Supervise = app.superviseChild
+	return app
+}
+
+func (a *App) agentContext() guard.AgentContext {
+	var parents []string
+	if a.audit != nil {
+		for _, p := range a.audit.Parents {
+			parents = append(parents, p.Path)
+		}
+	}
+	return guard.DetectAgentSession(a.Getenv, a.StdinTTY, a.StdoutTTY, parents)
+}
+
+func (a *App) guardAgentExpose(command string, allowAgent bool) error {
+	agentCtx := a.agentContext()
+	if !agentCtx.IsAgent {
+		return nil
+	}
+	if allowAgent {
+		if v, envs, err := a.targets(); err == nil && len(envs) > 0 {
+			_ = v.Store.LogEvent(store.ActionGuardOverride, envs[0], "", fmt.Sprintf("%s --allow-agent (%s)", command, agentCtx.Signal))
+		}
+		return nil
+	}
+	if v, envs, err := a.targets(); err == nil && len(envs) > 0 {
+		_ = v.Store.LogEvent(store.ActionGuardBlock, envs[0], "", fmt.Sprintf("%s blocked in agent session (%s)", command, agentCtx.Signal))
+	}
+	return fmt.Errorf("%s is blocked in an agent session (%s); use \"mac-secrets run -- <command>\" instead, or pass --allow-agent to override", command, agentCtx.Signal)
 }
 
 // DefaultDBPath is ~/Library/Application Support/mac-secrets/secrets.db.

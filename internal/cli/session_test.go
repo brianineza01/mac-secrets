@@ -73,14 +73,14 @@ func TestSessionEnvironmentReplacement(t *testing.T) {
 func TestSessionMappingAndStatus(t *testing.T) {
 	h := newHarness(t)
 	h.ok("", "add", "KEY", "v")
-	for _, args := range [][]string{{"shell", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"__inject-script", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"export", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"run", "--prefix", "TF_VAR_", "--lowercase", "--tf", "--", "env"}} {
+	for _, args := range [][]string{{"shell", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"__inject-script", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"export", "--prefix", "TF_VAR_", "--lowercase", "--tf"}, {"run", "--prefix", "TF_VAR_", "--lowercase", "--tf", "--", "myapp"}} {
 		h.fail("both map", args...)
 	}
 	out := h.ok("", "export", "--tf")
 	if !strings.Contains(out, "KEY='v'") || !strings.Contains(out, "TF_VAR_key='v'") {
 		t.Fatal(out)
 	}
-	h.ok("", "run", "--tf", "--", "env")
+	h.ok("", "run", "--tf", "--", "myapp")
 	if !slices.Contains(h.execd, "TF_VAR_key=v") {
 		t.Fatal(h.execd)
 	}
