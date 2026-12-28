@@ -145,6 +145,7 @@ mac-secrets -p myapp/prod run -- aws sts get-caller-identity
 
 # Setup / re-authentication (user runs in browser)
 mac-secrets aws-sso login <session> --start-url <url> --region <sso-region>
+mac-secrets aws-sso login <session>    # log in again; reuses the saved URL and region
 mac-secrets -p myapp/prod aws-sso bind --session <session> --account <12-digit-id> --role <role> --region <region>
 mac-secrets -p myapp/prod aws-sso unbind
 ```

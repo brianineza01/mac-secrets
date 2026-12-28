@@ -328,7 +328,8 @@ mac-secrets -p hc-infra/dev-readonly aws-sso unbind
 ```
 
 When an OAuth refresh token eventually expires (e.g. after your org's max session
-lifetime), `run` fails cleanly with `mac-secrets aws-sso login <session>`. On a
+lifetime), `run` fails and tells you to run `mac-secrets aws-sso login <session>`,
+which reuses the saved start URL and region. You don't need to bind again. On a
 second synced Mac, run `aws-sso login` and `aws-sso bind` locally on that Mac.
 - **Rebuilt binaries.** The agent can't answer Keychain dialogs, so it
   disables them. After you rebuild mac-secrets it logs an error until you run

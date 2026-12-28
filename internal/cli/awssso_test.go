@@ -360,6 +360,9 @@ func TestAWSSSOExpiredRefreshTokenCLIError(t *testing.T) {
 		NewSSO:  func(string) awssso.SSOClient { return &cliMockSSO{} },
 	}
 
+	if _, _, err := h.runWithAWS(clients, nil, "aws-sso", "login", "corp", "--no-open"); err == nil || !strings.Contains(err.Error(), "--start-url and --region are required") {
+		t.Fatalf("first login without flags: err = %v", err)
+	}
 	if _, _, err := h.runWithAWS(clients, nil, "aws-sso", "login", "corp", "--start-url", "https://d-1234567890.awsapps.com/start", "--region", "us-east-1", "--no-open"); err != nil {
 		t.Fatalf("login: %v", err)
 	}
@@ -376,6 +379,22 @@ func TestAWSSSOExpiredRefreshTokenCLIError(t *testing.T) {
 	want := `AWS SSO session "corp" expired. Run: mac-secrets aws-sso login corp`
 	if got := FormatError(err); got != want {
 		t.Fatalf("FormatError(err) = %q, want %q", got, want)
+	}
+
+	// The command the error suggests must work as printed.
+	var gotURL, gotRegion string
+	clients.NewOIDC = func(region string) awssso.OIDCClient { gotRegion = region; return oidc }
+	deviceAuth := oidc.deviceAuthFn
+	oidc.deviceAuthFn = func(ctx context.Context, in *ssooidc.StartDeviceAuthorizationInput) (*ssooidc.StartDeviceAuthorizationOutput, error) {
+		gotURL = aws.ToString(in.StartUrl)
+		return deviceAuth(ctx, in)
+	}
+	_, cmdline, _ := strings.Cut(want, "Run: mac-secrets ")
+	if _, _, err := h.runWithAWS(clients, nil, strings.Fields(cmdline)...); err != nil {
+		t.Fatalf("suggested login: %v", err)
+	}
+	if gotURL != "https://d-1234567890.awsapps.com/start" || gotRegion != "us-east-1" {
+		t.Fatalf("suggested login used url %q, region %q", gotURL, gotRegion)
 	}
 }
 
