@@ -122,7 +122,11 @@ logins reuse the saved values unless you pass new ones.`,
 				return err
 			}
 			session := args[0]
-			if startURL == "" || region == "" {
+			// Only omitted flags fall back to saved values. An explicit empty
+			// value (say, an unset shell variable) is still rejected, and so is
+			// an invalid session name.
+			needURL, needRegion := !cmd.Flags().Changed("start-url"), !cmd.Flags().Changed("region")
+			if store.ValidName(session) && (needURL || needRegion) {
 				saved, err := v.Store.GetLocalAWSSSOSession(session)
 				if errors.Is(err, store.ErrNotFound) {
 					return fmt.Errorf("AWS SSO session %q has no saved login on this Mac: --start-url and --region are required", session)
@@ -130,10 +134,10 @@ logins reuse the saved values unless you pass new ones.`,
 				if err != nil {
 					return err
 				}
-				if startURL == "" {
+				if needURL {
 					startURL = saved.StartURL
 				}
-				if region == "" {
+				if needRegion {
 					region = saved.SSORegion
 				}
 			}
