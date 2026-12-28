@@ -109,14 +109,38 @@ func (a *App) awsSSOLoginCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "login <session>",
 		Short: "Authenticate an AWS SSO session via browser device authorization",
-		Example: `  mac-secrets aws-sso login work --start-url https://d-1234567890.awsapps.com/start --region us-east-1`,
-		Args:  cobra.ExactArgs(1),
+		Long: `Authenticate an AWS SSO session via browser device authorization.
+
+The first login of a session on this Mac needs --start-url and --region. Later
+logins reuse the saved values unless you pass new ones.`,
+		Example: `  mac-secrets aws-sso login work --start-url https://d-1234567890.awsapps.com/start --region us-east-1
+  mac-secrets aws-sso login work    # log in again with the saved URL and region`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			v, err := a.Vault()
 			if err != nil {
 				return err
 			}
 			session := args[0]
+			// Only omitted flags fall back to saved values. An explicit empty
+			// value (say, an unset shell variable) is still rejected, and so is
+			// an invalid session name.
+			needURL, needRegion := !cmd.Flags().Changed("start-url"), !cmd.Flags().Changed("region")
+			if store.ValidName(session) && (needURL || needRegion) {
+				saved, err := v.Store.GetLocalAWSSSOSession(session)
+				if errors.Is(err, store.ErrNotFound) {
+					return fmt.Errorf("AWS SSO session %q has no saved login on this Mac: --start-url and --region are required", session)
+				}
+				if err != nil {
+					return err
+				}
+				if needURL {
+					startURL = saved.StartURL
+				}
+				if needRegion {
+					region = saved.SSORegion
+				}
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
@@ -146,21 +170,19 @@ func (a *App) awsSSOLoginCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&startURL, "start-url", "", "AWS IAM Identity Center start URL (https://...)")
-	cmd.Flags().StringVar(&region, "region", "", "AWS region of the IAM Identity Center instance")
+	cmd.Flags().StringVar(&startURL, "start-url", "", "AWS IAM Identity Center start URL (https://...); defaults to the saved one")
+	cmd.Flags().StringVar(&region, "region", "", "AWS region of the IAM Identity Center instance; defaults to the saved one")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the verification URL and code without opening a browser")
-	_ = cmd.MarkFlagRequired("start-url")
-	_ = cmd.MarkFlagRequired("region")
 	return cmd
 }
 
 func (a *App) awsSSOBindCmd() *cobra.Command {
 	var session, account, role, region, startURL, ssoRegion string
 	cmd := &cobra.Command{
-		Use:   "bind",
-		Short: "Bind an AWS SSO session, account and role to the selected environment",
+		Use:     "bind",
+		Short:   "Bind an AWS SSO session, account and role to the selected environment",
 		Example: `  mac-secrets -p myapp -e prod aws-sso bind --session work --account 123456789012 --role AdministratorAccess --region us-east-1`,
-		Args:  cobra.NoArgs,
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			v, env, err := a.target()
 			if err != nil {

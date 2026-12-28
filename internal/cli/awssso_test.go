@@ -360,6 +360,9 @@ func TestAWSSSOExpiredRefreshTokenCLIError(t *testing.T) {
 		NewSSO:  func(string) awssso.SSOClient { return &cliMockSSO{} },
 	}
 
+	if _, _, err := h.runWithAWS(clients, nil, "aws-sso", "login", "corp", "--no-open"); err == nil || !strings.Contains(err.Error(), "--start-url and --region are required") {
+		t.Fatalf("first login without flags: err = %v", err)
+	}
 	if _, _, err := h.runWithAWS(clients, nil, "aws-sso", "login", "corp", "--start-url", "https://d-1234567890.awsapps.com/start", "--region", "us-east-1", "--no-open"); err != nil {
 		t.Fatalf("login: %v", err)
 	}
@@ -376,6 +379,60 @@ func TestAWSSSOExpiredRefreshTokenCLIError(t *testing.T) {
 	want := `AWS SSO session "corp" expired. Run: mac-secrets aws-sso login corp`
 	if got := FormatError(err); got != want {
 		t.Fatalf("FormatError(err) = %q, want %q", got, want)
+	}
+
+	// The command the error suggests must work as printed.
+	var gotURL, gotRegion string
+	clients.NewOIDC = func(region string) awssso.OIDCClient { gotRegion = region; return oidc }
+	deviceAuth := oidc.deviceAuthFn
+	oidc.deviceAuthFn = func(ctx context.Context, in *ssooidc.StartDeviceAuthorizationInput) (*ssooidc.StartDeviceAuthorizationOutput, error) {
+		gotURL = aws.ToString(in.StartUrl)
+		return deviceAuth(ctx, in)
+	}
+	_, cmdline, _ := strings.Cut(want, "Run: mac-secrets ")
+	if _, _, err := h.runWithAWS(clients, nil, strings.Fields(cmdline)...); err != nil {
+		t.Fatalf("suggested login: %v", err)
+	}
+	if gotURL != "https://d-1234567890.awsapps.com/start" || gotRegion != "us-east-1" {
+		t.Fatalf("suggested login used url %q, region %q", gotURL, gotRegion)
+	}
+
+	// The new login must make the environment usable again without a new bind.
+	clients.NewSSO = func(string) awssso.SSOClient {
+		return &cliMockSSO{getRoleFn: func(context.Context, *sso.GetRoleCredentialsInput) (*sso.GetRoleCredentialsOutput, error) {
+			return &sso.GetRoleCredentialsOutput{RoleCredentials: &ssotypes.RoleCredentials{
+				AccessKeyId:     aws.String("ASIARELOGIN"),
+				SecretAccessKey: aws.String("sk"),
+				SessionToken:    aws.String("st"),
+				Expiration:      h.now.Add(time.Hour).UnixMilli(),
+			}}, nil
+		}}
+	}
+	if _, _, err := h.runWithAWS(clients, nil, "run", "--", "aws"); err != nil {
+		t.Fatalf("run after suggested login: %v", err)
+	}
+	if !slices.Contains(h.execd, "AWS_ACCESS_KEY_ID=ASIARELOGIN") {
+		t.Fatal("run after suggested login did not inject the new credentials")
+	}
+
+	// Explicit empty flags and bad names are errors, never the saved portal.
+	gotURL = ""
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"corp", "--start-url=", "--region", "us-east-1"}, "invalid --start-url"},
+		{[]string{"corp", "--start-url="}, "invalid --start-url"},
+		{[]string{"corp", "--region="}, "--region is required"},
+		{[]string{"bad/name"}, "invalid AWS SSO session name"},
+	} {
+		_, _, err := h.runWithAWS(clients, nil, append([]string{"aws-sso", "login"}, tc.args...)...)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("login %v: err = %v, want %q", tc.args, err, tc.want)
+		}
+	}
+	if gotURL != "" {
+		t.Errorf("a rejected login still started authorization at %q", gotURL)
 	}
 }
 
